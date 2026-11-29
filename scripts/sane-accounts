@@ -405,22 +405,24 @@ cmd_init() {
 	if [ -e "$HOME_BASE/sane" ] && [ ! -d "$HOME_BASE/sane" ]; then
 		die "home path exists but is not a directory: $HOME_BASE/sane"
 	fi
-	if [ "$FIRSTBOOT" -eq 1 ]; then
-		# A marker left behind by an earlier setup would make sane-firstboot
-		# skip its prompts while these accounts are locked again, leaving the
-		# console with no usable login. Clear it whenever we re-arm first boot.
-		require_contained_rel "etc/.sane-firstboot-done"
-		MARK="$ETC/.sane-firstboot-done"
-		if [ -e "$MARK" ] || [ -L "$MARK" ]; then
-			rm -f -- "$MARK" || die "cannot clear stale first-boot marker"
-		fi
-	fi
 	if [ "$FORCE" -ne 1 ]; then
 		for f in "$PASSWD" "$GROUP" "$SHADOW" "$DOAS_CONF"; do
 			if [ -e "$f" ] || [ -L "$f" ]; then
 				die "refusing to overwrite existing ${f#$ROOT}; use --force"
 			fi
 		done
+	fi
+	# Only clear a stale marker after the overwrite guard has passed. A refused
+	# init must leave both the accounts and the marker untouched.
+	if [ "$FIRSTBOOT" -eq 1 ] && [ "$FORCE" -eq 1 ]; then
+		# A marker left behind by an earlier setup would make sane-firstboot
+		# skip its prompts while these accounts are locked again, leaving the
+		# console with no usable login.
+		require_contained_rel "etc/.sane-firstboot-done"
+		MARK="$ETC/.sane-firstboot-done"
+		if [ -e "$MARK" ] || [ -L "$MARK" ]; then
+			rm -f -- "$MARK" || die "cannot clear stale first-boot marker"
+		fi
 	fi
 	if [ "$FIRSTBOOT" -eq 1 ]; then
 		# No public password: accounts stay locked until sane-firstboot sets them.

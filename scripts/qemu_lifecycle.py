@@ -564,12 +564,17 @@ class Runner:
         # Shorten the production timeout so the regression stays fast. The
         # guest runs the very same sane-firstboot that ships in the image.
         patched = original.replace(needle, "SANE_FIRSTBOOT_TIMEOUT=5 " + needle)
+        self.check("S10 timeout injection actually patched init.conf",
+                   patched != original, "needle not found or replacement failed")
+        if patched == original:
+            return
         self.image.write("/etc/init.conf", patched, mode="0644")
-        b = Boot(self.image.path, self.logdir, "s10-no-input")
+        b = None
         try:
+            b = Boot(self.image.path, self.logdir, "s10-no-input")
             reached = b.expect(r"New password for root:", timeout=90)
             self.check("S10 firstboot prompt is still reached", reached, b.save())
-            timed_out = b.expect(r"no password input within 5s", timeout=45)
+            timed_out = b.expect(r"no password input within 5 seconds", timeout=45)
             self.check("S10 stalled console fails fast with an explicit diagnostic",
                        timed_out, b.save())
             self.check("S10 failure enters supervised rescue instead of hanging",
@@ -577,7 +582,8 @@ class Runner:
             self.check("S10 no login prompt before setup completes",
                        not b.has(r"login:"), b.save())
         finally:
-            self.stop(b)
+            if b is not None:
+                self.stop(b)
             self.image.write("/etc/init.conf", original, mode="0644")
 
 

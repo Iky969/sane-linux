@@ -14,9 +14,8 @@ set -u
 MARK=/etc/.sane-firstboot-done
 TIMEOUT=${SANE_FIRSTBOOT_TIMEOUT:-600}
 case "$TIMEOUT" in
-	''|*[!0-9]*) TIMEOUT=600 ;;
+	''|*[!0-9]*|0) TIMEOUT=600 ;;
 esac
-[ "$TIMEOUT" -gt 0 ] 2>/dev/null || TIMEOUT=600
 
 if [ -f "$MARK" ]; then
 	exit 0
@@ -44,7 +43,7 @@ ask_password() {
 		# shellcheck disable=SC3045
 		IFS= read -r -t "$TIMEOUT" p1 || {
 			with_echo
-			printf 'ERROR: no password input within %ss (console may be non-interactive).\n' "$TIMEOUT" >&2
+			printf 'ERROR: no password input within %s seconds (console may be non-interactive).\n' "$TIMEOUT" >&2
 			return 1
 		}
 		with_echo
@@ -54,7 +53,7 @@ ask_password() {
 		# shellcheck disable=SC3045
 		IFS= read -r -t "$TIMEOUT" p2 || {
 			with_echo
-			printf 'ERROR: no password input within %ss (console may be non-interactive).\n' "$TIMEOUT" >&2
+			printf 'ERROR: no password input within %s seconds (console may be non-interactive).\n' "$TIMEOUT" >&2
 			return 1
 		}
 		with_echo
