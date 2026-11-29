@@ -452,6 +452,15 @@ sane:!:19700:0:99999:7:::
 	atomic_mv_replace "$TMP_3" "$SHADOW"; TMP_3=''
 	atomic_mv_replace "$TMP_4" "$DOAS_CONF"; TMP_4=''
 	note "baseline identity files written to $ETC"
+	# Clear the marker only after every identity file is durably in place. The
+	# overwrite guard above already preserves the marker on a refused init.
+	if [ "$FIRSTBOOT" -eq 1 ]; then
+		require_contained_rel "etc/.sane-firstboot-done"
+		MARK="$ETC/.sane-firstboot-done"
+		if [ -e "$MARK" ] || [ -L "$MARK" ]; then
+			rm -f -- "$MARK" || die "cannot clear stale first-boot marker"
+		fi
+	fi
 }
 
 cmd_add_user() {
