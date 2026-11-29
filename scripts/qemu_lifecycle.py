@@ -555,15 +555,17 @@ class Runner:
     def scenario_10_firstboot_no_input_timeout(self):
         """A console that never supplies input must not block boot forever."""
         original = self.image.cat("/etc/init.conf")
-        needle = "/usr/bin/sane-firstboot'"
+        needle = re.compile(r"/usr/bin/sane-firstboot(?:'?)")
+        matches = list(needle.finditer(original))
         self.check("S10 firstboot command located in init.conf",
-                   original.count(needle) == 1)
-        if original.count(needle) != 1:
+                   len(matches) == 1, f"found {len(matches)} matches")
+        if len(matches) != 1:
             return
         self.fresh()
         # Shorten the production timeout so the regression stays fast. The
         # guest runs the very same sane-firstboot that ships in the image.
-        patched = original.replace(needle, "SANE_FIRSTBOOT_TIMEOUT=5 " + needle)
+        patched = needle.sub(
+            lambda m: "SANE_FIRSTBOOT_TIMEOUT=5 " + m.group(0), original, count=1)
         self.check("S10 timeout injection actually patched init.conf",
                    patched != original, "needle not found or replacement failed")
         if patched == original:

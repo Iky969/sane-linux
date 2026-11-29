@@ -419,8 +419,9 @@ check "re-init --firstboot keeps accounts locked" sh -c \
 	"grep -q '^root:!:19700:' '$T2/etc/shadow'"
 # A refused re-init must not disarm first boot while leaving accounts locked.
 printf 'done\n' > "$T2/etc/.sane-firstboot-done"
-check "refused re-init keeps first-boot marker" sh -c \
-	"! sh '$ACCOUNTS' --root '$T2' init --firstboot >/dev/null 2>&1 && test -f '$T2/etc/.sane-firstboot-done'"
+expect_fail_msg "refused re-init reports overwrite guard" "refusing to overwrite" \
+	sh "$ACCOUNTS" --root "$T2" init --firstboot
+check "refused re-init keeps first-boot marker" test -f "$T2/etc/.sane-firstboot-done"
 rm -rf -- "$T2"
 
 # A private group still used as another account's primary GID must survive.
