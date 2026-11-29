@@ -30,11 +30,14 @@ CFLAGS ?= -static -O2 -Wall -Werror -fstack-protector-strong
 BIN    ?= ninit
 TESTBIN ?= ninit-test
 SRC    ?= ninit.c
+# Unity-phase modules are included by $(SRC); list them so edits to a module
+# still trigger a rebuild instead of leaving a stale binary behind.
+MODULES := $(wildcard ninit_*.c)
 
 all: $(BIN)
 
-$(BIN): $(SRC)
-	$(CC) $(CFLAGS) -o $@ $<
+$(BIN): $(SRC) $(MODULES)
+	$(CC) $(CFLAGS) -MMD -MP -MF $(basename $@).d -o $@ $<
 
 # Test binary. -DNINIT_TESTING compiles in the NINIT_CGROUP_BASE override so each
 # suite can isolate its cgroups in a per-run subtree instead of the host's
@@ -43,16 +46,20 @@ $(BIN): $(SRC)
 # PID 1's cgroup operations. Every suite run by `make test` therefore uses this
 # binary via BIN=./$(TESTBIN); a suite handed the production binary would lose
 # isolation, which the cgroup guard at the end of `test` catches.
-$(TESTBIN): $(SRC)
-	$(CC) $(CFLAGS) -DNINIT_TESTING -o $@ $<
+$(TESTBIN): $(SRC) $(MODULES)
+	$(CC) $(CFLAGS) -MMD -MP -MF $(basename $@).d -DNINIT_TESTING -o $@ $<
 
 # Static UBSan build. Static linking is required: the chroot-based suites copy
 # this binary into a minimal rootfs that has no sanitizer runtime libraries.
 # ASan cannot be used here for that reason; see scripts/test-ubsan.sh.
 UBSANBIN ?= ninit-ubsan
-ubsan: $(SRC)
+ubsan: $(SRC) $(MODULES)
 	$(CC) -static -O1 -g -Wall -Werror -fsanitize=undefined \
-		-fno-omit-frame-pointer -DNINIT_TESTING -o $(UBSANBIN) $<
+		-fno-omit-frame-pointer -DNINIT_TESTING -MMD -MP \
+		-MF $(UBSANBIN).d -o $(UBSANBIN) $<
+
+DEPS := $(basename $(BIN)).d $(basename $(TESTBIN)).d $(basename $(UBSANBIN)).d
+-include $(DEPS)
 
 TEST_SCRIPTS := scripts/smoke-test.sh scripts/test-sigterm.sh scripts/test-config.sh \
                 scripts/test-qemu-report.sh scripts/test-spawn-failure.sh \
@@ -102,7 +109,7 @@ fuzz test-fuzz:
 	exit $$rc
 
 clean:
-	rm -f $(BIN) $(TESTBIN) $(UBSANBIN)
+	rm -f $(BIN) $(TESTBIN) $(UBSANBIN) $(DEPS)
 
 clean-distro:
 	rm -rf distro/rootfs distro/build distro/cache distro/packages distro/initramfs.cpio.gz \

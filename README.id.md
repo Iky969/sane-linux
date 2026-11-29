@@ -16,7 +16,7 @@ Distro Linux Minimal dengan Init System ninit
 [![QEMU boot (TCG): 3.7s](https://img.shields.io/badge/QEMU%20boot-3.7s-brightgreen?logo=linux)](scripts/run-qemu.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<sub>Waktu boot QEMU diukur sampai "main loop ready" via `SECS=30 sh scripts/run-qemu.sh` (mode TCG, kernel host).</sub>
+<sub>Waktu boot QEMU diukur sampai "main loop ready" via `SANE_WEAK_DEFAULT_CREDS=1 REBUILD=1 SECS=30 sh scripts/run-qemu.sh` (mode TCG, kernel host). Image test dengan weak creds tidak untuk didistribusikan.</sub>
 
 </div>
 

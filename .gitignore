@@ -3,6 +3,7 @@
 /ninit.exe
 /ninit-test
 /ninit-ubsan
+*.d
 
 # artefak Python (py_compile / harness)
 __pycache__/
