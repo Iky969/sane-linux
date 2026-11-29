@@ -552,6 +552,35 @@ class Runner:
             self.image.write(RELIABILITY_JOURNAL, "state=idle\n", mode="0600")
 
 
+    def scenario_10_firstboot_no_input_timeout(self):
+        """A console that never supplies input must not block boot forever."""
+        original = self.image.cat("/etc/init.conf")
+        needle = "/usr/bin/sane-firstboot'"
+        self.check("S10 firstboot command located in init.conf",
+                   original.count(needle) == 1)
+        if original.count(needle) != 1:
+            return
+        self.fresh()
+        # Shorten the production timeout so the regression stays fast. The
+        # guest runs the very same sane-firstboot that ships in the image.
+        patched = original.replace(needle, "SANE_FIRSTBOOT_TIMEOUT=5 " + needle)
+        self.image.write("/etc/init.conf", patched, mode="0644")
+        b = Boot(self.image.path, self.logdir, "s10-no-input")
+        try:
+            reached = b.expect(r"New password for root:", timeout=90)
+            self.check("S10 firstboot prompt is still reached", reached, b.save())
+            timed_out = b.expect(r"no password input within 5s", timeout=45)
+            self.check("S10 stalled console fails fast with an explicit diagnostic",
+                       timed_out, b.save())
+            self.check("S10 failure enters supervised rescue instead of hanging",
+                       b.expect(r"Entering rescue mode \(shell\)", timeout=45), b.save())
+            self.check("S10 no login prompt before setup completes",
+                       not b.has(r"login:"), b.save())
+        finally:
+            self.stop(b)
+            self.image.write("/etc/init.conf", original, mode="0644")
+
+
 def _install_signal_handlers():
     def _on_signal(signum, _frame):
         global _STOPPING_SIGNAL
@@ -574,8 +603,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image", type=Path)
     ap.add_argument("--logdir", type=Path, default=Path("/tmp/sane-lifecycle-logs"))
-    ap.add_argument("--scenario", action="append", type=int, choices=range(1, 10),
-                    help="run only this scenario number (1-9), repeatable")
+    ap.add_argument("--scenario", action="append", type=int, choices=range(1, 11),
+                    help="run only this scenario number (1-10), repeatable")
     args = ap.parse_args()
     args.logdir.mkdir(parents=True, exist_ok=True)
     r = Runner(args.image.resolve(), args.logdir)
@@ -589,6 +618,7 @@ def main():
         7: r.scenario_7_recovery,
         8: r.scenario_8_reliability_recover_after_reboot,
         9: r.scenario_9_on_fail_rescue,
+        10: r.scenario_10_firstboot_no_input_timeout,
     }
     wanted = args.scenario or list(scenarios)
     try:

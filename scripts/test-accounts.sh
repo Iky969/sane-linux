@@ -408,6 +408,15 @@ check "firstboot init leaves sane locked" sh -c \
 	"grep -q '^sane:!:19700:' '$T2/etc/shadow'"
 check "firstboot init stores no active password" sh -c \
 	"awk -F: '\$2 !~ /^!/ {bad=1} END{exit bad}' '$T2/etc/shadow'"
+
+# Re-provisioning locked accounts must re-arm first boot. A stale marker from
+# an earlier setup would skip the prompts and leave the console locked out.
+printf 'done\n' > "$T2/etc/.sane-firstboot-done"
+sh "$ACCOUNTS" --root "$T2" init --firstboot --force >/dev/null
+check "re-init --firstboot clears a stale first-boot marker" \
+	test ! -f "$T2/etc/.sane-firstboot-done"
+check "re-init --firstboot keeps accounts locked" sh -c \
+	"grep -q '^root:!:19700:' '$T2/etc/shadow'"
 rm -rf -- "$T2"
 
 # A private group still used as another account's primary GID must survive.

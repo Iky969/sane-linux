@@ -9,7 +9,14 @@
 # (physical/serial console access is already a trusted boundary here).
 set -u
 
+# Production defaults. The timeout override exists so the lifecycle suite can
+# exercise the no-input path without waiting for the production timeout.
 MARK=/etc/.sane-firstboot-done
+TIMEOUT=${SANE_FIRSTBOOT_TIMEOUT:-600}
+case "$TIMEOUT" in
+	''|*[!0-9]*) TIMEOUT=600 ;;
+esac
+[ "$TIMEOUT" -gt 0 ] 2>/dev/null || TIMEOUT=600
 
 if [ -f "$MARK" ]; then
 	exit 0
@@ -33,12 +40,23 @@ ask_password() {
 		printf 'New password for %s: ' "$user"
 		no_echo
 		p1=
-		IFS= read -r p1 || { with_echo; return 1; }
+		# The guest shell is BusyBox ash, where `read -t` is supported.
+		# shellcheck disable=SC3045
+		IFS= read -r -t "$TIMEOUT" p1 || {
+			with_echo
+			printf 'ERROR: no password input within %ss (console may be non-interactive).\n' "$TIMEOUT" >&2
+			return 1
+		}
 		with_echo
 		printf 'Retype password for %s: ' "$user"
 		no_echo
 		p2=
-		IFS= read -r p2 || { with_echo; return 1; }
+		# shellcheck disable=SC3045
+		IFS= read -r -t "$TIMEOUT" p2 || {
+			with_echo
+			printf 'ERROR: no password input within %ss (console may be non-interactive).\n' "$TIMEOUT" >&2
+			return 1
+		}
 		with_echo
 		if [ -z "$p1" ]; then
 			printf 'ERROR: password must not be empty.\n'
