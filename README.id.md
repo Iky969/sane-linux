@@ -1,4 +1,24 @@
-# S.A.N.E — distro Linux minimal dengan init ninit
+<div align="center">
+
+# S.A.N.E
+
+Distro Linux Minimal dengan Init System ninit
+
+</div>
+
+<div align="center">
+
+[![CI](https://github.com/Iky969/sane-linux/actions/workflows/ci.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/ci.yml)
+[![Build Image](https://github.com/Iky969/sane-linux/actions/workflows/build-image.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/build-image.yml)
+[![SPM Tests](https://github.com/Iky969/sane-linux/actions/workflows/test-spm.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/test-spm.yml)
+[![Image Boot](https://github.com/Iky969/sane-linux/actions/workflows/test-image-boot.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/test-image-boot.yml)
+[![Installer Tests](https://github.com/Iky969/sane-linux/actions/workflows/test-installer.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/test-installer.yml)
+[![QEMU boot (TCG): 3.7s](https://img.shields.io/badge/QEMU%20boot-3.7s-brightgreen?logo=linux)](scripts/run-qemu.sh)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+<sub>Waktu boot QEMU diukur sampai "main loop ready" via `SECS=30 sh scripts/run-qemu.sh` (mode TCG, kernel host).</sub>
+
+</div>
 
 *[Bahasa Indonesia](README.id.md) | [English](README.md)*
 
@@ -14,13 +34,6 @@ Repository ini berisi distribusi lengkap S.A.N.E Linux:
 - **Distro & Image Builder**: Builder rootfs otomatis (`scripts/build-rootfs.sh`), pembuat raw GPT disk image (`scripts/make-image.sh`), dan guest offline live installer (`scripts/sane-install.sh`) berdukungan dual Limine BIOS dan UEFI GPT.
 
 Event loop ninit berbasis `ppoll`, jadi init tetap responsif terhadap sinyal bahkan saat layanan respawn sangat cepat.
-
-[![CI](https://github.com/Iky969/sane-linux/actions/workflows/ci.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/ci.yml)
-[![Build Image](https://github.com/Iky969/sane-linux/actions/workflows/build-image.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/build-image.yml)
-[![SPM Tests](https://github.com/Iky969/sane-linux/actions/workflows/test-spm.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/test-spm.yml)
-[![Image Boot](https://github.com/Iky969/sane-linux/actions/workflows/test-image-boot.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/test-image-boot.yml)
-[![Installer Tests](https://github.com/Iky969/sane-linux/actions/workflows/test-installer.yml/badge.svg)](https://github.com/Iky969/sane-linux/actions/workflows/test-installer.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ## Fitur
 
