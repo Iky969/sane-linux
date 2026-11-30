@@ -3,14 +3,15 @@
 S.A.N.E Linux ships binaries produced by upstream projects. The project's own
 source is MIT-licensed ([LICENSE](LICENSE)); the components below keep their
 upstream licenses. This notice accompanies distributed rootfs, initramfs and
-raw disk images. Full license texts are available at the upstream source URLs.
+raw disk images. Full license texts are bundled under [`licenses/`](licenses/)
+and the written GPL source offer is in [`SOURCE-OFFER.md`](SOURCE-OFFER.md).
 
 | Component | S.A.N.E package version | License | Upstream source |
 |---|---|---|---|
-| BusyBox | 1.36.1 | GPL-2.0-only | <https://busybox.net/downloads/busybox-1.36.1.tar.bz2> (see upstream `LICENSE`) |
-| Linux kernel (`bzImage`/`vmlinuz-virt`) | 6.6.134 | GPL-2.0-only | <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.134.tar.xz>; binary from Alpine v3.20.10 netboot, patches in <https://git.alpinelinux.org/aports/> |
+| BusyBox | 1.36.1 | GPL-2.0-only | <https://busybox.net/downloads/busybox-1.36.1.tar.bz2> (mirror asset in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source)) |
+| Linux kernel (`bzImage`/`vmlinuz-virt`) | 6.6.134 | GPL-2.0-only | <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.134.tar.xz>; binary from Alpine v3.20.10 netboot, patches in <https://git.alpinelinux.org/aports/>; full bundle in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source) |
 | LibreSSL | 3.9.2 | ISC (includes OpenSSL-derived code) | <https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.9.2.tar.gz> |
-| curl | 8.11.0 | curl license (MIT/X derivative) | <https://curl.se/download/curl-8.11.0.tar.xz>, <https://curl.se/docs/copyright.html> |
+| curl | 8.11.0 | curl license (MIT/X derivative) | <https://curl.se/download/curl-8.11.0.tar.xz>, bundled text in [`licenses/curl.txt`](licenses/curl.txt) |
 | wpa_supplicant | 2.10 | BSD-3-Clause (GPL-2.0 alternative) | <https://w1.fi/releases/wpa_supplicant-2.10.tar.gz> |
 | musl libc (headers and static objects) | 1.2.5 | MIT | <https://musl.libc.org/releases/musl-1.2.5.tar.gz> |
 | doas (OpenDoas) | 6.8.2 | ISC | <https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.gz> |

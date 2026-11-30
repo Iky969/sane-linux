@@ -193,6 +193,10 @@ EOF
 	# X3: the network:once service must find its CLI applets in the image.
 	check "rootfs has executable sane-net" test -x "$T/distro/rootfs/usr/bin/sane-net"
 	check "rootfs has executable sane-ctl" test -x "$T/distro/rootfs/usr/bin/sane-ctl"
+	check "rootfs has third-party license notice" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
+	check "rootfs has written source offer" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/SOURCE-OFFER.md"
+	check "rootfs has bundled GPL-2.0 text" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/licenses/GPL-2.0.txt"
+	check "rootfs has bundled curl license text" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/licenses/curl.txt"
 	# X12: an unprivileged build must warn loudly; it may not silently leave a
 	# builder-owned rootfs with an ineffective setuid doas.
 	if [ "${SUDO_USER:-}" != "" ] || [ "$(id -u)" -eq 0 ]; then

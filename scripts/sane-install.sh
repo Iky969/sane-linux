@@ -659,6 +659,30 @@ RELIABILITY_BIN=$(find_tool sane-reliability "$SCRIPT_DIR/sane-reliability" \
 mkdir -p "$TARGET_ROOT/usr/bin"
 install -m 0755 "$RELIABILITY_BIN" "$TARGET_ROOT/usr/bin/sane-reliability"
 
+# Install license notices from a source checkout, an installed copy, or a live
+# image. The installed-path case matters when this script runs from
+# /usr/share/sane-install rather than from a git checkout.
+NOTICE_BASE=""
+for notice_candidate in \
+    "$REPO_ROOT" \
+    "$SCRIPT_DIR/.." \
+    /usr/share/doc/sane-linux \
+    /usr/share/sane-install; do
+    if [ -f "$notice_candidate/THIRD_PARTY_LICENSES.md" ] && \
+       [ -d "$notice_candidate/licenses" ]; then
+        NOTICE_BASE=$notice_candidate
+        break
+    fi
+done
+if [ -n "$NOTICE_BASE" ]; then
+    mkdir -p "$TARGET_ROOT/usr/share/doc/sane-linux/licenses"
+    install -m 0644 "$NOTICE_BASE/THIRD_PARTY_LICENSES.md" \
+        "$TARGET_ROOT/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
+    install -m 0644 "$NOTICE_BASE/SOURCE-OFFER.md" \
+        "$TARGET_ROOT/usr/share/doc/sane-linux/SOURCE-OFFER.md"
+    cp -a "$NOTICE_BASE/licenses/." "$TARGET_ROOT/usr/share/doc/sane-linux/licenses/"
+fi
+
 # Single source of truth for identity files + account utilities.
 PROVISION_BIN=$(find_tool provision-accounts.sh "$SCRIPT_DIR/provision-accounts.sh" \
     "$REPO_ROOT/scripts/provision-accounts.sh" /usr/share/sane-install/provision-accounts.sh || true)
