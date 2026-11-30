@@ -18,7 +18,7 @@ and the written GPL source offer is in [`SOURCE-OFFER.md`](SOURCE-OFFER.md).
 | doas (OpenDoas) | 6.8.2 | ISC | <https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.gz> |
 | Limine bootloader (BIOS/UEFI payloads) | 12.9.6 | BSD-2-Clause | <https://github.com/Limine-Bootloader/Limine/releases/download/v12.9.6/limine-binary.tar.xz> (license in upstream `COPYING`) |
 | ca-certificates bundle | 2024.11 (S.A.N.E package; upstream bundle varies by build host, e.g. `20250419+deb13u1`) | Individual CA terms; Debian `ca-certificates` packaging GPL-2.0+ | <https://salsa.debian.org/debian/ca-certificates> |
-| disk-tools (`sgdisk`, `mke2fs`, `mkfs.fat`) | 1.0.0 (S.A.N.E package; upstream tool versions vary by build host) | GPL-2.0 (gptfdisk, e2fsprogs), GPL-3.0 (dosfstools) | <https://sourceforge.net/projects/gptfdisk/>, <https://e2fsprogs.sourceforge.net/>, <https://github.com/dosfstools/dosfstools> |
+| disk-tools (`sgdisk`, `mke2fs`, `mkfs.fat`) | 1.0.0 (S.A.N.E package; `mkfs.fat` 4.2 from Ubuntu `4.2-1.2build1`) | GPL-2.0 (gptfdisk, e2fsprogs), GPL-3.0 (dosfstools) | dosfstools source in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source) as `dosfstools-ubuntu-4.2-1.2build1-source.tar.gz`; upstream <https://github.com/dosfstools/dosfstools> |
 
 ## Source availability
 
@@ -29,7 +29,9 @@ the Ubuntu `1:1.37.0-7ubuntu1` package binary is covered by
 variant is covered by `busybox-1.36.1.tar.bz2` plus
 `build-rootfs-1.36.1.sh`. The Linux kernel binary is accompanied by its source
 through the written offer in [`SOURCE-OFFER.md`](SOURCE-OFFER.md) and the
-`linux-6.6.134-sane-source.tar.gz` asset in the same release.
+`linux-6.6.134-sane-source.tar.gz` asset in the same release. The GPL-3.0
+`mkfs.fat` binary is accompanied by the Ubuntu `dosfstools 4.2-1.2build1`
+source in `dosfstools-ubuntu-4.2-1.2build1-source.tar.gz`.
 
 Redistributors do not need to obtain these sources separately; they are already
 published with the release.
