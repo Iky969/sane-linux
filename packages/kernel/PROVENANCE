@@ -1,0 +1,48 @@
+Kernel provenance
+
+S.A.N.E Linux ships `packages/kernel/x/boot/vmlinuz-virt` as the x86_64 boot
+kernel. This file records where its source came from and which patches were
+applied. No private kernel modifications are used.
+
+## Upstream source
+
+- Version: Linux 6.6.134
+- URL: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.134.tar.xz
+- SHA-256: `6378697b36376bf4e727a47402fee340ca4e3b146d5b407d3753cbff300f37bf`
+- Stable patch URL: https://cdn.kernel.org/pub/linux/kernel/v6.x/patch-6.6.134.xz
+- Stable patch SHA-256: `2b132beafd436d092b4a9751347b690ee45eebb9abc45dd9f29f683f8dac9a8c`
+
+## Alpine build inputs
+
+- Repository: https://github.com/alpinelinux/aports
+- Branch: `3.20-stable`
+- Commit: `6fb194e3` (`main/linux-lts: upgrade to 6.6.134`)
+- Package: `main/linux-lts`
+- `pkgver=6.6.134`, `pkgrel=0`
+- Config used for the shipped x86_64 virt flavor: `virt.x86_64.config`
+- Alpine patches in that commit:
+  - `0001-powerpc-boot-wrapper-Add-z-notext-flag-for-ppc64le.patch`
+  - `0002-x86-Compress-vmlinux-with-zstd-19-instead-of-22.patch`
+  - `0003-kexec-add-kexec_load_disabled-boot-option.patch`
+  - `0004-objtool-respect-AWK-setting.patch`
+  - `0005-powerpc-config-defang-gcc-check-for-stack-protector-.patch`
+
+No other source files are patched. The built binary corresponds to the Alpine
+`6.6.134-0-virt` flavor from the v3.20.10 netboot set.
+
+## Complete source bundle
+
+The complete corresponding source, including the upstream tarball, stable
+patch, APKBUILD, all five Alpine patches, all lts/virt configs, and a
+`SHA256SUMS` manifest, is published as a permanent GitHub Release asset:
+
+- Release: https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source
+- Asset: https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/linux-6.6.134-sane-source.tar.gz
+- Asset SHA-256: `e9b7581621073752f0c5403f85b8cff13ba133fd9ac56965d5013d52a259ec59`
+
+## Shipped binary
+
+- Path: `packages/kernel/x/boot/vmlinuz-virt`
+- SHA-256: `be523954ad673a78c9cdfd3d473a8d39609f5901adfcc68402c67dc037a64c7e`
+
+The written source offer is in `SOURCE-OFFER.md` at the repository root.

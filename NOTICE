@@ -8,6 +8,8 @@ LibreSSL, curl, wpa_supplicant, musl, doas, Limine, ca-certificates and
 disk-tools). Their licenses, versions and upstream source locations are
 listed in THIRD_PARTY_LICENSES.md, which is part of this distribution.
 
-Redistributors must keep LICENSE and THIRD_PARTY_LICENSES.md with the image
-and comply with the upstream license terms, including source offers where
-required by GPL components.
+Redistributors must keep LICENSE, THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md
+with the image. Binary BusyBox is distributed together with its complete
+corresponding source in the `v1.2.1-source` GitHub Release assets; the Linux
+kernel binary is accompanied by its source through the written offer in
+SOURCE-OFFER.md. No recipient needs to obtain those sources separately.

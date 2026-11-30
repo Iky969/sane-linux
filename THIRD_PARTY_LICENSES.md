@@ -8,7 +8,8 @@ and the written GPL source offer is in [`SOURCE-OFFER.md`](SOURCE-OFFER.md).
 
 | Component | S.A.N.E package version | License | Upstream source |
 |---|---|---|---|
-| BusyBox | 1.36.1 | GPL-2.0-only | <https://busybox.net/downloads/busybox-1.36.1.tar.bz2> (mirror asset in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source)) |
+| BusyBox (SPM package binary, Ubuntu build) | 1.37.0 (`1:1.37.0-7ubuntu1`) | GPL-2.0-only | Ubuntu source package in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source) as `busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz` |
+| BusyBox (source-built rootfs path) | 1.36.1 | GPL-2.0-only | <https://busybox.net/downloads/busybox-1.36.1.tar.bz2> (mirror asset in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source)) |
 | Linux kernel (`bzImage`/`vmlinuz-virt`) | 6.6.134 | GPL-2.0-only | <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.134.tar.xz>; binary from Alpine v3.20.10 netboot, patches in <https://git.alpinelinux.org/aports/>; full bundle in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source) |
 | LibreSSL | 3.9.2 | ISC (includes OpenSSL-derived code) | <https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.9.2.tar.gz> |
 | curl | 8.11.0 | curl license (MIT/X derivative) | <https://curl.se/download/curl-8.11.0.tar.xz>, bundled text in [`licenses/curl.txt`](licenses/curl.txt) |
@@ -18,6 +19,20 @@ and the written GPL source offer is in [`SOURCE-OFFER.md`](SOURCE-OFFER.md).
 | Limine bootloader (BIOS/UEFI payloads) | 12.9.6 | BSD-2-Clause | <https://github.com/Limine-Bootloader/Limine/releases/download/v12.9.6/limine-binary.tar.xz> (license in upstream `COPYING`) |
 | ca-certificates bundle | 2024.11 (S.A.N.E package; upstream bundle varies by build host, e.g. `20250419+deb13u1`) | Individual CA terms; Debian `ca-certificates` packaging GPL-2.0+ | <https://salsa.debian.org/debian/ca-certificates> |
 | disk-tools (`sgdisk`, `mke2fs`, `mkfs.fat`) | 1.0.0 (S.A.N.E package; upstream tool versions vary by build host) | GPL-2.0 (gptfdisk, e2fsprogs), GPL-3.0 (dosfstools) | <https://sourceforge.net/projects/gptfdisk/>, <https://e2fsprogs.sourceforge.net/>, <https://github.com/dosfstools/dosfstools> |
+
+## Source availability
+
+Binary BusyBox is included together with its complete corresponding source in
+[v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source):
+the Ubuntu `1:1.37.0-7ubuntu1` package binary is covered by
+`busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz`, and the source-built rootfs
+variant is covered by `busybox-1.36.1.tar.bz2` plus
+`build-rootfs-1.36.1.sh`. The Linux kernel binary is accompanied by its source
+through the written offer in [`SOURCE-OFFER.md`](SOURCE-OFFER.md) and the
+`linux-6.6.134-sane-source.tar.gz` asset in the same release.
+
+Redistributors do not need to obtain these sources separately; they are already
+published with the release.
 
 Notes:
 

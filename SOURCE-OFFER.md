@@ -27,14 +27,25 @@ The bundle contains the upstream kernel source, the official stable patch,
 the Alpine `APKBUILD`, Alpine's five patches, and all `lts.*` / `virt.*`
 configs, including `virt.x86_64.config`.
 
-## BusyBox 1.36.1
+## BusyBox
+
+Two BusyBox binaries are distributed by this project, and both are covered.
+
+### Ubuntu package binary (1.37.0)
+
+The binary committed at `packages/busybox/x/bin/busybox` identifies itself as
+`BusyBox v1.37.0 (Ubuntu 1:1.37.0-7ubuntu1)`. Its complete corresponding
+source, including the Ubuntu packaging patches, is published as:
+
+- Asset: <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz?download=1>
+- Asset SHA-256: `adbf424f592ceedc8d5bc544769ee8e2cb9c306777fc532d9fce25e72db9244c`
+- Binary SHA-256: `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7`
+
+### Source-built rootfs binary (1.36.1)
 
 The release image build uses `BUSYBOX_MODE=source` and `BB_VERSION=1.36.1`;
 the `BUSYBOX_PREBUILT` fallback is not used for distributed release images.
-Development images built with `BUSYBOX_MODE=prebuilt` are not release artifacts
-and are not covered by this offer.
-
-Complete corresponding source for the release BusyBox binary is available at:
+Complete corresponding source is available at:
 
 - Direct asset: <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/busybox-1.36.1.tar.bz2>
 - SHA-256: `b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314`
