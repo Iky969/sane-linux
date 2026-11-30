@@ -11,12 +11,14 @@ This directory contains full texts for licenses referenced by S.A.N.E Linux.
 | `MIT.txt` | MIT License | SPDX canonical text at <https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt> |
 | `BSD-2-Clause.txt` | BSD 2-Clause "Simplified" License | SPDX canonical text at <https://raw.githubusercontent.com/spdx/license-list-data/main/text/BSD-2-Clause.txt> |
 | `BSD-3-Clause.txt` | BSD 3-Clause "New" or "Revised" License | SPDX canonical text at <https://raw.githubusercontent.com/spdx/license-list-data/main/text/BSD-3-Clause.txt> |
+| `curl.txt` | curl license (MIT/X derivative with name-use restriction) | `COPYING` from curl 8.11.0 at <https://github.com/curl/curl/blob/curl-8_11_0/COPYING> |
 
 Note: direct network access to `www.gnu.org` was unavailable from the build
 host, so the three GNU license texts were copied from Debian's
 `common-licenses` package, which ships the unmodified texts originally
-published by the Free Software Foundation. The upstream GNU URLs above are
-recorded for verification.
+published by the Free Software Foundation. The canonical GNU license index is
+<https://www.gnu.org/licenses/licenses.html>; the original per-license URLs
+above are recorded for verification.
 
 For the GPL-2.0-only binaries shipped in S.A.N.E Linux images, see
 [`SOURCE-OFFER.md`](../SOURCE-OFFER.md) and

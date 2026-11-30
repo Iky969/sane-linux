@@ -30,6 +30,6 @@ and any project space where community members interact.
 ## Enforcement
 
 Maintainers may warn, edit or remove content, close threads, or block accounts.
-Report unacceptable behavior privately to `168882072+Iky969@users.noreply.github.com` with enough
+Report unacceptable behavior privately to `ryuzarza@gmail.com` with enough
 context to act. Reports are handled confidentially; repeated or severe
 behavior can result in a permanent ban.

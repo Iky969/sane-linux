@@ -659,6 +659,16 @@ RELIABILITY_BIN=$(find_tool sane-reliability "$SCRIPT_DIR/sane-reliability" \
 mkdir -p "$TARGET_ROOT/usr/bin"
 install -m 0755 "$RELIABILITY_BIN" "$TARGET_ROOT/usr/bin/sane-reliability"
 
+# Install license notices when building from a source checkout.
+if [ -f "$REPO_ROOT/THIRD_PARTY_LICENSES.md" ] && [ -d "$REPO_ROOT/licenses" ]; then
+    mkdir -p "$TARGET_ROOT/usr/share/doc/sane-linux/licenses"
+    install -m 0644 "$REPO_ROOT/THIRD_PARTY_LICENSES.md" \
+        "$TARGET_ROOT/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
+    install -m 0644 "$REPO_ROOT/SOURCE-OFFER.md" \
+        "$TARGET_ROOT/usr/share/doc/sane-linux/SOURCE-OFFER.md"
+    cp -a "$REPO_ROOT/licenses/." "$TARGET_ROOT/usr/share/doc/sane-linux/licenses/"
+fi
+
 # Single source of truth for identity files + account utilities.
 PROVISION_BIN=$(find_tool provision-accounts.sh "$SCRIPT_DIR/provision-accounts.sh" \
     "$REPO_ROOT/scripts/provision-accounts.sh" /usr/share/sane-install/provision-accounts.sh || true)

@@ -505,6 +505,14 @@ EOF
 $SUDO mkdir -p "$MNT_DIR/root/usr/bin"
 $SUDO install -m 0755 "$REPO_ROOT/scripts/sane-reliability" "$MNT_DIR/root/usr/bin/sane-reliability"
 
+# Install license notices into the shipped image.
+$SUDO mkdir -p "$MNT_DIR/root/usr/share/doc/sane-linux/licenses"
+$SUDO install -m 0644 "$REPO_ROOT/THIRD_PARTY_LICENSES.md" \
+    "$MNT_DIR/root/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
+$SUDO install -m 0644 "$REPO_ROOT/SOURCE-OFFER.md" \
+    "$MNT_DIR/root/usr/share/doc/sane-linux/SOURCE-OFFER.md"
+$SUDO cp -a "$REPO_ROOT/licenses/." "$MNT_DIR/root/usr/share/doc/sane-linux/licenses/"
+
 # Configure /etc/init.conf
 cat <<'EOF' | $SUDO tee "$MNT_DIR/root/etc/init.conf" >/dev/null
 # /etc/init.conf -- S.A.N.E Linux service supervision

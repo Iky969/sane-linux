@@ -20,7 +20,7 @@ Security fixes are committed exclusively to the `main` branch.
 1. **GitHub Private Vulnerability Reporting** (recommended):
    Navigate to the **Security → Report a vulnerability** tab at:
    <https://github.com/Iky969/sane-linux/security/advisories/new>.
-2. **Email**: Contact `168882072+Iky969@users.noreply.github.com` with the subject line `[SECURITY] ninit: <summary>`.
+2. **Email**: Contact `ryuzarza@gmail.com` with the subject line `[SECURITY] ninit: <summary>`.
 
 Please include the following information where available:
 - Tested commit/version (`git rev-parse HEAD`) and build invocation (`make` + gcc version),

@@ -5,8 +5,10 @@ under the GNU General Public License, version 2 only (GPL-2.0-only).
 
 In compliance with GPL-2.0 section 3(b), the copyright holder of this
 distribution makes a written offer to provide the complete corresponding
-source code to any third party, for a period of **three years from the date of
-this notice (2026-11-30 through 2029-11-30)**.
+source code to any third party. The offer remains valid for **at least three
+years after the last distribution of the covered binaries**, not merely for
+three years from the date of this notice. If distribution continues after
+2026-11-30, the offer continues for three years after that final distribution.
 
 ## Linux kernel 6.6.134 + Alpine patchset
 
@@ -27,18 +29,32 @@ configs, including `virt.x86_64.config`.
 
 ## BusyBox 1.36.1
 
-The static BusyBox binary shipped in S.A.N.E Linux rootfs images corresponds
-to upstream BusyBox `1.36.1`. Complete corresponding source is available at:
+The release image build uses `BUSYBOX_MODE=source` and `BB_VERSION=1.36.1`;
+the `BUSYBOX_PREBUILT` fallback is not used for distributed release images.
+Development images built with `BUSYBOX_MODE=prebuilt` are not release artifacts
+and are not covered by this offer.
+
+Complete corresponding source for the release BusyBox binary is available at:
 
 - Direct asset: <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/busybox-1.36.1.tar.bz2>
 - SHA-256: `b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314`
 - SHA-512: `8c0c754c9ae04b5e6b23596283a7d3a4ef96225fe179f92d6f6a99c69c0caa95b1aa56c267f52d7c807f6cc69e1f0b7dd29a8ac624098f601738f8c0c57980d4`
 
+The version-pinned build script that configures, compiles, and installs this
+BusyBox is included alongside the tarball:
+
+- <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/build-rootfs-1.36.1.sh>
+
 ## Contact
 
 Requests for the source, questions about this offer, or requests for a physical
-copy may be sent to:
+copy may be sent to the monitored maintainer mailbox:
 
-**168882072+Iky969@users.noreply.github.com**
+**ryuzarza@gmail.com**
 
-This offer remains valid for three years from 2026-11-30.
+The git authorship identity `168882072+Iky969@users.noreply.github.com` is
+listed only for commit attribution; it is not a contact address for source
+requests.
+
+This offer remains valid for at least three years after the last distribution
+of the covered binaries.

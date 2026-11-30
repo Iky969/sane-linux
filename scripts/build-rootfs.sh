@@ -462,6 +462,16 @@ install_reliability() {
 	install -m 0755 "$REPO_ROOT/scripts/sane-reliability" "$ROOTFS/usr/bin/sane-reliability"
 }
 
+install_license_notices() {
+	log "installing license notices (/usr/share/doc/sane-linux)"
+	mkdir -p "$ROOTFS/usr/share/doc/sane-linux/licenses"
+	install -m 0644 "$REPO_ROOT/THIRD_PARTY_LICENSES.md" \
+		"$ROOTFS/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
+	install -m 0644 "$REPO_ROOT/SOURCE-OFFER.md" \
+		"$ROOTFS/usr/share/doc/sane-linux/SOURCE-OFFER.md"
+	cp -a "$REPO_ROOT/licenses/." "$ROOTFS/usr/share/doc/sane-linux/licenses/"
+}
+
 write_etc() {
 	log "writing /etc (init.conf, passwd, group, shadow, doas.conf, issue, hostname, fstab)"
 	cat > "$ROOTFS/etc/init.conf" <<'EOF'
@@ -677,6 +687,7 @@ make_dev_nodes
 install_ninit
 install_networking
 install_reliability
+install_license_notices
 write_etc
 pack_initramfs
 summary
