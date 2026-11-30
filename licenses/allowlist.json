@@ -31,7 +31,7 @@
     "sha256": "be523954ad673a78c9cdfd3d473a8d39609f5901adfcc68402c67dc037a64c7e"
   },
   {
-    "path": "packages/kernel/x/lib/modules/*.ko",
+    "path": "packages/kernel/x/lib/modules/**/*.ko",
     "match": "glob",
     "component": "Linux kernel modules 6.6.134",
     "license": "GPL-2.0-only",
@@ -39,13 +39,6 @@
   },
   {
     "path": "packages/disk-tools/x/usr/sbin/mkfs.fat",
-    "component": "dosfstools",
-    "license": "GPL-3.0-only",
-    "source_ref": "dosfstools-ubuntu-4.2-1.2build1-source.tar.gz in v1.2.1-source",
-    "sha256": "3bded05c428857023571416308f0ecf0fce2f9d44f0e5b7ec3b371c1350f45a4"
-  },
-  {
-    "path": "packages/disk-tools/x/usr/sbin/mkfs.vfat",
     "component": "dosfstools",
     "license": "GPL-3.0-only",
     "source_ref": "dosfstools-ubuntu-4.2-1.2build1-source.tar.gz in v1.2.1-source",

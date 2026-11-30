@@ -7,7 +7,8 @@ Stdlib only. The allowlist is a JSON list of entries:
    "sha256": "optional", "match": "exact|glob"}
 
 - `match: exact` compares the repo-relative path exactly.
-- `match: glob` uses fnmatch, e.g. packages/kernel/x/lib/modules/*.ko.
+- `match: glob` uses POSIX-like globbing: `*` and `?` do not cross `/`;
+  `**` matches any number of path segments, including none.
 - `sha256` is optional; when present every matched ELF file is checked, and
   exact pinned entries are also checked when the payload is not ELF (vmlinuz).
 - Symlinks are skipped because applet symlinks are not independent payloads;
@@ -17,9 +18,10 @@ Stdlib only. The allowlist is a JSON list of entries:
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import hashlib
 import json
+import re
+import sys
 from pathlib import Path
 
 
@@ -46,10 +48,70 @@ def iter_elf_files(root: Path):
             yield p, None
 
 
-def matches(path: str, entry: dict) -> bool:
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate the allowlist glob dialect into an anchored regex."""
+    out = ["^"]
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "*":
+            if i + 1 < len(pattern) and pattern[i + 1] == "*":
+                i += 2
+                if i < len(pattern) and pattern[i] == "/":
+                    out.append("(?:.*/)?")
+                    i += 1
+                else:
+                    out.append(".*")
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif char == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(char))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def matches(path: str, entry: dict, cache: dict[str, re.Pattern[str]]) -> bool:
+    pattern = entry["path"]
     if entry.get("match", "exact") == "glob":
-        return fnmatch.fnmatch(path, entry["path"])
-    return path == entry["path"]
+        regex = cache.get(pattern)
+        if regex is None:
+            regex = glob_to_regex(pattern)
+            cache[pattern] = regex
+        return bool(regex.match(path))
+    return path == pattern
+
+
+def load_allowlist(path: Path) -> list[dict]:
+    try:
+        data = json.loads(path.read_text())
+    except OSError as exc:
+        print(f"FAIL: cannot read allowlist {path}: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    except json.JSONDecodeError as exc:
+        print(f"FAIL: invalid JSON in allowlist {path}: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+    if not isinstance(data, list):
+        print(f"FAIL: allowlist {path} must contain a JSON list", file=sys.stderr)
+        raise SystemExit(1)
+
+    for index, entry in enumerate(data):
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            print(f"FAIL: allowlist entry {index} is missing a string path", file=sys.stderr)
+            raise SystemExit(1)
+        if entry.get("match", "exact") not in ("exact", "glob"):
+            print(f"FAIL: allowlist entry {index} has an invalid match mode", file=sys.stderr)
+            raise SystemExit(1)
+        digest = entry.get("sha256")
+        if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", digest):
+            print(f"FAIL: allowlist entry {index} has an invalid sha256", file=sys.stderr)
+            raise SystemExit(1)
+    return data
 
 
 def main() -> int:
@@ -57,15 +119,25 @@ def main() -> int:
     ap.add_argument("--root", action="append", required=True,
                     help="Directory to scan; may be repeated.")
     ap.add_argument("--allowlist", default="licenses/allowlist.json")
+    ap.add_argument("--repo-root", default=".",
+                    help="Base for relative paths; defaults to the current directory.")
     args = ap.parse_args()
 
-    entries = json.loads(Path(args.allowlist).read_text())
-    base = Path(args.allowlist).resolve().parent.parent
-    failures = []
+    base = Path(args.repo_root).resolve()
+    allowlist_path = Path(args.allowlist)
+    if not allowlist_path.is_absolute():
+        allowlist_path = base / allowlist_path
+    entries = load_allowlist(allowlist_path)
+
+    cache: dict[str, re.Pattern[str]] = {}
+    failures: list[tuple[str, str]] = []
     checked = 0
+    scanned: set[str] = set()
 
     for root_arg in args.root:
         root = Path(root_arg)
+        if not root.is_absolute():
+            root = base / root
         if not root.exists():
             failures.append((root_arg, "scan root does not exist"))
             continue
@@ -77,14 +149,21 @@ def main() -> int:
             if error:
                 failures.append((rel, error))
                 continue
+            scanned.add(rel)
             checked += 1
-            entry = next((e for e in entries if matches(rel, e)), None)
-            if entry is None:
+            matching = [entry for entry in entries if matches(rel, entry, cache)]
+            if not matching:
                 failures.append((rel, "not registered in licenses/allowlist.json"))
                 continue
-            expected = entry.get("sha256")
-            if expected:
-                actual = sha256_of(elf)
+            for entry in matching:
+                expected = entry.get("sha256")
+                if not expected:
+                    continue
+                try:
+                    actual = sha256_of(elf)
+                except OSError as exc:
+                    failures.append((rel, f"cannot hash: {exc}"))
+                    continue
                 if actual != expected:
                     failures.append(
                         (rel,
@@ -98,11 +177,20 @@ def main() -> int:
         if not expected or entry.get("match", "exact") == "glob":
             continue
         rel = entry["path"]
+        if rel in scanned:
+            continue
         path = base / rel
         if not path.exists():
             failures.append((rel, "expected binary is missing"))
             continue
-        actual = sha256_of(path)
+        if path.is_symlink():
+            failures.append((rel, "pinned artifact must be a regular file"))
+            continue
+        try:
+            actual = sha256_of(path)
+        except OSError as exc:
+            failures.append((rel, f"cannot hash: {exc}"))
+            continue
         if actual != expected:
             failures.append(
                 (rel,
@@ -110,7 +198,6 @@ def main() -> int:
                  "Update the allowlist and its source asset in the same PR."))
 
     if failures:
-        failures = list(dict.fromkeys(failures))
         print(f"FAIL: {len(failures)} unlicensed or mismatched artifact(s)")
         for rel, why in failures:
             print(f"  - {rel}: {why}")
