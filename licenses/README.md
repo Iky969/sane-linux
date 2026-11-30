@@ -31,6 +31,7 @@ For the GPL-2.0-only binaries shipped in S.A.N.E Linux images, see
 glob, its license, and its source reference. First-party packages are marked
 with `first_party: true` so they are not mistaken for third-party GPL payloads.
 `*` and `?` in globs do not cross `/`; use `**` for recursive matching.
+Unreadable files or directories fail the gate rather than being skipped.
 Optional `sha256` fields pin critical binaries (BusyBox, kernel, dosfstools);
 when present they are checked for every matched regular file. Applet symlinks
 are skipped because they are aliases, not independent payloads; a new regular

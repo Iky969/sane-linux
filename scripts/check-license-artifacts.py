@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -33,19 +34,24 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
-def iter_elf_files(root: Path):
-    """Yield (path, error). Unreadable candidates are reported, not skipped."""
-    for p in sorted(root.rglob("*")):
-        if p.is_symlink() or not p.is_file():
-            continue
-        try:
-            with p.open("rb") as f:
-                magic = f.read(4)
-        except OSError as exc:
-            yield p, f"cannot read: {exc}"
-            continue
-        if magic == b"\x7fELF":
-            yield p, None
+def iter_elf_files(root: Path, on_error=None):
+    """Yield (path, error). Unreadable candidates and directories are reported."""
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_error,
+                                               followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        for name in filenames:
+            p = Path(dirpath) / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                with p.open("rb") as f:
+                    magic = f.read(4)
+            except OSError as exc:
+                yield p, f"cannot read: {exc}"
+                continue
+            if magic == b"\x7fELF":
+                yield p, None
 
 
 def glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -104,6 +110,12 @@ def load_allowlist(path: Path) -> list[dict]:
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
             print(f"FAIL: allowlist entry {index} is missing a string path", file=sys.stderr)
             raise SystemExit(1)
+        for field in ("license", "source_ref"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value.strip():
+                print(f"FAIL: allowlist entry {index} is missing a non-empty {field}",
+                      file=sys.stderr)
+                raise SystemExit(1)
         if entry.get("match", "exact") not in ("exact", "glob"):
             print(f"FAIL: allowlist entry {index} has an invalid match mode", file=sys.stderr)
             raise SystemExit(1)
@@ -134,6 +146,11 @@ def main() -> int:
     checked = 0
     scanned: set[str] = set()
 
+    def on_scan_error(exc: OSError) -> None:
+        filename = getattr(exc, "filename", None)
+        failures.append((str(filename) if filename else "scan root",
+                         f"cannot scan: {exc}"))
+
     for root_arg in args.root:
         root = Path(root_arg)
         if not root.is_absolute():
@@ -141,7 +158,7 @@ def main() -> int:
         if not root.exists():
             failures.append((root_arg, "scan root does not exist"))
             continue
-        for elf, error in iter_elf_files(root):
+        for elf, error in iter_elf_files(root, on_scan_error):
             try:
                 rel = elf.relative_to(base).as_posix()
             except ValueError:
