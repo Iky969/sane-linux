@@ -43,7 +43,7 @@ Complete corresponding source for the release BusyBox binary is available at:
 The version-pinned build script that configures, compiles, and installs this
 BusyBox is included alongside the tarball:
 
-- <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/build-rootfs-1.36.1.sh>
+- <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/build-rootfs-1.36.1.sh?download=1>
 
 ## Contact
 
