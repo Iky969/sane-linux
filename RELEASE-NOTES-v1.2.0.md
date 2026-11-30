@@ -1,5 +1,10 @@
 # S.A.N.E Linux v1.2.0 Release Notes
 
+> **Document status (2026-11-30):** This file preserves the original v1.2.0
+> release notes. The licensing, provenance, source-availability, and
+> license-check work added after that release is recorded in the addendum in
+> section 6. For the current source offer, see [`SOURCE-OFFER.md`](SOURCE-OFFER.md).
+
 ## 1. Overview
 S.A.N.E Linux v1.2.0 is a major milestone release delivering production-grade init lifecycle control, fail-closed privilege drop semantics, a full POSIX-compliant package manager (`spm`) with atomic transactions and hardened archive validation, guest offline installer support for BIOS and UEFI GPT systems, immutable upstream kernel toolchain pinning, and root-owned deterministic initramfs generation.
 
