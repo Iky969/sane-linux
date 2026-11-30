@@ -1,18 +1,9 @@
 [
   {
-    "path": "packages/ninit/x/**",
-    "match": "glob",
-    "component": "ninit and its companion utilities",
+    "path": "packages/ninit/x/sbin/init",
+    "component": "ninit",
     "license": "MIT",
     "source_ref": "ninit.c and scripts/ in this repository",
-    "first_party": true
-  },
-  {
-    "path": "packages/spm/x/**",
-    "match": "glob",
-    "component": "S.A.N.E Package Manager (spm)",
-    "license": "MIT",
-    "source_ref": "scripts/spm in this repository",
     "first_party": true
   },
   {
@@ -52,18 +43,6 @@
   },
   {
     "path": "packages/disk-tools/x/usr/sbin/mke2fs",
-    "component": "e2fsprogs",
-    "license": "GPL-2.0-only",
-    "source_ref": "https://e2fsprogs.sourceforge.net/"
-  },
-  {
-    "path": "packages/disk-tools/x/usr/sbin/mkfs.ext2",
-    "component": "e2fsprogs",
-    "license": "GPL-2.0-only",
-    "source_ref": "https://e2fsprogs.sourceforge.net/"
-  },
-  {
-    "path": "packages/disk-tools/x/usr/sbin/mkfs.ext4",
     "component": "e2fsprogs",
     "license": "GPL-2.0-only",
     "source_ref": "https://e2fsprogs.sourceforge.net/"
