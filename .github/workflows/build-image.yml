@@ -28,7 +28,7 @@ jobs:
       - name: Build rootfs and initramfs
         run: |
           make
-          sudo env SANE_WEAK_DEFAULT_CREDS=1 JOBS=$(nproc) sh ./scripts/build-rootfs.sh
+          sudo env BUSYBOX_MODE=source BB_URL=https://distfiles.alpinelinux.org/distfiles/v3.20/busybox-1.36.1.tar.bz2 SANE_WEAK_DEFAULT_CREDS=1 JOBS=$(nproc) sh ./scripts/build-rootfs.sh
           test -s distro/initramfs.cpio.gz
           sudo chown -R $(id -u):$(id -g) distro/
 
