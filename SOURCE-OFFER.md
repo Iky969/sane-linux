@@ -56,6 +56,22 @@ BusyBox is included alongside the tarball:
 
 - <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/build-rootfs-1.36.1.sh?download=1>
 
+## GPL-3.0 components and Installation Information
+
+The `mkfs.fat` binary in `packages/disk-tools/x/usr/sbin/mkfs.fat` is
+dosfstools 4.2, built by `GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0` (Ubuntu
+Resolute 26.04). Its complete corresponding source is published as:
+
+- Asset: <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/dosfstools-ubuntu-4.2-1.2build1-source.tar.gz?download=1>
+- Asset SHA-256: `482fc49a6655b268c2b2cd56976e9422d86a2d50fb60bee6130297f08c560bc7`
+- Binary SHA-256: `3bded05c428857023571416308f0ecf0fce2f9d44f0e5b7ec3b371c1350f45a4`
+
+No GCC or glibc binary from the clawrza toolchain recipes is distributed in
+S.A.N.E release images; those paths ship recipes only. S.A.N.E also does not
+ship a signed bootloader or any key that prevents a recipient from installing a
+modified version of a GPL-3.0 component. If that changes, the required
+Installation Information will be published alongside the image.
+
 ## Contact
 
 Requests for the source, questions about this offer, or requests for a physical

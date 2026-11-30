@@ -12,4 +12,6 @@ Redistributors must keep LICENSE, THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md
 with the image. Binary BusyBox is distributed together with its complete
 corresponding source in the `v1.2.1-source` GitHub Release assets; the Linux
 kernel binary is accompanied by its source through the written offer in
-SOURCE-OFFER.md. No recipient needs to obtain those sources separately.
+SOURCE-OFFER.md; the GPL-3.0 `mkfs.fat` binary is accompanied by the Ubuntu
+dosfstools source in the same release. No recipient needs to obtain those
+sources separately.
