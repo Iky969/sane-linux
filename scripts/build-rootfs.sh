@@ -140,8 +140,13 @@ build_busybox_source() {
 	fi
 
 	if [ ! -f "$src/.config" ]; then
-		info "make defconfig"
-		( cd "$src" && make defconfig >/dev/null ) || { bb_fail "make defconfig failed"; return 1; }
+		if [ -f "$REPO_ROOT/packages/busybox/config-$BB_VERSION" ]; then
+			info "using committed config-$BB_VERSION"
+			cp "$REPO_ROOT/packages/busybox/config-$BB_VERSION" "$src/.config"
+		else
+			info "make defconfig"
+			( cd "$src" && make defconfig >/dev/null ) || { bb_fail "make defconfig failed"; return 1; }
+		fi
 	fi
 
 	# This option is written on every run, not only when .config is created, so a
