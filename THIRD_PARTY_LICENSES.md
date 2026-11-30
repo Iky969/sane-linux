@@ -18,7 +18,7 @@ and the written GPL source offer is in [`SOURCE-OFFER.md`](SOURCE-OFFER.md).
 | doas (OpenDoas) | 6.8.2 | ISC | <https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.gz> |
 | Limine bootloader (BIOS/UEFI payloads) | 12.9.6 | BSD-2-Clause | <https://github.com/Limine-Bootloader/Limine/releases/download/v12.9.6/limine-binary.tar.xz> (license in upstream `COPYING`) |
 | ca-certificates bundle | 2024.11 (S.A.N.E package; upstream bundle varies by build host, e.g. `20250419+deb13u1`) | Individual CA terms; Debian `ca-certificates` packaging GPL-2.0+ | <https://salsa.debian.org/debian/ca-certificates> |
-| disk-tools (`sgdisk`, `mke2fs`, `mkfs.fat`) | 1.0.0 (S.A.N.E package; `mkfs.fat` 4.2 from Ubuntu `4.2-1.2build1`) | GPL-2.0 (gptfdisk, e2fsprogs), GPL-3.0 (dosfstools) | dosfstools source in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source) as `dosfstools-ubuntu-4.2-1.2build1-source.tar.gz`; upstream <https://github.com/dosfstools/dosfstools> |
+| disk-tools (`sgdisk`, `mke2fs`, `mkfs.fat`) | 1.0.0 (S.A.N.E package; `mkfs.fat` 4.2 from Ubuntu `4.2-1.2build1`) | GPL-2.0 (gptfdisk, e2fsprogs), GPL-3.0 (dosfstools) | dosfstools source in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source) as `dosfstools-ubuntu-4.2-1.2build1-source.tar.gz`; upstream gptfdisk <https://sourceforge.net/projects/gptfdisk/>, e2fsprogs <https://e2fsprogs.sourceforge.net/>, dosfstools <https://github.com/dosfstools/dosfstools> |
 
 ## Source availability
 

@@ -19,6 +19,16 @@ patches, and DSC, is published as:
 - <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/dosfstools-ubuntu-4.2-1.2build1-source.tar.gz?download=1>
 - Source bundle SHA-256: `482fc49a6655b268c2b2cd56976e9422d86a2d50fb60bee6130297f08c560bc7`
 
+## How the binary was obtained
+
+The binary was committed directly in commit `0dbc358` ("feat(pkg): package
+format specification, deterministic builder & base distro recipes"), copied
+from the Ubuntu Resolute build host's `/usr/sbin/mkfs.fat` at that time. There
+is no fetch/build step for it in this repository: `packages/disk-tools/build.sh`
+only verifies that the pre-committed file exists, is an ELF, and has no
+`PT_INTERP`. To reproduce the binary, install `dosfstools 4.2-1.2build1` on
+Ubuntu Resolute and copy `/usr/sbin/mkfs.fat`.
+
 S.A.N.E Linux does not modify dosfstools. `sgdisk` and `mke2fs` come from
 gptfdisk and e2fsprogs respectively; those remain GPL-2.0 components covered by
 `THIRD_PARTY_LICENSES.md`.
