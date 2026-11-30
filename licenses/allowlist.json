@@ -16,25 +16,12 @@
     "first_party": true
   },
   {
-    "path": "packages/busybox/x/bin/busybox",
+    "path": "packages/busybox/x/**",
+    "match": "glob",
     "component": "BusyBox (Ubuntu build)",
     "license": "GPL-2.0-only",
     "source_ref": "busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz in v1.2.1-source",
     "sha256": "8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7"
-  },
-  {
-    "path": "packages/busybox/x/bin/*",
-    "match": "glob",
-    "component": "BusyBox applets (hardlink/symlink aliases of the packaged BusyBox)",
-    "license": "GPL-2.0-only",
-    "source_ref": "Same BusyBox upstream source as the packaged binary in v1.2.1-source"
-  },
-  {
-    "path": "packages/busybox/x/sbin/*",
-    "match": "glob",
-    "component": "BusyBox applets (hardlink/symlink aliases of the packaged BusyBox)",
-    "license": "GPL-2.0-only",
-    "source_ref": "Same BusyBox upstream source as the packaged binary in v1.2.1-source"
   },
   {
     "path": "packages/kernel/x/boot/vmlinuz-virt",

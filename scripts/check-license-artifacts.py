@@ -8,7 +8,10 @@ Stdlib only. The allowlist is a JSON list of entries:
 
 - `match: exact` compares the repo-relative path exactly.
 - `match: glob` uses fnmatch, e.g. packages/kernel/x/lib/modules/*.ko.
-- `sha256` is optional; when present it must match the binary's digest.
+- `sha256` is optional; when present every matched ELF file is checked, and
+  exact pinned entries are also checked when the payload is not ELF (vmlinuz).
+- Symlinks are skipped because applet symlinks are not independent payloads;
+  a new regular ELF still fails unless it is registered here.
 - `first_party: true` marks entries whose source is this repository itself.
 """
 from __future__ import annotations
@@ -17,7 +20,6 @@ import argparse
 import fnmatch
 import hashlib
 import json
-import os
 from pathlib import Path
 
 
@@ -30,18 +32,18 @@ def sha256_of(path: Path) -> str:
 
 
 def iter_elf_files(root: Path):
-    if not root.exists():
-        return
+    """Yield (path, error). Unreadable candidates are reported, not skipped."""
     for p in sorted(root.rglob("*")):
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             continue
         try:
             with p.open("rb") as f:
                 magic = f.read(4)
-        except OSError:
+        except OSError as exc:
+            yield p, f"cannot read: {exc}"
             continue
         if magic == b"\x7fELF":
-            yield p
+            yield p, None
 
 
 def matches(path: str, entry: dict) -> bool:
@@ -58,16 +60,23 @@ def main() -> int:
     args = ap.parse_args()
 
     entries = json.loads(Path(args.allowlist).read_text())
+    base = Path(args.allowlist).resolve().parent.parent
     failures = []
     checked = 0
 
     for root_arg in args.root:
         root = Path(root_arg)
-        for elf in iter_elf_files(root):
+        if not root.exists():
+            failures.append((root_arg, "scan root does not exist"))
+            continue
+        for elf, error in iter_elf_files(root):
             try:
-                rel = elf.relative_to(Path.cwd()).as_posix()
+                rel = elf.relative_to(base).as_posix()
             except ValueError:
                 rel = elf.as_posix()
+            if error:
+                failures.append((rel, error))
+                continue
             checked += 1
             entry = next((e for e in entries if matches(rel, e)), None)
             if entry is None:
@@ -80,9 +89,28 @@ def main() -> int:
                     failures.append(
                         (rel,
                          f"sha256 mismatch: expected {expected}, got {actual}. "
-                         f"Update the allowlist and its source asset in the same PR."))
+                         "Update the allowlist and its source asset in the same PR."))
+
+    # Pinned exact entries are checked even when the payload is not ELF, e.g.
+    # vmlinuz. Glob entries were already checked for every ELF they matched.
+    for entry in entries:
+        expected = entry.get("sha256")
+        if not expected or entry.get("match", "exact") == "glob":
+            continue
+        rel = entry["path"]
+        path = base / rel
+        if not path.exists():
+            failures.append((rel, "expected binary is missing"))
+            continue
+        actual = sha256_of(path)
+        if actual != expected:
+            failures.append(
+                (rel,
+                 f"sha256 mismatch: expected {expected}, got {actual}. "
+                 "Update the allowlist and its source asset in the same PR."))
 
     if failures:
+        failures = list(dict.fromkeys(failures))
         print(f"FAIL: {len(failures)} unlicensed or mismatched artifact(s)")
         for rel, why in failures:
             print(f"  - {rel}: {why}")
