@@ -70,3 +70,34 @@ S.A.N.E Linux v1.2.0 is a major milestone release delivering production-grade in
   - **Guidance for Package Authors & System Deployers**:
     - Kernel and bootloader installation scripts must perform staging and copy operations within the same filesystem or explicitly handle cross-device copying when updating `/boot`.
     - Never attempt to symlink `/boot/vmlinuz` to a versioned kernel binary on a FAT32 ESP partition.
+
+---
+
+## 6. Addendum 2026-11-30 — Licensing, provenance & source availability
+
+This addendum records the follow-up licensing work that landed after the
+original v1.2.0 release. It does not change the historical feature list above.
+
+- Full license texts are bundled under `licenses/`, with provenance recorded in
+  `licenses/README.md`.
+- `SOURCE-OFFER.md` carries the written offer for complete corresponding
+  source, valid for at least three years after the last distribution of the
+  covered binaries.
+- The permanent source release is `v1.2.1-source`:
+  <https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source>. It
+  contains the kernel bundle, both BusyBox source variants, the dosfstools
+  source package, and the pinned `build-rootfs-1.36.1.sh` script.
+- `packages/kernel/PROVENANCE` and `packages/disk-tools/PROVENANCE` record the
+  exact upstreams, hashes, and build paths of the shipped kernel and
+  dosfstools binaries.
+- A canonical `packages/busybox/config-1.36.1` is committed and consumed by
+  `scripts/build-rootfs.sh`.
+- A new license-check workflow, `.github/workflows/license-check.yml`, runs
+  `scripts/check-license-artifacts.py` against `packages/` and the built
+  `distro/packages/` output, using `licenses/allowlist.json`. Unknown ELF
+  binaries or hash mismatches now fail the build instead of slipping through
+  unnoticed.
+- Phase 4 (history rewrite with `git filter-repo`) is deliberately **not**
+  executed. It is recorded as an archive note only, because source offers and
+  release assets already satisfy the GPL obligations without rewriting public
+  history.

@@ -23,3 +23,13 @@ above are recorded for verification.
 For the GPL-2.0-only binaries shipped in S.A.N.E Linux images, see
 [`SOURCE-OFFER.md`](../SOURCE-OFFER.md) and
 [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).
+
+## License artifact allowlist
+
+`allowlist.json` is consumed by `scripts/check-license-artifacts.py` and by the
+`license-check` GitHub Actions workflow. Each entry names a binary path or
+glob, its license, and its source reference. First-party packages are marked
+with `first_party: true` so they are not mistaken for third-party GPL payloads.
+Optional `sha256` fields pin critical binaries (BusyBox, kernel, dosfstools).
+When adding a new binary, update this file and `THIRD_PARTY_LICENSES.md` in the
+same PR, and publish its source asset if it is third-party.
