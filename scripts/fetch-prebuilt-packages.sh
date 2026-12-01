@@ -30,7 +30,19 @@ esac
 # of paths and prints the first missing path.
 missing_required() {
     while IFS= read -r rel; do
-        [ -e "$REPO_ROOT/$rel" ] || { printf '%s\n' "$rel"; return 1; }
+        path="$REPO_ROOT/$rel"
+        if [ ! -e "$path" ]; then
+            printf '%s\n' "$rel"
+            return 1
+        fi
+        case "$rel" in
+            packages/busybox/x/bin/busybox|packages/disk-tools/x/usr/sbin/mkfs.fat|packages/disk-tools/x/usr/sbin/sgdisk|packages/doas/x/usr/bin/doas|packages/wpa-supplicant/x/usr/bin/wpa_supplicant|packages/limine-static/x/usr/bin/limine|packages/ninit/x/sbin/init)
+                [ -x "$path" ] || { printf '%s\n' "$rel"; return 1; }
+                ;;
+            packages/kernel/x/boot/vmlinuz-virt|packages/kernel/x/lib/modules/ext4.ko)
+                [ -f "$path" ] || { printf '%s\n' "$rel"; return 1; }
+                ;;
+        esac
     done <<'EOF'
 packages/busybox/x/bin/busybox
 packages/kernel/x/boot/vmlinuz-virt

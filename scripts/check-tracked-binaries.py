@@ -26,31 +26,58 @@ def index_entries() -> list[tuple[str, str]]:
     return entries
 
 
+def blob_size(sha: str) -> int | None:
+    result = subprocess.run(
+        ["git", "cat-file", "-s", sha],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    return int(result.stdout.strip())
+
+
+def blob_prefix(sha: str, limit: int = 8) -> bytes:
+    """Read only the first bytes of an indexed blob; do not buffer the payload."""
+    proc = subprocess.Popen(
+        ["git", "cat-file", "blob", sha],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+    try:
+        return proc.stdout.read(limit)
+    finally:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
 def main() -> int:
     bad = []
-    entries = index_entries()
-    if entries:
-        proc = subprocess.Popen(
-            ["git", "cat-file", "--batch"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-        for sha, path in entries:
-            proc.stdin.write((sha + "\n").encode())
-            proc.stdin.flush()
-            header = proc.stdout.readline().split()
-            if len(header) != 3:
-                continue
-            size = int(header[2])
-            prefix = proc.stdout.read(min(size, 8))
-            if size > len(prefix):
-                proc.stdout.read(size - len(prefix))
-            proc.stdout.read(1)
-            if any(prefix.startswith(magic) for magic in MAGICS):
-                bad.append(path)
-        proc.stdin.close()
-        proc.wait()
+    failed = []
+    for sha, path in index_entries():
+        size = blob_size(sha)
+        if size is None:
+            failed.append(path)
+            continue
+        if size == 0:
+            continue
+        prefix = blob_prefix(sha)
+        if not prefix:
+            failed.append(path)
+            continue
+        if any(prefix.startswith(magic) for magic in MAGICS):
+            bad.append(path)
+
+    if failed:
+        print("FAIL: could not inspect tracked blobs:")
+        for path in failed:
+            print(f"  - {path}")
+        return 1
 
     if bad:
         print("FAIL: tracked package binaries are not allowed:")
