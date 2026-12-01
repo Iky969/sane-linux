@@ -1,0 +1,112 @@
+[
+  {
+    "path": "packages/ninit/x/sbin/init",
+    "component": "ninit",
+    "license": "MIT",
+    "source_ref": "ninit.c and scripts/ in this repository",
+    "first_party": true
+  },
+  {
+    "path": "packages/busybox/x/**",
+    "match": "glob",
+    "component": "BusyBox (Ubuntu build)",
+    "license": "GPL-2.0-only",
+    "source_ref": "busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz in v1.2.1-source",
+    "sha256": "8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7"
+  },
+  {
+    "path": "packages/kernel/x/boot/vmlinuz-virt",
+    "component": "Linux kernel 6.6.134 virt flavor",
+    "license": "GPL-2.0-only",
+    "source_ref": "linux-6.6.134-sane-source.tar.gz in v1.2.1-source",
+    "sha256": "be523954ad673a78c9cdfd3d473a8d39609f5901adfcc68402c67dc037a64c7e"
+  },
+  {
+    "path": "packages/kernel/x/lib/modules/**/*.ko",
+    "match": "glob",
+    "component": "Linux kernel modules 6.6.134",
+    "license": "GPL-2.0-only",
+    "source_ref": "linux-6.6.134-sane-source.tar.gz in v1.2.1-source"
+  },
+  {
+    "path": "packages/disk-tools/x/usr/sbin/mkfs.fat",
+    "component": "dosfstools",
+    "license": "GPL-3.0-only",
+    "source_ref": "dosfstools-ubuntu-4.2-1.2build1-source.tar.gz in v1.2.1-source",
+    "sha256": "3bded05c428857023571416308f0ecf0fce2f9d44f0e5b7ec3b371c1350f45a4"
+  },
+  {
+    "path": "packages/disk-tools/x/usr/sbin/sgdisk",
+    "component": "gptfdisk",
+    "license": "GPL-2.0-only",
+    "source_ref": "https://sourceforge.net/projects/gptfdisk/"
+  },
+  {
+    "path": "packages/disk-tools/x/usr/sbin/mke2fs",
+    "component": "e2fsprogs",
+    "license": "GPL-2.0-only",
+    "source_ref": "https://e2fsprogs.sourceforge.net/"
+  },
+  {
+    "path": "packages/curl/x/usr/bin/curl",
+    "component": "curl",
+    "license": "curl license (MIT/X derivative)",
+    "source_ref": "licenses/curl.txt and curl 8.11.0 upstream"
+  },
+  {
+    "path": "packages/doas/x/usr/bin/doas",
+    "component": "OpenDoas",
+    "license": "ISC",
+    "source_ref": "https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.gz"
+  },
+  {
+    "path": "packages/libressl/x/usr/bin/openssl",
+    "component": "LibreSSL",
+    "license": "ISC (includes OpenSSL-derived code)",
+    "source_ref": "https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.9.2.tar.gz"
+  },
+  {
+    "path": "packages/libressl/x/usr/bin/ocspcheck",
+    "component": "LibreSSL",
+    "license": "ISC (includes OpenSSL-derived code)",
+    "source_ref": "https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.9.2.tar.gz"
+  },
+  {
+    "path": "packages/limine-static/x/usr/bin/limine",
+    "component": "Limine bootloader",
+    "license": "BSD-2-Clause",
+    "source_ref": "https://github.com/Limine-Bootloader/Limine/releases/download/v12.9.6/limine-binary.tar.xz"
+  },
+  {
+    "path": "packages/wpa-supplicant/x/usr/bin/wpa_supplicant",
+    "component": "wpa_supplicant",
+    "license": "BSD-3-Clause (GPL-2.0 alternative)",
+    "source_ref": "https://w1.fi/releases/wpa_supplicant-2.10.tar.gz"
+  },
+  {
+    "path": "packages/wpa-supplicant/x/usr/bin/wpa_cli",
+    "component": "wpa_supplicant",
+    "license": "BSD-3-Clause (GPL-2.0 alternative)",
+    "source_ref": "https://w1.fi/releases/wpa_supplicant-2.10.tar.gz"
+  },
+  {
+    "path": "packages/musl/x/usr/lib/libc.so",
+    "component": "musl libc",
+    "license": "MIT",
+    "source_ref": "https://musl.libc.org/releases/musl-1.2.5.tar.gz"
+  },
+  {
+    "path": "packages/musl/x/lib/ld-musl-*.so.*",
+    "match": "glob",
+    "component": "musl libc dynamic loader",
+    "license": "MIT",
+    "source_ref": "https://musl.libc.org/releases/musl-1.2.5.tar.gz"
+  },
+  {
+    "path": "packages/musl/x/usr/lib/*.o",
+    "match": "glob",
+    "component": "musl libc startup objects",
+    "license": "MIT",
+    "source_ref": "https://musl.libc.org/releases/musl-1.2.5.tar.gz"
+  }
+]

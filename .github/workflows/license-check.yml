@@ -1,0 +1,32 @@
+name: license-check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  license-artifacts:
+    name: License & provenance artifact check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential busybox-static python3 tar xz-utils curl
+
+      - name: Build base packages
+        run: make packages
+
+      - name: Check ELF artifacts against the license allowlist
+        run: |
+          python3 scripts/check-license-artifacts.py \
+            --root packages \
+            --root distro/packages \
+            --allowlist licenses/allowlist.json
