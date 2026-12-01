@@ -6,6 +6,16 @@ PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd -P)"
 OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
+# The kernel package needs the prebuilt storage modules when the cache has not
+# been populated yet. The payload lives in a release asset, not in git.
+if [ ! -f "$PKG_DIR/x/lib/modules/ext4.ko" ]; then
+    sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
+fi
+if [ ! -f "$PKG_DIR/x/lib/modules/ext4.ko" ]; then
+    printf 'ERROR: kernel storage modules are missing; run `make prebuilt` (do not set SANE_PREBUILT_MODE=none).\n' >&2
+    exit 1
+fi
+
 CACHE_DIR="$REPO_ROOT/distro/cache"
 KERNEL_CACHE="$CACHE_DIR/vmlinuz-virt-v3.20"
 

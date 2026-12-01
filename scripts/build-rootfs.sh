@@ -54,6 +54,11 @@ ROOTFS=${ROOTFS:-$DISTRO_DIR/rootfs}
 INITRAMFS=${INITRAMFS:-$DISTRO_DIR/initramfs.cpio.gz}
 PKG_INSTALL=$BUILD_DIR/busybox-install
 
+# Package payloads are build outputs and live in a release asset. The rootfs
+# needs the prebuilt doas/wpa_supplicant payloads when available; source builds
+# remain possible with SANE_PREBUILT_MODE=none.
+sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
+
 BB_VERSION=${BB_VERSION:-1.36.1}
 BB_URL=${BB_URL:-https://busybox.net/downloads/busybox-$BB_VERSION.tar.bz2}
 # An unset checksum selects the pinned default; an explicitly empty one is

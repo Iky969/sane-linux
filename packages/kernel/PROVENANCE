@@ -44,5 +44,8 @@ patch, APKBUILD, all five Alpine patches, all lts/virt configs, and a
 
 - Path: `packages/kernel/x/boot/vmlinuz-virt`
 - SHA-256: `be523954ad673a78c9cdfd3d473a8d39609f5901adfcc68402c67dc037a64c7e`
+- Distribution: the binary is **not committed to git**; it is published in the
+  `v1.2.1-prebuilt` package-payload asset and fetched by
+  `scripts/fetch-prebuilt-packages.sh`.
 
 The written source offer is in `SOURCE-OFFER.md` at the repository root.

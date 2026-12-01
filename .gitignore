@@ -24,6 +24,31 @@ __pycache__/
 /distro/qemu.log
 /distro/qemu-image*.log
 
+# payload paket: build output, bukan source. Ambil dengan `make prebuilt`.
+packages/*/x/bin/
+packages/busybox/x/sbin/
+packages/*/x/sbin/init
+packages/*/x/boot/
+packages/*/x/lib/ld-musl-*.so.*
+packages/*/x/lib/modules/
+packages/*/x/usr/bin/curl
+packages/*/x/usr/bin/doas
+packages/*/x/usr/bin/limine
+packages/*/x/usr/bin/openssl
+packages/*/x/usr/bin/ocspcheck
+packages/*/x/usr/bin/wpa_cli
+packages/*/x/usr/bin/wpa_supplicant
+packages/*/x/usr/lib/*.a
+packages/*/x/usr/lib/*.o
+packages/*/x/usr/lib/*.so*
+packages/*/x/usr/sbin/
+packages/*/x/usr/share/limine/
+packages/*/x/etc/ssl/cert.pem
+
+# generated package manifests (build-package.sh regenerates deterministically)
+packages/*/.META/files
+packages/*/.META/sha256
+
 # dokumen operasional & laporan lokal
 LAPORAN-*.md
 AUDIT-*.md

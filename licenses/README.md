@@ -24,6 +24,14 @@ For the GPL-2.0-only binaries shipped in S.A.N.E Linux images, see
 [`SOURCE-OFFER.md`](../SOURCE-OFFER.md) and
 [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).
 
+## Prebuilt package payloads
+
+The binaries under `packages/*/x` are build outputs and are not committed to
+git. They are published as `sane-packages-prebuilt-v1.2.1.tar.xz` in the
+[`v1.2.1-prebuilt`](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-prebuilt)
+release and fetched by `scripts/fetch-prebuilt-packages.sh`. The source offer
+and license notices above apply to those payloads as well.
+
 ## License artifact allowlist
 
 `allowlist.json` is consumed by `scripts/check-license-artifacts.py` and by the

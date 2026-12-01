@@ -92,6 +92,9 @@ original v1.2.0 release. It does not change the historical feature list above.
   <https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source>. It
   contains the kernel bundle, both BusyBox source variants, the dosfstools
   source package, and the pinned `build-rootfs-1.36.1.sh` script.
+- Generated package payloads are published separately as
+  `v1.2.1-prebuilt` and are no longer committed to git; `make prebuilt` fetches
+  and verifies the asset.
 - `packages/kernel/PROVENANCE` and `packages/disk-tools/PROVENANCE` record the
   exact upstreams, hashes, and build paths of the shipped kernel and
   dosfstools binaries.
