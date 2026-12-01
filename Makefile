@@ -68,7 +68,7 @@ TEST_SCRIPTS := scripts/smoke-test.sh scripts/test-sigterm.sh scripts/test-confi
                 scripts/test-network.sh scripts/test-network-fault.sh \
                 scripts/test-reliability.sh scripts/test-zombie-reap-500.sh
 
-test: $(TESTBIN)
+test: prebuilt $(TESTBIN)
 	@PRE_CGROUPS=$$(ls -d /sys/fs/cgroup/ninit* 2>/dev/null || true); \
 	for t in $(TEST_SCRIPTS); do BIN=./$(TESTBIN) sh ./$$t || exit 1; done; \
 	POST_CGROUPS=$$(ls -d /sys/fs/cgroup/ninit* 2>/dev/null || true); \
@@ -79,7 +79,7 @@ test: $(TESTBIN)
 		exit 1; \
 	fi
 
-rootfs:
+rootfs: prebuilt
 	sh ./scripts/build-rootfs.sh
 
 qemu: rootfs
@@ -118,6 +118,7 @@ clean-distro:
 lint:
 	python3 ./scripts/lint-log-patterns.py
 	python3 ./scripts/verify-format-strings.py
+	python3 ./scripts/check-tracked-binaries.py
 	$(MAKE) lint-shell
 
 # Real, failing gate over the 13 production shell scripts. Test, smoke, fuzz
@@ -133,31 +134,34 @@ lint-shell:
 		scripts/sane-reliability scripts/spm \
 		packages/ninit/x/usr/bin/sane-net packages/ninit/x/usr/bin/sane-ctl
 
-packages: $(BIN)
+prebuilt:
+	sh ./scripts/fetch-prebuilt-packages.sh
+
+packages: prebuilt $(BIN)
 	bash ./packages/build-all.sh
 
 clawrza:
 	bash ./packages/clawrza-build-all.sh
 
-test-accounts:
+test-accounts: prebuilt
 	sh ./scripts/test-accounts.sh
 
-test-pkg:
+test-pkg: prebuilt
 	bash ./scripts/test-build-package.sh
 
-test-network:
+test-network: prebuilt
 	sh ./scripts/test-network.sh
 
-test-reliability:
+test-reliability: prebuilt
 	sh ./scripts/test-reliability.sh
 
-test-network-fault:
+test-network-fault: prebuilt
 	sh ./scripts/test-network-fault.sh
 
-test-build-rootfs:
+test-build-rootfs: prebuilt
 	sh ./scripts/test-build-rootfs.sh
 
-test-spm:
+test-spm: prebuilt
 	bash ./scripts/test-spm.sh
 
 image: packages
@@ -185,4 +189,4 @@ test-lifecycle:
 test-installer installer-test: packages
 	sudo bash ./scripts/test-installer.sh
 
-.PHONY: all test test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan
+.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan

@@ -12,6 +12,19 @@ make qemu            # scripts/run-qemu.sh    -> boot interaktif (Ctrl-A X untuk
 SECS=5 make qemu     # boot otomatis 5 detik + pemeriksaan penanda + laporan konsol
 ```
 
+## Payload paket prebuilt
+
+Biner di bawah `packages/*/x` adalah hasil build dan **tidak di-commit**. Payload
+tersebut dipublikasikan sebagai asset `sane-packages-prebuilt-v1.2.1.tar.xz` di
+release [`v1.2.1-prebuilt`](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-prebuilt).
+Jalankan `make prebuilt` untuk mengunduh dan memverifikasi asset; target
+`make rootfs`, `make packages`, dan test akan mengambilnya otomatis saat payload
+yang dibutuhkan belum ada. Set `SANE_PREBUILT_MODE=none` untuk melewati prebuilt
+dan membangun dari source bila didukung, atau `force` untuk mengunduh ulang.
+SHA-256 asset dipatok di `scripts/fetch-prebuilt-packages.sh`.
+`packages/*/.META/files` dan `packages/*/.META/sha256` dihasilkan oleh
+`scripts/build-package.sh` dan juga diabaikan sebagai output build.
+
 ## Ringkas alur
 
 | Tahap | Script | Hasil |

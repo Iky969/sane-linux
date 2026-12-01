@@ -36,7 +36,10 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison shellcheck openssl cppcheck
+          sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison shellcheck openssl cppcheck curl xz-utils
+
+      - name: Fetch prebuilt package payloads
+        run: make prebuilt
 
       - name: Static analysis (cppcheck)
         run: |
@@ -158,7 +161,7 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison bzip2 cpio qemu-system-x86 curl
+          sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison bzip2 cpio qemu-system-x86 curl xz-utils
 
       - name: rootfs + initramfs from source (BUSYBOX_MODE=auto)
         run: |

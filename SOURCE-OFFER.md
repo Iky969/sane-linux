@@ -33,7 +33,8 @@ Two BusyBox binaries are distributed by this project, and both are covered.
 
 ### Ubuntu package binary (1.37.0)
 
-The binary committed at `packages/busybox/x/bin/busybox` identifies itself as
+The BusyBox binary distributed in the `v1.2.1-prebuilt` package-payload asset
+(path `packages/busybox/x/bin/busybox` inside that archive) identifies itself as
 `BusyBox v1.37.0 (Ubuntu 1:1.37.0-7ubuntu1)`. Its complete corresponding
 source, including the Ubuntu packaging patches, is published as:
 
@@ -58,7 +59,8 @@ BusyBox is included alongside the tarball:
 
 ## GPL-3.0 components and Installation Information
 
-The `mkfs.fat` binary in `packages/disk-tools/x/usr/sbin/mkfs.fat` is
+The `mkfs.fat` binary distributed in the `v1.2.1-prebuilt` package-payload
+asset (path `packages/disk-tools/x/usr/sbin/mkfs.fat` inside that archive) is
 dosfstools 4.2, built by `GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0` (Ubuntu
 Resolute 26.04). Its complete corresponding source is published as:
 

@@ -6,6 +6,10 @@ PACKAGES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$PACKAGES_DIR/.." && pwd -P)"
 OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
+# Package payloads are build outputs and live in a release asset. Fetch them
+# when missing; use SANE_PREBUILT_MODE=none to force source builds instead.
+sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
+
 mkdir -p "$OUT_DIR"
 
 PACKAGES=(

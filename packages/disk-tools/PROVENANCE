@@ -21,13 +21,17 @@ patches, and DSC, is published as:
 
 ## How the binary was obtained
 
-The binary was committed directly in commit `0dbc358` ("feat(pkg): package
-format specification, deterministic builder & base distro recipes"), copied
-from the Ubuntu Resolute build host's `/usr/sbin/mkfs.fat` at that time. There
-is no fetch/build step for it in this repository: `packages/disk-tools/build.sh`
-only verifies that the pre-committed file exists, is an ELF, and has no
-`PT_INTERP`. To reproduce the binary, install `dosfstools 4.2-1.2build1` on
-Ubuntu Resolute and copy `/usr/sbin/mkfs.fat`.
+The binary is **no longer committed to git**. It is published in the
+`sane-packages-prebuilt-v1.2.1.tar.xz` asset in the
+[`v1.2.1-prebuilt`](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-prebuilt)
+release and fetched by `scripts/fetch-prebuilt-packages.sh` (SHA-256 pinned).
+
+Historically it was committed in commit `0dbc358` ("feat(pkg): package format
+specification, deterministic builder & base distro recipes"), copied from the
+Ubuntu Resolute build host's `/usr/sbin/mkfs.fat` at that time. To reproduce the
+binary, install `dosfstools 4.2-1.2build1` on Ubuntu Resolute and copy
+`/usr/sbin/mkfs.fat`; the current package build verifies the fetched payload is
+an ELF without `PT_INTERP`.
 
 S.A.N.E Linux does not modify dosfstools. `sgdisk` and `mke2fs` come from
 gptfdisk and e2fsprogs respectively; those remain GPL-2.0 components covered by

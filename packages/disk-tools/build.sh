@@ -6,6 +6,15 @@ PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd -P)"
 OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
+# Disk tools are distributed as prebuilt static binaries in a release asset.
+if [ ! -x "$PKG_DIR/x/usr/sbin/sgdisk" ]; then
+    sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
+fi
+if [ ! -x "$PKG_DIR/x/usr/sbin/sgdisk" ]; then
+    printf 'ERROR: disk-tools requires the prebuilt payload; run `make prebuilt` (do not set SANE_PREBUILT_MODE=none).\n' >&2
+    exit 1
+fi
+
 mkdir -p "$OUT_DIR" "$PKG_DIR/x/usr/sbin"
 
 command -v readelf >/dev/null 2>&1 || {

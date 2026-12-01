@@ -6,14 +6,28 @@ PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd -P)"
 OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
-# Find busybox binary
+# Fetch the published payload only when no source-built or package-local
+# BusyBox exists. A source-built binary must not depend on the network.
+if [ -z "${BUSYBOX_BIN:-}" ] && \
+   [ ! -x "$REPO_ROOT/distro/rootfs/bin/busybox" ] && \
+   [ ! -x "$REPO_ROOT/distro/build/busybox-1.36.1/busybox" ] && \
+   [ ! -x "$PKG_DIR/x/bin/busybox" ] && \
+   [ "${REBUILD:-0}" != "1" ]; then
+    sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
+fi
+
+# Find busybox binary. A source-built rootfs/build binary wins; otherwise the
+# published prebuilt payload is used. The host /bin/busybox requires an opt-in.
 BB_BIN="${BUSYBOX_BIN:-}"
 if [ -z "$BB_BIN" ]; then
     if [ -x "$REPO_ROOT/distro/rootfs/bin/busybox" ]; then
         BB_BIN="$REPO_ROOT/distro/rootfs/bin/busybox"
     elif [ -x "$REPO_ROOT/distro/build/busybox-1.36.1/busybox" ]; then
         BB_BIN="$REPO_ROOT/distro/build/busybox-1.36.1/busybox"
-    elif [ -x "/bin/busybox" ]; then
+    elif [ -x "$PKG_DIR/x/bin/busybox" ] && [ "${REBUILD:-0}" != "1" ]; then
+        # Published prebuilt payload, used when no source-built rootfs exists.
+        BB_BIN="$PKG_DIR/x/bin/busybox"
+    elif [ -x "/bin/busybox" ] && [ "${ALLOW_HOST_BUSYBOX:-0}" = "1" ]; then
         BB_BIN="/bin/busybox"
     else
         printf 'ERROR: No static busybox binary found. Run make rootfs first.\n' >&2
@@ -53,7 +67,11 @@ fi
 mkdir -p "$OUT_DIR" "$PKG_DIR/x/bin" "$PKG_DIR/x/sbin" "$PKG_DIR/x/usr/share/udhcpc"
 [ -f "$PKG_DIR/x/usr/share/udhcpc/default.script" ] && chmod 0755 "$PKG_DIR/x/usr/share/udhcpc/default.script"
 
-install -m 0755 "$BB_BIN" "$PKG_DIR/x/bin/busybox"
+if [ "$BB_BIN" != "$PKG_DIR/x/bin/busybox" ]; then
+    install -m 0755 "$BB_BIN" "$PKG_DIR/x/bin/busybox"
+else
+    chmod 0755 "$PKG_DIR/x/bin/busybox"
+fi
 
 # Core /bin applets
 BIN_APPLETS=(
