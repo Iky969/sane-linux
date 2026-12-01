@@ -25,20 +25,26 @@ esac
 
 [ "$MODE" = "none" ] && { info "prebuilt payloads disabled (SANE_PREBUILT_MODE=none)"; exit 0; }
 
-REQUIRED="packages/busybox/x/bin/busybox
+# Keep this list in sync with packages/disk-tools/build.sh and the package
+# recipes that need prebuilt binaries. The function avoids IFS word splitting
+# of paths and prints the first missing path.
+missing_required() {
+    while IFS= read -r rel; do
+        [ -e "$REPO_ROOT/$rel" ] || { printf '%s\n' "$rel"; return 1; }
+    done <<'EOF'
+packages/busybox/x/bin/busybox
 packages/kernel/x/boot/vmlinuz-virt
 packages/kernel/x/lib/modules/ext4.ko
 packages/disk-tools/x/usr/sbin/mkfs.fat
+packages/disk-tools/x/usr/sbin/sgdisk
 packages/doas/x/usr/bin/doas
 packages/wpa-supplicant/x/usr/bin/wpa_supplicant
 packages/limine-static/x/usr/bin/limine
-packages/ninit/x/sbin/init"
+packages/ninit/x/sbin/init
+EOF
+}
 
-missing=0
-for rel in $REQUIRED; do
-    [ -e "$REPO_ROOT/$rel" ] || missing=$((missing + 1))
-done
-if [ "$MODE" = "auto" ] && [ "$missing" -eq 0 ]; then
+if [ "$MODE" = "auto" ] && [ -z "$(missing_required || true)" ]; then
     info "prebuilt payloads already present"
     exit 0
 fi
@@ -56,10 +62,17 @@ verify_sha256() {
     }
 }
 
+# `force` must really fetch from SANE_PREBUILT_URL, even if the old cache is
+# still valid. Remove it before the cache check.
+if [ "$MODE" = "force" ]; then
+    rm -f "$TARBALL"
+fi
+
 if ! verify_sha256 "$TARBALL"; then
     rm -f "$TARBALL"
     info "downloading $ASSET_URL"
-    curl -fL --retry 3 --connect-timeout 20 -o "$TARBALL.part" "$ASSET_URL" \
+    curl -fL --retry 3 --retry-delay 2 --retry-connrefused --max-time 300 \
+        -o "$TARBALL.part" "$ASSET_URL" \
         || { rm -f "$TARBALL.part"; die "failed to download prebuilt package payloads"; }
     mv -f "$TARBALL.part" "$TARBALL"
     verify_sha256 "$TARBALL" || die "prebuilt package payload checksum mismatch"
@@ -69,16 +82,20 @@ info "extracting prebuilt payloads into $REPO_ROOT"
 tar -xJf "$TARBALL" -C "$REPO_ROOT" --no-same-owner
 
 # `sudo sh scripts/build-rootfs.sh` must not leave root-owned payloads behind
-# for the non-root `make packages` step that follows in CI.
-if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+# for the non-root `make packages` step that follows in CI. For direct-root
+# containers, set SANE_PAYLOAD_OWNER=uid:gid if a non-root build follows.
+OWNER="${SANE_PAYLOAD_OWNER:-}"
+if [ -z "$OWNER" ] && [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+    OWNER="$SUDO_UID:$SUDO_GID"
+fi
+if [ -n "$OWNER" ]; then
     for payload in "$REPO_ROOT"/packages/*/x; do
         [ -d "$payload" ] || continue
-        find "$payload" -type f -exec chown "$SUDO_UID:$SUDO_GID" {} + 2>/dev/null || true
-        find "$payload" -type d -exec chown "$SUDO_UID:$SUDO_GID" {} + 2>/dev/null || true
+        find "$payload" -type f -exec chown "$OWNER" {} + 2>/dev/null || true
+        find "$payload" -type d -exec chown "$OWNER" {} + 2>/dev/null || true
     done
 fi
 
-for rel in $REQUIRED; do
-    [ -e "$REPO_ROOT/$rel" ] || die "prebuilt payload is missing required file: $rel"
-done
+missing="$(missing_required || true)"
+[ -z "$missing" ] || die "prebuilt payload is missing required file: $missing"
 info "prebuilt payloads ready"

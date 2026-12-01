@@ -12,21 +12,45 @@ MAGICS = (
 )
 
 
+def index_entries() -> list[tuple[str, str]]:
+    raw = subprocess.check_output(["git", "ls-files", "-s", "-z", "packages"])
+    entries: list[tuple[str, str]] = []
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        meta, raw_path = record.split(b"\t", 1)
+        mode, sha, _stage = meta.split()
+        if mode not in (b"100644", b"100755"):
+            continue
+        entries.append((sha.decode(), raw_path.decode()))
+    return entries
+
+
 def main() -> int:
-    files = subprocess.check_output(["git", "ls-files", "-z", "packages"]).split(b"\0")
     bad = []
-    for raw in files:
-        if not raw:
-            continue
-        path = Path(raw.decode())
-        if path.is_symlink() or not path.is_file():
-            continue
-        try:
-            magic = path.read_bytes()[:8]
-        except OSError:
-            continue
-        if any(magic.startswith(prefix) for prefix in MAGICS):
-            bad.append(path.as_posix())
+    entries = index_entries()
+    if entries:
+        proc = subprocess.Popen(
+            ["git", "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        for sha, path in entries:
+            proc.stdin.write((sha + "\n").encode())
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) != 3:
+                continue
+            size = int(header[2])
+            prefix = proc.stdout.read(min(size, 8))
+            if size > len(prefix):
+                proc.stdout.read(size - len(prefix))
+            proc.stdout.read(1)
+            if any(prefix.startswith(magic) for magic in MAGICS):
+                bad.append(path)
+        proc.stdin.close()
+        proc.wait()
 
     if bad:
         print("FAIL: tracked package binaries are not allowed:")
