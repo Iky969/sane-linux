@@ -99,6 +99,10 @@ tar -xJf "$TARBALL" -C "$REPO_ROOT" --no-same-owner
 OWNER="${SANE_PAYLOAD_OWNER:-}"
 if [ -z "$OWNER" ] && [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
     OWNER="$SUDO_UID:$SUDO_GID"
+elif [ -z "$OWNER" ] && [ "$(id -u)" -eq 0 ]; then
+    # Direct-root container: use the repository owner, not root, so a later
+    # non-root build can still write the payload.
+    OWNER="$(stat -c '%u:%g' "$REPO_ROOT")"
 fi
 if [ -n "$OWNER" ]; then
     for payload in "$REPO_ROOT"/packages/*/x; do
