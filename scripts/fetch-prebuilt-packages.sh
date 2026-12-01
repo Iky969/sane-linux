@@ -10,6 +10,7 @@ set -eu
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 CACHE_DIR="$REPO_ROOT/distro/cache/prebuilt"
+READY_MARKER="$CACHE_DIR/.payload-ready"
 ASSET_NAME="sane-packages-prebuilt-v1.2.1.tar.xz"
 ASSET_URL="${SANE_PREBUILT_URL:-https://github.com/Iky969/sane-linux/releases/download/v1.2.1-prebuilt/$ASSET_NAME}"
 EXPECTED_SHA256="ff7f21b497b765e03ae91fe78bd3bae631d65247fc96fb7d6e070c8d573712b1"
@@ -36,7 +37,7 @@ missing_required() {
             return 1
         fi
         case "$rel" in
-            packages/busybox/x/bin/busybox|packages/disk-tools/x/usr/sbin/mkfs.fat|packages/disk-tools/x/usr/sbin/sgdisk|packages/doas/x/usr/bin/doas|packages/wpa-supplicant/x/usr/bin/wpa_supplicant|packages/limine-static/x/usr/bin/limine|packages/ninit/x/sbin/init)
+            packages/busybox/x/bin/busybox|packages/disk-tools/x/usr/sbin/mkfs.fat|packages/disk-tools/x/usr/sbin/mke2fs|packages/disk-tools/x/usr/sbin/sgdisk|packages/doas/x/usr/bin/doas|packages/wpa-supplicant/x/usr/bin/wpa_supplicant|packages/limine-static/x/usr/bin/limine|packages/ninit/x/sbin/init)
                 [ -x "$path" ] || { printf '%s\n' "$rel"; return 1; }
                 ;;
             packages/kernel/x/boot/vmlinuz-virt|packages/kernel/x/lib/modules/ext4.ko)
@@ -48,6 +49,7 @@ packages/busybox/x/bin/busybox
 packages/kernel/x/boot/vmlinuz-virt
 packages/kernel/x/lib/modules/ext4.ko
 packages/disk-tools/x/usr/sbin/mkfs.fat
+packages/disk-tools/x/usr/sbin/mke2fs
 packages/disk-tools/x/usr/sbin/sgdisk
 packages/doas/x/usr/bin/doas
 packages/wpa-supplicant/x/usr/bin/wpa_supplicant
@@ -56,12 +58,18 @@ packages/ninit/x/sbin/init
 EOF
 }
 
-if [ "$MODE" = "auto" ] && [ -z "$(missing_required || true)" ]; then
+if [ "$MODE" = "auto" ] && [ -f "$READY_MARKER" ] && [ -z "$(missing_required || true)" ]; then
     info "prebuilt payloads already present"
     exit 0
 fi
 
 mkdir -p "$CACHE_DIR"
+# Serialize overlapping fetches. The lock is advisory; builds only read after
+# extraction completes under it.
+if command -v flock >/dev/null 2>&1; then
+    exec 8>"$CACHE_DIR/.fetch.lock"
+    flock 8
+fi
 TARBALL="$CACHE_DIR/$ASSET_NAME"
 
 verify_sha256() {
@@ -77,7 +85,7 @@ verify_sha256() {
 # `force` must really fetch from SANE_PREBUILT_URL, even if the old cache is
 # still valid. Remove it before the cache check.
 if [ "$MODE" = "force" ]; then
-    rm -f "$TARBALL"
+    rm -f "$TARBALL" "$READY_MARKER"
 fi
 
 if ! verify_sha256 "$TARBALL"; then
@@ -114,4 +122,5 @@ fi
 
 missing="$(missing_required || true)"
 [ -z "$missing" ] || die "prebuilt payload is missing required file: $missing"
+touch "$READY_MARKER"
 info "prebuilt payloads ready"
