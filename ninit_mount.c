@@ -6,10 +6,6 @@
  * to the main source file so the consumer guard stays green.
  */
 
-/* Implemented later in the entry file; remains here until the cgroup module is
- * extracted. */
-static void enable_cgroup_subtree(const char *path);
-
 /* Check whether tgt is already a mountpoint (e.g. from initramfs before
    switch_root) to prevent stacking duplicate mounts or shadowing /run. */
 static int is_mounted(const char *tgt)

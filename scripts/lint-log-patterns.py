@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-scripts/lint-log-patterns.py: Lint test log patterns and ninit.c strings.
+scripts/lint-log-patterns.py: Lint test log patterns and ninit source strings.
 
 Enforces:
-1. Zero Indonesian words in ninit.c init_log and enter_rescue_mode strings.
+1. Zero Indonesian words in init_log and enter_rescue_mode strings across the
+   unity entry file and its ninit_*.c modules.
 2. Zero Indonesian words in scripts/*.sh assertion patterns (check_in,
    absent_in, check, check_absent, wait_for).
 3. Zero legacy Indonesian result markers in non-comment lines of scripts/*.sh.
 
-Assertion patterns are not cross-checked against ninit.c strings; that
+Assertion patterns are not cross-checked against ninit source strings; that
 contract is not implemented by this linter.
 """
 
@@ -18,6 +19,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NINIT_C = REPO_ROOT / "ninit.c"
+# The extracted modules are part of the same translation unit; scan them too so
+# moving a function never silently drops its log strings from this gate.
+NINIT_SOURCES = [NINIT_C] + sorted(REPO_ROOT.glob("ninit_*.c"))
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
 INDONESIAN_WORDS = [
@@ -36,24 +40,25 @@ _WORD_RE = re.compile(
 
 def check_ninit_strings():
     errors = []
-    if not NINIT_C.exists():
-        return [f"File {NINIT_C} not found!"]
-
-    content = NINIT_C.read_text(encoding="utf-8")
     # Match single- or multi-line init_log("...") / enter_rescue_mode("...") calls.
     call_re = re.compile(
         r'\b(?:init_log|enter_rescue_mode)\s*\(\s*"((?:[^"\\]|\\.)*)"',
         re.DOTALL,
     )
-    for m in call_re.finditer(content):
-        text = m.group(1)
-        hit = _WORD_RE.search(text)
-        if hit:
-            lnum = content.count("\n", 0, m.start()) + 1
-            errors.append(
-                f"ninit.c:{lnum}: init_log/rescue string contains Indonesian word "
-                f"'{hit.group(1)}': \"{text}\""
-            )
+    for source in NINIT_SOURCES:
+        if not source.exists():
+            errors.append(f"File {source} not found!")
+            continue
+        content = source.read_text(encoding="utf-8")
+        for m in call_re.finditer(content):
+            text = m.group(1)
+            hit = _WORD_RE.search(text)
+            if hit:
+                lnum = content.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"{source.name}:{lnum}: init_log/rescue string contains Indonesian word "
+                    f"'{hit.group(1)}': \"{text}\""
+                )
     return errors
 
 
