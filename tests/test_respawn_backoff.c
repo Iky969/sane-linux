@@ -11,7 +11,7 @@
  */
 #include <stdio.h>
 #include <sys/types.h>
-#include <signal.h>
+#include <signal.h>   /* sig_atomic_t, consumed by the included ninit_core.c */
 
 #include "../ninit_core.c"
 

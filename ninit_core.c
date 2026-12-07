@@ -45,12 +45,14 @@ static int respawn_backoff_seconds(int crash_count)
 {
     int delay = RESPAWN_DELAY;
 
+    if (delay > BACKOFF_MAX)
+        delay = BACKOFF_MAX;
     if (crash_count > 1) {
         int doublings = crash_count - 1;
         while (doublings-- > 0 && delay < BACKOFF_MAX)
             delay *= 2;
     }
-    return delay > BACKOFF_MAX ? BACKOFF_MAX : delay;
+    return delay;
 }
 
 /* Service lifecycle states (T10). The numeric values are part of the internal

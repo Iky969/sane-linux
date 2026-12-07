@@ -173,7 +173,7 @@ do_rollback() {
                     rollback_fail "created path $cfile"
                 fi
                 rmdir "$(dirname "$cfile")" 2>/dev/null || true
-            done < "$created_list"
+            done < "$created_list" || rollback_fail "cannot read created path list"
         fi
         rm -f "$created_list"
     fi
@@ -194,7 +194,7 @@ do_rollback() {
                    ! mv -fT "$bfile" "$rdst" 2>/dev/null; then
                     rollback_fail "$brel"
                 fi
-            done < "$restore_list"
+            done < "$restore_list" || rollback_fail "cannot read backup file list"
         fi
         rm -f "$restore_list"
     fi
@@ -283,9 +283,13 @@ rollback_transaction() {
     warn "Commit failed; executing unified atomic rollback..."
     IN_TRANSACTION=false
     if do_rollback "$staging_dir" "$pkg_name"; then
-        rm -rf "$staging_dir"
+        # Clear the globals before deleting: if rm fails, errexit or the EXIT
+        # trap must not retry against a path whose rollback already succeeded.
         CURRENT_STAGING_DIR=""
         CURRENT_PKG_NAME=""
+        if ! rm -rf "$staging_dir" 2>/dev/null; then
+            warn "rollback succeeded but staging cleanup failed: $staging_dir"
+        fi
         release_lock
         die "Package deployment failed; unified state rolled back cleanly"
     fi
