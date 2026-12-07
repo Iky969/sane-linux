@@ -3577,6 +3577,121 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 36: completed rollback retires its journal before staging cleanup
+# -----------------------------------------------------------------------------
+test_rollback_transaction_retires_journal() {
+    local tdir="$TEST_TMP/scenario36_rollback_retire"
+    local root="$tdir/root"
+    local staging="$root/var/lib/spm/staging/tx-retire-test-1"
+    local bin="$tdir/bin"
+    mkdir -p "$staging/.journal/backup" "$root/usr/bin" "$bin"
+
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$tdir/spm-lib.sh"
+
+    # The rollback itself succeeds; only the staging-directory removal fails.
+    printf '%s\n' "$root/usr/bin/created" > "$staging/.journal/created"
+    printf 'created payload\n' > "$root/usr/bin/created"
+    local real_rm
+    real_rm="$(command -v rm)"
+    cat > "$bin/rm" <<'SHIM'
+#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "$SPM_STAGING_DIR" ]; then
+        echo "injected staging cleanup failure" >&2
+        exit 1
+    fi
+done
+exec "$SPM_REAL_RM" "$@"
+SHIM
+    chmod +x "$bin/rm"
+
+    local rc
+    set +e
+    (
+        set -- list
+        PATH="$bin:$PATH"
+        SPM_ROOT="$root"
+        SPM_STAGING_DIR="$staging"
+        SPM_REAL_RM="$real_rm"
+        export PATH SPM_ROOT SPM_STAGING_DIR SPM_REAL_RM
+        . "$tdir/spm-lib.sh"
+        TARGET_ROOT="$root"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        CURRENT_STAGING_DIR="$staging"
+        CURRENT_PKG_NAME=""
+        IN_TRANSACTION=true
+        ROLLBACK_INCOMPLETE=false
+        export TARGET_ROOT INSTALLED_DIR PROVIDERS_FILE RDEPS_DIR WORLD_FILE
+        export CURRENT_STAGING_DIR CURRENT_PKG_NAME IN_TRANSACTION ROLLBACK_INCOMPLETE
+        set +e
+        rollback_transaction
+        echo "rollback_transaction returned unexpectedly"
+    ) >"$tdir/rollback.out" 2>"$tdir/rollback.err"
+    rc=$?
+    set -e
+
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 36" "rollback_transaction returned success after cleanup failure"
+        return
+    fi
+    if [ ! -e "$staging/.committed" ]; then
+        test_fail "Scenario 36" "completed rollback did not retire .journal to .committed"
+        return
+    fi
+    if [ -e "$staging/.journal" ]; then
+        test_fail "Scenario 36" "completed rollback left a live .journal"
+        return
+    fi
+    if [ -f "$staging/.rollback-incomplete" ]; then
+        test_fail "Scenario 36" "successful rollback was marked incomplete"
+        return
+    fi
+    if ! grep -q 'staging cleanup failed' "$tdir/rollback.err"; then
+        test_fail "Scenario 36" "staging cleanup failure was not reported"
+        return
+    fi
+
+    # Simulate an administrator creating replacement content after the
+    # rollback. Recovery must only remove the retired staging directory; it
+    # must not replay the old created-path list and delete this file.
+    mkdir -p "$root/usr/bin"
+    printf 'replacement\n' > "$root/usr/bin/created"
+    set +e
+    (
+        set -- list
+        PATH="/usr/bin:/bin"
+        export PATH
+        . "$tdir/spm-lib.sh"
+        TARGET_ROOT="$root"
+        STAGING_BASE="$root/var/lib/spm/staging"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        recover_interrupted_journals
+    ) >"$tdir/recovery.out" 2>"$tdir/recovery.err"
+    rc=$?
+    set -e
+
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 36" "completed-journal recovery failed: $(cat "$tdir/recovery.err")"
+        return
+    fi
+    if [ -e "$staging" ]; then
+        test_fail "Scenario 36" "completed staging directory was not cleaned"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/created" ] || ! grep -q '^replacement$' "$root/usr/bin/created"; then
+        test_fail "Scenario 36" "recovery replayed a completed rollback and removed replacement content"
+        return
+    fi
+    test_pass "Scenario 36: completed rollback retires journal and recovery never replays it"
+}
+
+# -----------------------------------------------------------------------------
 # Main Runner
 # -----------------------------------------------------------------------------
 main() {
@@ -3618,6 +3733,7 @@ main() {
     test_rollback_failure_preserves_journal
     test_rollback_created_removal_failure
     test_rollback_transaction_stays_on_incomplete
+    test_rollback_transaction_retires_journal
     test_sigkill_interrupted_install_recovery
     test_uninstall_with_shared_file
     test_concurrent_installs

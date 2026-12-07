@@ -20,10 +20,16 @@ int main(void)
     static const struct {
         int crash_count;
         int expected;
+    #ifdef CUSTOM_BACKOFF_CAP
+    } cases[] = {
+        { 1, 20 }, { 2, 32 }, { 3, 32 }, { 4, 32 }, { 0, 20 }, { -1, 20 },
+    };
+#else
     } cases[] = {
         { 1, 2 }, { 2, 4 }, { 3, 8 }, { 4, 16 }, { 5, 32 },
         { 6, 32 }, { 7, 32 }, { 0, 2 }, { -1, 2 },
     };
+#endif
 
     int failed = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -39,6 +45,10 @@ int main(void)
     if (failed)
         return 1;
 
+    #ifdef CUSTOM_BACKOFF_CAP
+    printf("PASS: custom respawn backoff cap 20,32,32 (cap 32)\n");
+#else
     printf("PASS: respawn backoff curve 2,4,8,16,32 (capped at 32)\n");
+#endif
     return 0;
 }

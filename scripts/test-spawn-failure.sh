@@ -264,6 +264,22 @@ else
     bad "respawn backoff unit test failed to compile"
 fi
 
+# Custom macro overrides need not divide BACKOFF_MAX exactly. Lock the final
+# clamp too: RESPAWN_DELAY=20, BACKOFF_MAX=32 must yield 20,32,32 (not 40).
+BIN_BACKOFF_CUSTOM=$(mktemp /tmp/ninit-backoff-custom.XXXXXX)
+HELPERS="$HELPERS $BIN_BACKOFF_CUSTOM"
+if gcc -O2 -Wall -Werror -Wno-unused-variable -Wno-unused-function \
+    -DRESPAWN_DELAY=20 -DBACKOFF_MAX=32 -DCUSTOM_BACKOFF_CAP \
+    ./tests/test_respawn_backoff.c -o "$BIN_BACKOFF_CUSTOM"; then
+    if "$BIN_BACKOFF_CUSTOM"; then
+        ok "custom respawn backoff cap clamps after doubling (20,32,32)"
+    else
+        bad "custom respawn backoff cap regression"
+    fi
+else
+    bad "custom respawn backoff unit test failed to compile"
+fi
+
 # ------------------------------------------------------------- Scenario 1
 # A once dependency FAILS -> the respawn service must be cancelled and must
 # never be started. Regression locked in: the old respawn path ignored

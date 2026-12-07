@@ -283,11 +283,23 @@ rollback_transaction() {
     warn "Commit failed; executing unified atomic rollback..."
     IN_TRANSACTION=false
     if do_rollback "$staging_dir" "$pkg_name"; then
-        # Clear the globals before deleting: if rm fails, errexit or the EXIT
-        # trap must not retry against a path whose rollback already succeeded.
-        CURRENT_STAGING_DIR=""
-        CURRENT_PKG_NAME=""
-        if ! rm -rf "$staging_dir" 2>/dev/null; then
+        # Retire the journal atomically before deleting staging. A crash or
+        # cleanup failure after this point must never replay a rollback that
+        # already completed.
+        if ! mv -fT "$staging_dir/.journal" "$staging_dir/.committed" 2>/dev/null; then
+            ROLLBACK_INCOMPLETE=true
+            : > "$staging_dir/.rollback-incomplete" 2>/dev/null || true
+            warn "rollback completed but journal retirement failed: $staging_dir"
+            release_lock
+            die "Package deployment failed; recovery journal retained at $staging_dir"
+        fi
+        # Keep CURRENT_STAGING_DIR set until removal succeeds. IN_TRANSACTION is
+        # already false, so cleanup_all() retries only the safe rm, never the
+        # rollback itself.
+        if rm -rf "$staging_dir" 2>/dev/null; then
+            CURRENT_STAGING_DIR=""
+            CURRENT_PKG_NAME=""
+        else
             warn "rollback succeeded but staging cleanup failed: $staging_dir"
         fi
         release_lock
@@ -384,7 +396,15 @@ recover_interrupted_journals() {
             die "incomplete rollback journal preserved at $staging_dir; manual recovery required"
         fi
 
-        if [ -d "$staging_dir/.journal" ] && [ ! -e "$staging_dir/.committed" ]; then
+        # A completed journal means the rollback already finished; only the
+        # staging cleanup remains. Never replay its created/backup entries.
+        if [ -e "$staging_dir/.committed" ]; then
+            rm -rf "$staging_dir"
+            warn "Completed transaction cleaned: $staging_dir"
+            continue
+        fi
+
+        if [ -d "$staging_dir/.journal" ]; then
             local pkg_name=""
             if [ -f "$staging_dir/.META/package" ]; then
                 pkg_name="$(get_val "$staging_dir/.META/package" "name")"

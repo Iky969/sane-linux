@@ -52,6 +52,10 @@ static int respawn_backoff_seconds(int crash_count)
         while (doublings-- > 0 && delay < BACKOFF_MAX)
             delay *= 2;
     }
+    /* A custom RESPAWN_DELAY need not divide BACKOFF_MAX exactly (for
+       example 20 -> 40 with a cap of 32), so clamp after doubling too. */
+    if (delay > BACKOFF_MAX)
+        delay = BACKOFF_MAX;
     return delay;
 }
 
