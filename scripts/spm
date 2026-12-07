@@ -266,7 +266,7 @@ do_rollback() {
     fi
 
     if [ "$ROLLBACK_INCOMPLETE" = true ]; then
-        : > "$staging_dir/.rollback-incomplete"
+        printf '' > "$staging_dir/.rollback-incomplete"
         warn "rollback incomplete; journal preserved at $staging_dir for manual recovery"
         return 1
     fi
@@ -282,16 +282,30 @@ rollback_transaction() {
     trap '' INT TERM
     warn "Commit failed; executing unified atomic rollback..."
     IN_TRANSACTION=false
+
+    # Create the recovery guard before changing any target state. It is removed
+    # only after the journal is retired; a crash or failure leaves recovery
+    # blocked instead of replaying a completed rollback.
+    if ! printf '' > "$staging_dir/.rollback-incomplete" 2>/dev/null; then
+        ROLLBACK_INCOMPLETE=true
+        warn "cannot create rollback guard; rollback not started: $staging_dir"
+        release_lock
+        die "Package deployment failed; rollback not started, journal retained at $staging_dir"
+    fi
+
     if do_rollback "$staging_dir" "$pkg_name"; then
         # Retire the journal atomically before deleting staging. A crash or
         # cleanup failure after this point must never replay a rollback that
         # already completed.
         if ! mv -fT "$staging_dir/.journal" "$staging_dir/.committed" 2>/dev/null; then
             ROLLBACK_INCOMPLETE=true
-            : > "$staging_dir/.rollback-incomplete" 2>/dev/null || true
+            printf '' > "$staging_dir/.rollback-incomplete" 2>/dev/null || true
             warn "rollback completed but journal retirement failed: $staging_dir"
             release_lock
             die "Package deployment failed; recovery journal retained at $staging_dir"
+        fi
+        if ! rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null; then
+            warn "rollback completed but recovery guard removal failed: $staging_dir"
         fi
         # Keep CURRENT_STAGING_DIR set until removal succeeds. IN_TRANSACTION is
         # already false, so cleanup_all() retries only the safe rm, never the
@@ -306,9 +320,9 @@ rollback_transaction() {
         die "Package deployment failed; unified state rolled back cleanly"
     fi
 
-    # do_rollback failed: it already wrote .rollback-incomplete and preserved
-    # the journal/backups. Keep CURRENT_STAGING_DIR set so cleanup_all() also
-    # retains the tree instead of deleting the only recovery copy.
+    # do_rollback failed: the guard already exists and the journal/backups are
+    # preserved. Keep CURRENT_STAGING_DIR set so cleanup_all() also retains the
+    # tree instead of deleting the only recovery copy.
     CURRENT_PKG_NAME=""
     release_lock
     die "Package deployment failed; rollback incomplete, recovery journal retained at $staging_dir"

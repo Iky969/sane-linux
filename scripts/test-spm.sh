@@ -3692,6 +3692,156 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 37: rollback guard survives retirement and guard-creation failures
+# -----------------------------------------------------------------------------
+test_rollback_guard_failures() {
+    local base="$TEST_TMP/scenario37_guard"
+    local root="$base/root"
+    local bin="$base/bin"
+    mkdir -p "$root/usr/bin" "$bin"
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$base/spm-lib.sh"
+    local real_mv
+    real_mv="$(command -v mv)"
+    cat > "$bin/mv" <<'SHIM'
+#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        */.journal|*/.committed)
+            echo "injected journal retirement failure" >&2
+            exit 1
+            ;;
+    esac
+done
+exec "$SPM_REAL_MV" "$@"
+SHIM
+    chmod +x "$bin/mv"
+
+    # A: the guard is created before rollback, so a failed retirement cannot
+    # expose the retained journal to replay.
+    local staging_a="$root/var/lib/spm/staging/tx-guard-retire"
+    mkdir -p "$staging_a/.journal/backup"
+    printf '%s\n' "$root/usr/bin/created" > "$staging_a/.journal/created"
+    printf 'created payload\n' > "$root/usr/bin/created"
+    local rc
+    set +e
+    (
+        set -- list
+        PATH="$bin:$PATH"
+        SPM_REAL_MV="$real_mv"
+        export PATH SPM_REAL_MV
+        . "$base/spm-lib.sh"
+        TARGET_ROOT="$root"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        CURRENT_STAGING_DIR="$staging_a"
+        CURRENT_PKG_NAME=""
+        IN_TRANSACTION=true
+        ROLLBACK_INCOMPLETE=false
+        export TARGET_ROOT INSTALLED_DIR PROVIDERS_FILE RDEPS_DIR WORLD_FILE
+        export CURRENT_STAGING_DIR CURRENT_PKG_NAME IN_TRANSACTION ROLLBACK_INCOMPLETE
+        set +e
+        rollback_transaction
+        echo "rollback_transaction returned unexpectedly"
+    ) >"$base/a.out" 2>"$base/a.err"
+    rc=$?
+    set -e
+
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 37A" "rollback_transaction returned success after retirement failure"
+        return
+    fi
+    if [ ! -d "$staging_a/.journal" ] || [ ! -f "$staging_a/.rollback-incomplete" ]; then
+        test_fail "Scenario 37A" "retirement failure did not retain journal and guard"
+        return
+    fi
+    if [ -e "$staging_a/.committed" ]; then
+        test_fail "Scenario 37A" "failed retirement still produced .committed"
+        return
+    fi
+    if [ -e "$root/usr/bin/created" ]; then
+        test_fail "Scenario 37A" "rollback did not run before retirement"
+        return
+    fi
+
+    # A later recovery must refuse the guarded journal, not replay it.
+    mkdir -p "$root/usr/bin"
+    printf 'replacement\n' > "$root/usr/bin/created"
+    set +e
+    (
+        set -- list
+        PATH="/usr/bin:/bin"
+        export PATH
+        . "$base/spm-lib.sh"
+        TARGET_ROOT="$root"
+        STAGING_BASE="$root/var/lib/spm/staging"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        recover_interrupted_journals
+    ) >"$base/a-recovery.out" 2>"$base/a-recovery.err"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 37A" "guarded journal was replayed instead of refused"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/created" ] || ! grep -q '^replacement$' "$root/usr/bin/created"; then
+        test_fail "Scenario 37A" "guarded recovery removed replacement content"
+        return
+    fi
+
+    # B: if the guard itself cannot be created, rollback must not start.
+    local staging_b="$root/var/lib/spm/staging/tx-guard-create"
+    mkdir -p "$staging_b/.journal/backup" "$staging_b/.rollback-incomplete" "$root/usr/bin"
+    printf '%s\n' "$root/usr/bin/created" > "$staging_b/.journal/created"
+    printf 'created payload\n' > "$root/usr/bin/created"
+    set +e
+    (
+        set -- list
+        PATH="/usr/bin:/bin"
+        export PATH
+        . "$base/spm-lib.sh"
+        TARGET_ROOT="$root"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        CURRENT_STAGING_DIR="$staging_b"
+        CURRENT_PKG_NAME=""
+        IN_TRANSACTION=true
+        ROLLBACK_INCOMPLETE=false
+        export TARGET_ROOT INSTALLED_DIR PROVIDERS_FILE RDEPS_DIR WORLD_FILE
+        export CURRENT_STAGING_DIR CURRENT_PKG_NAME IN_TRANSACTION ROLLBACK_INCOMPLETE
+        set +e
+        rollback_transaction
+        echo "rollback_transaction returned unexpectedly"
+    ) >"$base/b.out" 2>"$base/b.err"
+    rc=$?
+    set -e
+
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 37B" "rollback_transaction returned success without a guard"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/created" ]; then
+        test_fail "Scenario 37B" "rollback ran even though guard creation failed"
+        return
+    fi
+    if [ ! -d "$staging_b/.journal" ]; then
+        test_fail "Scenario 37B" "journal was not retained after guard creation failure"
+        return
+    fi
+    if ! grep -q 'cannot create rollback guard' "$base/b.err"; then
+        test_fail "Scenario 37B" "guard creation failure was not reported"
+        return
+    fi
+    test_pass "Scenario 37: rollback guard blocks replay and aborts before an unguarded rollback"
+}
+
+# -----------------------------------------------------------------------------
 # Main Runner
 # -----------------------------------------------------------------------------
 main() {
@@ -3734,6 +3884,7 @@ main() {
     test_rollback_created_removal_failure
     test_rollback_transaction_stays_on_incomplete
     test_rollback_transaction_retires_journal
+    test_rollback_guard_failures
     test_sigkill_interrupted_install_recovery
     test_uninstall_with_shared_file
     test_concurrent_installs
