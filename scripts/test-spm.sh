@@ -3545,6 +3545,9 @@ SHIM
         CURRENT_PKG_NAME="status-test"
         IN_TRANSACTION=true
         ROLLBACK_INCOMPLETE=false
+        # Consumed by the functions defined in the sourced production prefix.
+        export TARGET_ROOT INSTALLED_DIR PROVIDERS_FILE RDEPS_DIR WORLD_FILE
+        export CURRENT_STAGING_DIR CURRENT_PKG_NAME IN_TRANSACTION ROLLBACK_INCOMPLETE
         # Caller context where errexit is not active (an if/|| context): the
         # status check inside rollback_transaction must still protect staging.
         set +e
