@@ -3688,7 +3688,44 @@ SHIM
         test_fail "Scenario 36" "recovery replayed a completed rollback and removed replacement content"
         return
     fi
-    test_pass "Scenario 36: completed rollback retires journal and recovery never replays it"
+
+    # Simulate a crash after journal retirement but before guard removal. The
+    # completed marker must win so recovery cleans the tree instead of blocking.
+    local guarded_staging="$root/var/lib/spm/staging/tx-retire-test-guarded"
+    mkdir -p "$guarded_staging/.committed"
+    printf '%s\n' "$root/usr/bin/created" > "$guarded_staging/.committed/created"
+    printf '' > "$guarded_staging/.rollback-incomplete"
+    printf 'guarded replacement\n' > "$root/usr/bin/created"
+    set +e
+    (
+        set -- list
+        PATH="/usr/bin:/bin"
+        export PATH
+        . "$tdir/spm-lib.sh"
+        TARGET_ROOT="$root"
+        STAGING_BASE="$root/var/lib/spm/staging"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        recover_interrupted_journals
+    ) >"$tdir/guarded-recovery.out" 2>"$tdir/guarded-recovery.err"
+    rc=$?
+    set -e
+
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 36" "completed journal with guard blocked recovery: $(cat "$tdir/guarded-recovery.err")"
+        return
+    fi
+    if [ -e "$guarded_staging" ]; then
+        test_fail "Scenario 36" "completed staging with guard was not cleaned"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/created" ] || ! grep -q '^guarded replacement$' "$root/usr/bin/created"; then
+        test_fail "Scenario 36" "guarded completed journal was replayed and removed replacement content"
+        return
+    fi
+    test_pass "Scenario 36: completed journals are cleaned even with a surviving guard and never replay"
 }
 
 # -----------------------------------------------------------------------------
@@ -3706,7 +3743,19 @@ test_rollback_guard_failures() {
 #!/bin/sh
 for arg in "$@"; do
     case "$arg" in
-        */.journal|*/.committed)
+        */.journal)
+            if [ -n "${SPM_GUARD_AT_RETIRE:-}" ]; then
+                guard_dir=${arg%/.journal}
+                if [ -f "$guard_dir/.rollback-incomplete" ]; then
+                    printf 'present\n' > "$SPM_GUARD_AT_RETIRE"
+                else
+                    printf 'absent\n' > "$SPM_GUARD_AT_RETIRE"
+                fi
+            fi
+            echo "injected journal retirement failure" >&2
+            exit 1
+            ;;
+        */.committed)
             echo "injected journal retirement failure" >&2
             exit 1
             ;;
@@ -3728,7 +3777,8 @@ SHIM
         set -- list
         PATH="$bin:$PATH"
         SPM_REAL_MV="$real_mv"
-        export PATH SPM_REAL_MV
+        SPM_GUARD_AT_RETIRE="$base/a.guard-at-retire"
+        export PATH SPM_REAL_MV SPM_GUARD_AT_RETIRE
         . "$base/spm-lib.sh"
         TARGET_ROOT="$root"
         INSTALLED_DIR="$root/var/lib/spm/installed"
@@ -3750,6 +3800,10 @@ SHIM
 
     if [ "$rc" -eq 0 ]; then
         test_fail "Scenario 37A" "rollback_transaction returned success after retirement failure"
+        return
+    fi
+    if [ ! -f "$base/a.guard-at-retire" ] || ! grep -q '^present$' "$base/a.guard-at-retire"; then
+        test_fail "Scenario 37A" "recovery guard was not present when journal retirement started"
         return
     fi
     if [ ! -d "$staging_a/.journal" ] || [ ! -f "$staging_a/.rollback-incomplete" ]; then

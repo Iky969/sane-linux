@@ -405,17 +405,23 @@ recover_interrupted_journals() {
     for staging_dir in "$STAGING_BASE"/tx-*; do
         [ -d "$staging_dir" ] || continue
 
+        # A completed journal means the rollback already finished; only the
+        # staging cleanup remains. Never replay its created/backup entries.
+        # Check this before the recovery guard: a crash after journal
+        # retirement but before guard removal leaves both markers, and that
+        # state must be cleaned rather than blocking every later command.
+        if [ -e "$staging_dir/.committed" ]; then
+            if rm -rf "$staging_dir" 2>/dev/null; then
+                warn "Completed transaction cleaned: $staging_dir"
+            else
+                warn "Completed transaction cleanup failed; will retry: $staging_dir"
+            fi
+            continue
+        fi
+
         if [ -f "$staging_dir/.rollback-incomplete" ]; then
             trap on_signal INT TERM
             die "incomplete rollback journal preserved at $staging_dir; manual recovery required"
-        fi
-
-        # A completed journal means the rollback already finished; only the
-        # staging cleanup remains. Never replay its created/backup entries.
-        if [ -e "$staging_dir/.committed" ]; then
-            rm -rf "$staging_dir"
-            warn "Completed transaction cleaned: $staging_dir"
-            continue
         fi
 
         if [ -d "$staging_dir/.journal" ]; then
