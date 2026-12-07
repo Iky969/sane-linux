@@ -3496,6 +3496,84 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 35: rollback_transaction must honor do_rollback status, not errexit
+# -----------------------------------------------------------------------------
+test_rollback_transaction_stays_on_incomplete() {
+    local tdir="$TEST_TMP/scenario35_rollback_status"
+    local root="$tdir/root"
+    local staging="$root/var/lib/spm/staging/tx-status-test-1"
+    local bin="$tdir/bin"
+    mkdir -p "$staging/.journal/backup" "$root/usr/bin" "$bin"
+
+    # Load the production helpers without running a subcommand. The copy stops
+    # right before the dispatcher, so every top-level function is defined.
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$tdir/spm-lib.sh"
+
+    # do_rollback removes created paths first. Make that removal fail so the
+    # rollback is incomplete and the journal is the only recovery copy left.
+    printf '%s\n' "$root/usr/bin/created" > "$staging/.journal/created"
+    printf 'created payload\n' > "$root/usr/bin/created"
+    local real_rm
+    real_rm="$(command -v rm)"
+    cat > "$bin/rm" <<'SHIM'
+#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "$SPM_ROOT/usr/bin/created" ]; then
+        echo "injected rollback removal failure" >&2
+        exit 1
+    fi
+done
+exec "$SPM_REAL_RM" "$@"
+SHIM
+    chmod +x "$bin/rm"
+
+    local rc
+    set +e
+    (
+        set -- list
+        PATH="$bin:$PATH"
+        SPM_ROOT="$root"
+        SPM_REAL_RM="$real_rm"
+        export PATH SPM_ROOT SPM_REAL_RM
+        . "$tdir/spm-lib.sh"
+        TARGET_ROOT="$root"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        CURRENT_STAGING_DIR="$staging"
+        CURRENT_PKG_NAME="status-test"
+        IN_TRANSACTION=true
+        ROLLBACK_INCOMPLETE=false
+        # Caller context where errexit is not active (an if/|| context): the
+        # status check inside rollback_transaction must still protect staging.
+        set +e
+        rollback_transaction
+        echo "rollback_transaction returned unexpectedly"
+    ) >"$tdir/rollback.out" 2>"$tdir/rollback.err"
+    rc=$?
+    set -e
+
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 35" "rollback_transaction returned success after an incomplete rollback"
+        return
+    fi
+    if [ ! -d "$staging/.journal/backup" ]; then
+        test_fail "Scenario 35" "staging journal was deleted after an incomplete rollback"
+        return
+    fi
+    if [ ! -f "$staging/.rollback-incomplete" ]; then
+        test_fail "Scenario 35" "incomplete rollback marker was not preserved"
+        return
+    fi
+    if ! grep -q 'rollback incomplete' "$tdir/rollback.err"; then
+        test_fail "Scenario 35" "incomplete rollback was not reported: $(cat "$tdir/rollback.err")"
+        return
+    fi
+    test_pass "Scenario 35: direct rollback_transaction keeps journal without relying on errexit"
+}
+
+# -----------------------------------------------------------------------------
 # Main Runner
 # -----------------------------------------------------------------------------
 main() {
@@ -3536,6 +3614,7 @@ main() {
     test_failed_upgrade_rollback
     test_rollback_failure_preserves_journal
     test_rollback_created_removal_failure
+    test_rollback_transaction_stays_on_incomplete
     test_sigkill_interrupted_install_recovery
     test_uninstall_with_shared_file
     test_concurrent_installs

@@ -27,6 +27,7 @@
 # (transitive) dependent services.
 # Scenario 5 tests enforcement of the :timeout= limit on a once service, which
 # is SIGKILLed and cancels its dependent services.
+# Scenario 0 unit-tests the T8D exponential backoff curve (2, 4, 8, 16, 32).
 #
 # Pemakaian:
 #   sudo sh ./scripts/test-spawn-failure.sh      # or: make test
@@ -245,6 +246,23 @@ EOI
 }
 
 printf '== test binary : %s\n' "$BIN"
+
+# ------------------------------------------------------------- Scenario 0
+# Unit-test the T8D backoff curve with the production helper. This locks the
+# exact 2 -> 32 second progression without waiting for a wall-clock crash loop.
+printf '\n== Scenario 0: respawn backoff curve (unit) ==\n'
+BIN_BACKOFF=$(mktemp /tmp/ninit-backoff-test.XXXXXX)
+HELPERS="$HELPERS $BIN_BACKOFF"
+if gcc -O2 -Wall -Werror -Wno-unused-variable -Wno-unused-function \
+    ./tests/test_respawn_backoff.c -o "$BIN_BACKOFF"; then
+    if "$BIN_BACKOFF"; then
+        ok "respawn backoff curve is 2,4,8,16,32 (first crash uses RESPAWN_DELAY)"
+    else
+        bad "respawn backoff curve regression"
+    fi
+else
+    bad "respawn backoff unit test failed to compile"
+fi
 
 # ------------------------------------------------------------- Scenario 1
 # A once dependency FAILS -> the respawn service must be cancelled and must

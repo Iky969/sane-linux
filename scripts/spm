@@ -273,6 +273,31 @@ do_rollback() {
     return 0
 }
 
+# Unified rollback entry point for a failed commit. It must end the install
+# either way, so the caller's errexit state is irrelevant: do_rollback's
+# status alone decides whether the staging tree can be deleted.
+rollback_transaction() {
+    local staging_dir="$CURRENT_STAGING_DIR"
+    local pkg_name="$CURRENT_PKG_NAME"
+    trap '' INT TERM
+    warn "Commit failed; executing unified atomic rollback..."
+    IN_TRANSACTION=false
+    if do_rollback "$staging_dir" "$pkg_name"; then
+        rm -rf "$staging_dir"
+        CURRENT_STAGING_DIR=""
+        CURRENT_PKG_NAME=""
+        release_lock
+        die "Package deployment failed; unified state rolled back cleanly"
+    fi
+
+    # do_rollback failed: it already wrote .rollback-incomplete and preserved
+    # the journal/backups. Keep CURRENT_STAGING_DIR set so cleanup_all() also
+    # retains the tree instead of deleting the only recovery copy.
+    CURRENT_PKG_NAME=""
+    release_lock
+    die "Package deployment failed; rollback incomplete, recovery journal retained at $staging_dir"
+}
+
 cleanup_all() {
     [ "$CLEANUP_DONE" = true ] && return 0
     CLEANUP_DONE=true
@@ -1567,18 +1592,6 @@ cmd_install() {
 
     CURRENT_PKG_NAME="$pkg_name"
     IN_TRANSACTION=true
-
-    rollback_transaction() {
-        trap '' INT TERM
-        warn "Commit failed; executing unified atomic rollback..."
-        IN_TRANSACTION=false
-        do_rollback "$STAGING_DIR" "$pkg_name"
-        rm -rf "$STAGING_DIR"
-        CURRENT_STAGING_DIR=""
-        CURRENT_PKG_NAME=""
-        release_lock
-        die "Package deployment failed; unified state rolled back cleanly"
-    }
 
     # Check for package self-upgrade and obsolete files
     local is_upgrade=false

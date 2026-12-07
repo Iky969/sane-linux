@@ -151,7 +151,7 @@ Evaluated at the end of each event loop iteration: for each service configured w
 - **`ONCE_START_TIMEOUT` (Default: 30 seconds, configurable via `:timeout=`)**:
   `enforce_once_timeout()` executes at each event loop iteration. If a `once` service exceeds its configured timeout, it is marked `SVC_STATE_FAILED`, its process group is terminated (`SIGKILL`), and all transitive dependent services are cancelled (`cancel_dependents()`). Setting `:timeout=0` or `none` disables the timeout guard.
 - **Exponential Backoff & Crash-Loop Protection**:
-  If a `respawn` service crashes within `RESPAWN_DELAY` (2 seconds) of starting, `crash_count` increments and `respawn_delay` increases exponentially: `min(BACKOFF_MAX=32, 2 << crash_count)` (4s, 8s, 16s, 32s). After `CRASH_LIMIT` (5) consecutive failures, the service transitions to `SVC_STATE_FAILED` and respawn attempts cease.
+  If a `respawn` service crashes within `RESPAWN_DELAY` (2 seconds) of starting, `crash_count` increments and `respawn_delay` increases exponentially: `min(BACKOFF_MAX=32, RESPAWN_DELAY << (crash_count - 1))` (2s, 4s, 8s, 16s, 32s). After `CRASH_LIMIT` (5) consecutive failures, the service transitions to `SVC_STATE_FAILED` and respawn attempts cease.
   `deps_satisfied()` treats `SVC_STATE_FAILED` dependencies as failures (`-1`), causing dependent services to be cancelled immediately. A stable runtime exceeding `STABLE_RUNTIME` (10 seconds) resets `crash_count` and `respawn_delay`.
 
 ### Dependency Resolution (`validate_dependencies` + `sort_services`)
