@@ -228,8 +228,8 @@ tidak ada respawn setelah shutdown dimulai.
   > mengalami kebuntuan (*hang* / *deadlock*).
 - **Backoff eksponensial + start-limit `respawn`**: saat layanan `respawn`
   mati kurang dari `RESPAWN_DELAY` (2 detik) setelah start, `crash_count`
-  naik dan `respawn_delay` menjadi `min(BACKOFF_MAX=32, 2 << crash_count)`
-  (4, 8, 16, 32, 32, …). Setelah `CRASH_LIMIT` (5) kegagalan berturut-turut,
+  naik dan `respawn_delay` menjadi `min(BACKOFF_MAX=32, RESPAWN_DELAY << (crash_count - 1))`
+  (2, 4, 8, 16, 32, 32, …). Setelah `CRASH_LIMIT` (5) kegagalan berturut-turut,
   layanan dinyatakan `SVC_STATE_FAILED` dan respawn dihentikan.
   `deps_satisfied()` memperlakukan dependensi `respawn` yang berstatus
   `SVC_STATE_FAILED` sebagai kegagalan (`-1`), sehingga `spawn_eligible_services()`

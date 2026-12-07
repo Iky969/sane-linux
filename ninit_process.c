@@ -187,7 +187,14 @@ static int spawn_service(service_t *svc)
             close(sync_pipe[1]);
         }
 
-        setsid();
+        /* The parent records pgid = pid on the assumption that this child
+           became a session and process-group leader. If setsid() fails that
+           assumption is false, so fail the child immediately instead of
+           letting the parent signal a process group that does not exist. */
+        if (setsid() < 0) {
+            if (has_sync && sync_pipe[0] >= 0) close(sync_pipe[0]);
+            _exit(127);
+        }
 
         /* Child inherits PID 1 signal mask (SIGCHLD/SIGTERM/SIGINT/SIGUSR1/
            SIGUSR2 blocked in main() for ppoll). With this mask inherited,
@@ -406,8 +413,8 @@ static void reap_service_exit(pid_t pid, int status)
                                     ? (monotonic_ms() - services[i].last_start) : 0;
             if (lifetime_ms >= 0 && lifetime_ms < (long long)RESPAWN_DELAY * 1000) {
                 services[i].crash_count++;
-                int d = 2 << services[i].crash_count;
-                services[i].respawn_delay = d > BACKOFF_MAX ? BACKOFF_MAX : d;
+                services[i].respawn_delay =
+                    respawn_backoff_seconds(services[i].crash_count);
                 if (services[i].crash_count >= CRASH_LIMIT) {
                     init_log("%s: crash-loop detected (%d consecutive failures), service marked failed",
                              services[i].name, services[i].crash_count);

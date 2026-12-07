@@ -27,6 +27,7 @@
 # (transitive) dependent services.
 # Scenario 5 tests enforcement of the :timeout= limit on a once service, which
 # is SIGKILLed and cancels its dependent services.
+# Scenario 0 unit-tests the T8D exponential backoff curve (2, 4, 8, 16, 32).
 #
 # Pemakaian:
 #   sudo sh ./scripts/test-spawn-failure.sh      # or: make test
@@ -245,6 +246,39 @@ EOI
 }
 
 printf '== test binary : %s\n' "$BIN"
+
+# ------------------------------------------------------------- Scenario 0
+# Unit-test the T8D backoff curve with the production helper. This locks the
+# exact 2 -> 32 second progression without waiting for a wall-clock crash loop.
+printf '\n== Scenario 0: respawn backoff curve (unit) ==\n'
+BIN_BACKOFF=$(mktemp /tmp/ninit-backoff-test.XXXXXX)
+HELPERS="$HELPERS $BIN_BACKOFF"
+if gcc -O2 -Wall -Werror -Wno-unused-variable -Wno-unused-function \
+    ./tests/test_respawn_backoff.c -o "$BIN_BACKOFF"; then
+    if "$BIN_BACKOFF"; then
+        ok "respawn backoff curve is 2,4,8,16,32 (first crash uses RESPAWN_DELAY)"
+    else
+        bad "respawn backoff curve regression"
+    fi
+else
+    bad "respawn backoff unit test failed to compile"
+fi
+
+# Custom macro overrides need not divide BACKOFF_MAX exactly. Lock the final
+# clamp too: RESPAWN_DELAY=20, BACKOFF_MAX=32 must yield 20,32,32 (not 40).
+BIN_BACKOFF_CUSTOM=$(mktemp /tmp/ninit-backoff-custom.XXXXXX)
+HELPERS="$HELPERS $BIN_BACKOFF_CUSTOM"
+if gcc -O2 -Wall -Werror -Wno-unused-variable -Wno-unused-function \
+    -DRESPAWN_DELAY=20 -DBACKOFF_MAX=32 -DCUSTOM_BACKOFF_CAP \
+    ./tests/test_respawn_backoff.c -o "$BIN_BACKOFF_CUSTOM"; then
+    if "$BIN_BACKOFF_CUSTOM"; then
+        ok "custom respawn backoff cap clamps after doubling (20,32,32)"
+    else
+        bad "custom respawn backoff cap regression"
+    fi
+else
+    bad "custom respawn backoff unit test failed to compile"
+fi
 
 # ------------------------------------------------------------- Scenario 1
 # A once dependency FAILS -> the respawn service must be cancelled and must

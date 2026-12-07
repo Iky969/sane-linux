@@ -173,7 +173,7 @@ do_rollback() {
                     rollback_fail "created path $cfile"
                 fi
                 rmdir "$(dirname "$cfile")" 2>/dev/null || true
-            done < "$created_list"
+            done < "$created_list" || rollback_fail "cannot read created path list"
         fi
         rm -f "$created_list"
     fi
@@ -194,7 +194,7 @@ do_rollback() {
                    ! mv -fT "$bfile" "$rdst" 2>/dev/null; then
                     rollback_fail "$brel"
                 fi
-            done < "$restore_list"
+            done < "$restore_list" || rollback_fail "cannot read backup file list"
         fi
         rm -f "$restore_list"
     fi
@@ -266,11 +266,65 @@ do_rollback() {
     fi
 
     if [ "$ROLLBACK_INCOMPLETE" = true ]; then
-        : > "$staging_dir/.rollback-incomplete"
+        printf '' > "$staging_dir/.rollback-incomplete"
         warn "rollback incomplete; journal preserved at $staging_dir for manual recovery"
         return 1
     fi
     return 0
+}
+
+# Unified rollback entry point for a failed commit. It must end the install
+# either way, so the caller's errexit state is irrelevant: do_rollback's
+# status alone decides whether the staging tree can be deleted.
+rollback_transaction() {
+    local staging_dir="$CURRENT_STAGING_DIR"
+    local pkg_name="$CURRENT_PKG_NAME"
+    trap '' INT TERM
+    warn "Commit failed; executing unified atomic rollback..."
+    IN_TRANSACTION=false
+
+    # Create the recovery guard before changing any target state. It is removed
+    # only after the journal is retired; a crash or failure leaves recovery
+    # blocked instead of replaying a completed rollback.
+    if ! printf '' > "$staging_dir/.rollback-incomplete" 2>/dev/null; then
+        ROLLBACK_INCOMPLETE=true
+        warn "cannot create rollback guard; rollback not started: $staging_dir"
+        release_lock
+        die "Package deployment failed; rollback not started, journal retained at $staging_dir"
+    fi
+
+    if do_rollback "$staging_dir" "$pkg_name"; then
+        # Retire the journal atomically before deleting staging. A crash or
+        # cleanup failure after this point must never replay a rollback that
+        # already completed.
+        if ! mv -fT "$staging_dir/.journal" "$staging_dir/.committed" 2>/dev/null; then
+            ROLLBACK_INCOMPLETE=true
+            printf '' > "$staging_dir/.rollback-incomplete" 2>/dev/null || true
+            warn "rollback completed but journal retirement failed: $staging_dir"
+            release_lock
+            die "Package deployment failed; recovery journal retained at $staging_dir"
+        fi
+        if ! rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null; then
+            warn "rollback completed but recovery guard removal failed: $staging_dir"
+        elif ! rm -rf "$staging_dir" 2>/dev/null; then
+            warn "rollback succeeded but staging cleanup failed: $staging_dir"
+        fi
+        # The durable .committed marker makes any leftover staging safe for
+        # recover_interrupted_journals() to finish. Clear the globals so the
+        # EXIT trap cannot recursively remove a tree whose guard may still
+        # exist, which could strand a guard-only directory.
+        CURRENT_STAGING_DIR=""
+        CURRENT_PKG_NAME=""
+        release_lock
+        die "Package deployment failed; unified state rolled back cleanly"
+    fi
+
+    # do_rollback failed: the guard already exists and the journal/backups are
+    # preserved. Keep CURRENT_STAGING_DIR set so cleanup_all() also retains the
+    # tree instead of deleting the only recovery copy.
+    CURRENT_PKG_NAME=""
+    release_lock
+    die "Package deployment failed; rollback incomplete, recovery journal retained at $staging_dir"
 }
 
 cleanup_all() {
@@ -350,12 +404,26 @@ recover_interrupted_journals() {
     for staging_dir in "$STAGING_BASE"/tx-*; do
         [ -d "$staging_dir" ] || continue
 
+        # A completed journal means the rollback already finished; only the
+        # staging cleanup remains. Never replay its created/backup entries.
+        # Check this before the recovery guard: a crash after journal
+        # retirement but before guard removal leaves both markers, and that
+        # state must be cleaned rather than blocking every later command.
+        if [ -e "$staging_dir/.committed" ]; then
+            if rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null && rm -rf "$staging_dir" 2>/dev/null; then
+                warn "Completed transaction cleaned: $staging_dir"
+            else
+                warn "Completed transaction cleanup failed; will retry: $staging_dir"
+            fi
+            continue
+        fi
+
         if [ -f "$staging_dir/.rollback-incomplete" ]; then
             trap on_signal INT TERM
             die "incomplete rollback journal preserved at $staging_dir; manual recovery required"
         fi
 
-        if [ -d "$staging_dir/.journal" ] && [ ! -e "$staging_dir/.committed" ]; then
+        if [ -d "$staging_dir/.journal" ]; then
             local pkg_name=""
             if [ -f "$staging_dir/.META/package" ]; then
                 pkg_name="$(get_val "$staging_dir/.META/package" "name")"
@@ -1567,18 +1635,6 @@ cmd_install() {
 
     CURRENT_PKG_NAME="$pkg_name"
     IN_TRANSACTION=true
-
-    rollback_transaction() {
-        trap '' INT TERM
-        warn "Commit failed; executing unified atomic rollback..."
-        IN_TRANSACTION=false
-        do_rollback "$STAGING_DIR" "$pkg_name"
-        rm -rf "$STAGING_DIR"
-        CURRENT_STAGING_DIR=""
-        CURRENT_PKG_NAME=""
-        release_lock
-        die "Package deployment failed; unified state rolled back cleanly"
-    }
 
     # Check for package self-upgrade and obsolete files
     local is_upgrade=false

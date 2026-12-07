@@ -37,6 +37,28 @@
 #define SPAWN_RETRY_BASE_MS 100 /* T11: fork() EAGAIN backoff base: 100/200/400 ms */
 #endif
 
+/* T8D: delay after the Nth consecutive crash. The first crash keeps the base
+   RESPAWN_DELAY (2s); each later crash doubles the delay up to BACKOFF_MAX:
+   2, 4, 8, 16, 32, 32, ... Keeping this pure makes the contract unit-testable
+   without waiting for a real crash loop. */
+static int respawn_backoff_seconds(int crash_count)
+{
+    int delay = RESPAWN_DELAY;
+
+    if (delay > BACKOFF_MAX)
+        delay = BACKOFF_MAX;
+    if (crash_count > 1) {
+        int doublings = crash_count - 1;
+        while (doublings-- > 0 && delay < BACKOFF_MAX)
+            delay *= 2;
+    }
+    /* A custom RESPAWN_DELAY need not divide BACKOFF_MAX exactly (for
+       example 20 -> 40 with a cap of 32), so clamp after doubling too. */
+    if (delay > BACKOFF_MAX)
+        delay = BACKOFF_MAX;
+    return delay;
+}
+
 /* Service lifecycle states (T10). The numeric values are part of the internal
    contract of svc_transition_allowed(); the relative order of the pre-existing
    states (STOPPED < RUNNING < DONE < FAILED) is preserved while STARTING (= 1)
