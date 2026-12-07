@@ -306,16 +306,15 @@ rollback_transaction() {
         fi
         if ! rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null; then
             warn "rollback completed but recovery guard removal failed: $staging_dir"
-        fi
-        # Keep CURRENT_STAGING_DIR set until removal succeeds. IN_TRANSACTION is
-        # already false, so cleanup_all() retries only the safe rm, never the
-        # rollback itself.
-        if rm -rf "$staging_dir" 2>/dev/null; then
-            CURRENT_STAGING_DIR=""
-            CURRENT_PKG_NAME=""
-        else
+        elif ! rm -rf "$staging_dir" 2>/dev/null; then
             warn "rollback succeeded but staging cleanup failed: $staging_dir"
         fi
+        # The durable .committed marker makes any leftover staging safe for
+        # recover_interrupted_journals() to finish. Clear the globals so the
+        # EXIT trap cannot recursively remove a tree whose guard may still
+        # exist, which could strand a guard-only directory.
+        CURRENT_STAGING_DIR=""
+        CURRENT_PKG_NAME=""
         release_lock
         die "Package deployment failed; unified state rolled back cleanly"
     fi
@@ -411,7 +410,7 @@ recover_interrupted_journals() {
         # retirement but before guard removal leaves both markers, and that
         # state must be cleaned rather than blocking every later command.
         if [ -e "$staging_dir/.committed" ]; then
-            if rm -rf "$staging_dir" 2>/dev/null; then
+            if rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null && rm -rf "$staging_dir" 2>/dev/null; then
                 warn "Completed transaction cleaned: $staging_dir"
             else
                 warn "Completed transaction cleanup failed; will retry: $staging_dir"

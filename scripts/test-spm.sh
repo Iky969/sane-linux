@@ -3896,6 +3896,197 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 38: completed cleanup removes the guard before recursive removal
+# -----------------------------------------------------------------------------
+test_completed_cleanup_removes_guard_first() {
+    local base="$TEST_TMP/scenario38_cleanup_order"
+    local root="$base/root"
+    local bin="$base/bin"
+    mkdir -p "$root/usr/bin" "$bin"
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$base/spm-lib.sh"
+    local real_rm
+    real_rm="$(command -v rm)"
+    cat > "$bin/rm" <<'SHIM'
+#!/bin/sh
+for arg in "$@"; do
+    if [ -n "${SPM_GUARD_FILE:-}" ] && [ "$arg" = "$SPM_GUARD_FILE" ]; then
+        echo "guard-removal-failed" >> "$SPM_RM_LOG"
+        exit 1
+    fi
+    if [ -n "${SPM_STAGING_DIR:-}" ] && [ "$arg" = "$SPM_STAGING_DIR" ]; then
+        echo "recursive-removal-called" >> "$SPM_RM_LOG"
+        exit 1
+    fi
+done
+exec "$SPM_REAL_RM" "$@"
+SHIM
+    chmod +x "$bin/rm"
+
+    # A: rollback_transaction must not let cleanup_all() recursively remove a
+    # completed tree when the guard could not be removed.
+    local staging_a="$root/var/lib/spm/staging/tx-cleanup-order-a"
+    mkdir -p "$staging_a/.journal/backup"
+    printf '%s\n' "$root/usr/bin/created" > "$staging_a/.journal/created"
+    printf 'created payload\n' > "$root/usr/bin/created"
+    local log_a="$base/a.rm-log"
+    : > "$log_a"
+    local rc
+    set +e
+    (
+        set -- list
+        PATH="$bin:$PATH"
+        SPM_REAL_RM="$real_rm"
+        SPM_GUARD_FILE="$staging_a/.rollback-incomplete"
+        SPM_STAGING_DIR="$staging_a"
+        SPM_RM_LOG="$log_a"
+        export PATH SPM_REAL_RM SPM_GUARD_FILE SPM_STAGING_DIR SPM_RM_LOG
+        . "$base/spm-lib.sh"
+        TARGET_ROOT="$root"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        CURRENT_STAGING_DIR="$staging_a"
+        CURRENT_PKG_NAME=""
+        IN_TRANSACTION=true
+        ROLLBACK_INCOMPLETE=false
+        export TARGET_ROOT INSTALLED_DIR PROVIDERS_FILE RDEPS_DIR WORLD_FILE
+        export CURRENT_STAGING_DIR CURRENT_PKG_NAME IN_TRANSACTION ROLLBACK_INCOMPLETE
+        set +e
+        rollback_transaction
+        echo "rollback_transaction returned unexpectedly"
+    ) >"$base/a.out" 2>"$base/a.err"
+    rc=$?
+    set -e
+
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 38A" "rollback_transaction returned success after guard removal failure"
+        return
+    fi
+    if [ ! -e "$staging_a/.committed" ] || [ ! -f "$staging_a/.rollback-incomplete" ]; then
+        test_fail "Scenario 38A" "guard removal failure did not retain completed journal and guard"
+        return
+    fi
+    if grep -q '^recursive-removal-called$' "$log_a"; then
+        test_fail "Scenario 38A" "recursive removal ran after guard removal failed"
+        return
+    fi
+    if [ -e "$root/usr/bin/created" ]; then
+        test_fail "Scenario 38A" "rollback did not run before cleanup"
+        return
+    fi
+
+    # The next recovery must be able to finish the cleanup safely.
+    mkdir -p "$root/usr/bin"
+    printf 'replacement A\n' > "$root/usr/bin/created"
+    set +e
+    (
+        set -- list
+        PATH="/usr/bin:/bin"
+        export PATH
+        . "$base/spm-lib.sh"
+        TARGET_ROOT="$root"
+        STAGING_BASE="$root/var/lib/spm/staging"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        recover_interrupted_journals
+    ) >"$base/a-recovery.out" 2>"$base/a-recovery.err"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 38A" "recovery could not finish completed cleanup: $(cat "$base/a-recovery.err")"
+        return
+    fi
+    if [ -e "$staging_a" ]; then
+        test_fail "Scenario 38A" "completed staging was not cleaned on retry"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/created" ] || ! grep -q '^replacement A$' "$root/usr/bin/created"; then
+        test_fail "Scenario 38A" "recovery replayed the completed journal"
+        return
+    fi
+
+    # B: the completed-journal recovery branch must also remove the guard
+    # before attempting recursive removal.
+    local staging_b="$root/var/lib/spm/staging/tx-cleanup-order-b"
+    mkdir -p "$staging_b/.committed"
+    printf '%s\n' "$root/usr/bin/created" > "$staging_b/.committed/created"
+    printf '' > "$staging_b/.rollback-incomplete"
+    printf 'replacement B\n' > "$root/usr/bin/created"
+    local log_b="$base/b.rm-log"
+    : > "$log_b"
+    set +e
+    (
+        set -- list
+        PATH="$bin:$PATH"
+        SPM_REAL_RM="$real_rm"
+        SPM_GUARD_FILE="$staging_b/.rollback-incomplete"
+        SPM_STAGING_DIR="$staging_b"
+        SPM_RM_LOG="$log_b"
+        export PATH SPM_REAL_RM SPM_GUARD_FILE SPM_STAGING_DIR SPM_RM_LOG
+        . "$base/spm-lib.sh"
+        TARGET_ROOT="$root"
+        STAGING_BASE="$root/var/lib/spm/staging"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        recover_interrupted_journals
+    ) >"$base/b.out" 2>"$base/b.err"
+    rc=$?
+    set -e
+
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 38B" "guard removal failure aborted recovery: $(cat "$base/b.err")"
+        return
+    fi
+    if grep -q '^recursive-removal-called$' "$log_b"; then
+        test_fail "Scenario 38B" "recovery recursively removed staging after guard removal failed"
+        return
+    fi
+    if [ ! -e "$staging_b/.committed" ] || [ ! -f "$staging_b/.rollback-incomplete" ]; then
+        test_fail "Scenario 38B" "guard removal failure did not retain completed staging"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/created" ] || ! grep -q '^replacement B$' "$root/usr/bin/created"; then
+        test_fail "Scenario 38B" "guarded completed journal was replayed"
+        return
+    fi
+
+    set +e
+    (
+        set -- list
+        PATH="/usr/bin:/bin"
+        export PATH
+        . "$base/spm-lib.sh"
+        TARGET_ROOT="$root"
+        STAGING_BASE="$root/var/lib/spm/staging"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        recover_interrupted_journals
+    ) >"$base/b-recovery.out" 2>"$base/b-recovery.err"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 38B" "normal recovery retry failed: $(cat "$base/b-recovery.err")"
+        return
+    fi
+    if [ -e "$staging_b" ]; then
+        test_fail "Scenario 38B" "completed staging was not cleaned on retry"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/created" ] || ! grep -q '^replacement B$' "$root/usr/bin/created"; then
+        test_fail "Scenario 38B" "retry replayed the completed journal"
+        return
+    fi
+    test_pass "Scenario 38: completed cleanup removes the guard before recursive removal"
+}
+
+# -----------------------------------------------------------------------------
 # Main Runner
 # -----------------------------------------------------------------------------
 main() {
@@ -3939,6 +4130,7 @@ main() {
     test_rollback_transaction_stays_on_incomplete
     test_rollback_transaction_retires_journal
     test_rollback_guard_failures
+    test_completed_cleanup_removes_guard_first
     test_sigkill_interrupted_install_recovery
     test_uninstall_with_shared_file
     test_concurrent_installs
