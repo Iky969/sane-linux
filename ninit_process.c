@@ -282,13 +282,14 @@ static int spawn_service(service_t *svc)
 
         /* Resolve the identity environment while still privileged: /etc/passwd
            may legitimately be unreadable to the service uid, and that must not
-           turn a configuration accepted at parse time into exit 126. */
+           turn a configuration accepted at parse time into exit 126. The
+           account name is the one selected at parse time, so a second passwd
+           entry sharing the uid cannot supply a foreign HOME/USER/LOGNAME. */
         char acct[128] = "root";
         char home[MAX_LINE] = "/root";
-        if (!lookup_account_by_uid(svc->need_drop ? svc->uid : 0,
-                                   acct, sizeof(acct), home, sizeof(home))) {
+        snprintf(acct, sizeof(acct), "%s", svc->acct[0] ? svc->acct : "root");
+        if (!lookup_account_by_name(acct, home, sizeof(home))) {
             if (svc->need_drop) _exit(126);   /* validated at parse time: fail closed */
-            snprintf(acct, sizeof(acct), "root");
             snprintf(home, sizeof(home), "/root");
         }
 

@@ -1890,9 +1890,14 @@ for a in env cat grep sleep echo; do
 done
 chmod 0755 "$ROOT/bin/sh"
 
-cat > "$ROOT/etc/passwd" <<'EOF'
+# alias deliberately shares uid 2000 and comes first: USER/LOGNAME/HOME must
+# still describe svcuser, the account selected by :user=svcuser. The very long
+# GECOS pushes the home field past a 1KB fgets buffer.
+LONG_GECOS=$(awk 'BEGIN { for (i = 0; i < 1200; i++) printf "g" }')
+cat > "$ROOT/etc/passwd" <<EOF
 root:x:0:0:root:/root:/bin/sh
-svcuser:x:2000:2000:Service User:/home/svcuser:/bin/sh
+alias:x:2000:2000:Shared uid alias:/home/alias:/bin/sh
+svcuser:x:2000:2000:$LONG_GECOS:/home/svcuser:/bin/sh
 EOF
 cat > "$ROOT/etc/group" <<'EOF'
 root:x:0:
