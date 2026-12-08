@@ -28,6 +28,21 @@ grep -q 'ninit-cflags.sh' "$PKG" || fail "packages/ninit/build.sh does not use t
 grep -q -- '--check' "$MAKEFILE" || fail "Makefile does not probe the toolchain before building"
 grep -q -- '--check' "$PKG" || fail "packages/ninit/build.sh does not probe the toolchain before building"
 
+# A command-line NINIT_CFLAGS=... must not replace the canonical set: otherwise
+# the probe validates one flag set while the compiler builds with another.
+dryrun=$(env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
+	make -C "$REPO_ROOT" -n -B ninit NINIT_CFLAGS=-O2 2>/dev/null) ||
+	fail "make -n failed with a command-line NINIT_CFLAGS override"
+cc_line=$(printf '%s\n' "$dryrun" | grep -E -- '-o ninit([[:space:]]|$)' | head -n 1)
+[ -n "$cc_line" ] || fail "could not find the ninit compile line in make -n output"
+for f in -static -fstack-protector-strong -Wformat=2 -D_FORTIFY_SOURCE=2 -Werror; do
+	case " $cc_line " in
+		*" $f "*) ;;
+		*) fail "NINIT_CFLAGS=-O2 on the command line dropped $f (got: $cc_line)" ;;
+	esac
+done
+ok "command-line NINIT_CFLAGS cannot override the canonical flags"
+
 sh "$SRC" --check "$CC" >/dev/null || fail "toolchain probe failed for $CC"
 ok "toolchain $CC accepts every mandatory flag"
 
@@ -41,10 +56,19 @@ int main(int argc, char **argv) { return argc > 1 ? f(argv[1]) : 0; }
 EOF
 # shellcheck disable=SC2086
 "$CC" $FLAGS "$tmp/ssp.c" -o "$tmp/ssp" || fail "stack-protector probe did not compile"
-if objdump -d "$tmp/ssp" 2>/dev/null | grep -q 'fs:0x28'; then
-	ok "stack protector emitted a canary"
+# In a static glibc executable __stack_chk_fail is linked in even without the
+# canary, so only the probe OBJECT proves that -fstack-protector-strong really
+# emitted one. A symbol check is also portable: it does not assume the x86_64
+# canary instruction (fs:0x28).
+# shellcheck disable=SC2086
+"$CC" $FLAGS -c "$tmp/ssp.c" -o "$tmp/ssp.o" || fail "stack-protector object did not compile"
+if ! readelf -sW "$tmp/ssp.o" > "$tmp/ssp.syms" 2>/dev/null; then
+	fail "readelf failed on the stack-protector probe object"
+fi
+if grep -q '__stack_chk_fail' "$tmp/ssp.syms"; then
+	ok "stack protector emitted a canary (__stack_chk_fail)"
 else
-	fail "no stack canary in the probe binary"
+	fail "no stack canary in the probe object"
 fi
 
 cat > "$tmp/fortify.c" <<'EOF'
@@ -53,7 +77,10 @@ int main(int argc, char **argv) { char b[16]; memcpy(b, argv[0], (size_t)argc); 
 EOF
 # shellcheck disable=SC2086
 "$CC" $FLAGS "$tmp/fortify.c" -o "$tmp/fortify" || fail "FORTIFY probe did not compile"
-if readelf -sW "$tmp/fortify" 2>/dev/null | grep -q '__memcpy_chk'; then
+if ! readelf -sW "$tmp/fortify" > "$tmp/fortify.syms" 2>/dev/null; then
+	fail "readelf failed on the FORTIFY probe"
+fi
+if grep -q '__memcpy_chk' "$tmp/fortify.syms"; then
 	ok "FORTIFY_SOURCE emitted __memcpy_chk"
 else
 	fail "no fortified memcpy in the probe binary"
@@ -70,7 +97,10 @@ else
 	ok "-Wformat=2 + -Werror reject a non-literal format"
 fi
 
-if readelf -lW "$tmp/ssp" 2>/dev/null | grep -q 'INTERP'; then
+if ! readelf -lW "$tmp/ssp" > "$tmp/ssp.phdr" 2>/dev/null; then
+	fail "readelf failed on the static-ELF probe"
+fi
+if grep -q 'INTERP' "$tmp/ssp.phdr"; then
 	fail "probe binary is dynamic despite -static"
 else
 	ok "probe binary is static (no PT_INTERP)"

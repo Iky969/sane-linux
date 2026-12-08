@@ -59,7 +59,14 @@ if [ "${1:-}" = "--check" ]; then
 	fi
 
 	# A toolchain that quietly ignores -static would produce a dynamic PID 1.
-	if readelf -lW "$tmp/probe" 2>/dev/null | grep -q 'INTERP'; then
+	# Check readelf's exit status separately: a failed inspection must never be
+	# mistaken for "no PT_INTERP found" (fail closed).
+	if ! readelf -lW "$tmp/probe" > "$tmp/probe.phdr" 2>"$tmp/readelf.err"; then
+		printf 'ERROR: readelf failed to inspect the probe binary; refusing to assume it is static.\n' >&2
+		sed 's/^/  | /' "$tmp/readelf.err" >&2
+		exit 1
+	fi
+	if grep -q 'INTERP' "$tmp/probe.phdr"; then
 		printf 'ERROR: %s produced a dynamic probe despite -static (PT_INTERP present).\n' "$CC" >&2
 		printf 'ERROR: refusing to build a non-static ninit.\n' >&2
 		exit 1
@@ -78,7 +85,12 @@ EOF
 		sed 's/^/  | /' "$tmp/forterr" >&2
 		exit 1
 	fi
-	if ! readelf -sW "$tmp/fortify" 2>/dev/null | grep -q '__memcpy_chk'; then
+	if ! readelf -sW "$tmp/fortify" > "$tmp/fortify.syms" 2>"$tmp/readelf.err"; then
+		printf 'ERROR: readelf failed to inspect the FORTIFY probe; refusing to assume FORTIFY works.\n' >&2
+		sed 's/^/  | /' "$tmp/readelf.err" >&2
+		exit 1
+	fi
+	if ! grep -q '__memcpy_chk' "$tmp/fortify.syms"; then
 		printf 'ERROR: %s accepts -D_FORTIFY_SOURCE=2 but does not implement it\n' "$CC" >&2
 		printf 'ERROR: (no __memcpy_chk in the probe). Refusing to build without FORTIFY.\n' >&2
 		exit 1

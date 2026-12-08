@@ -1869,8 +1869,10 @@ check "ninit rejected un-named 'once:/bin/echo ...' snippet" "Parse err: unknown
 #     HOME/USER follow the target account of :user=, PATH is fixed, and
 #     dangerous variables (LD_PRELOAD, ENV, BASH_ENV, ...) never leak.
 #   - A privilege-dropping service sets PR_SET_NO_NEW_PRIVS, so exec of a
-#     setuid-root helper cannot regain root. The control run (chroot
-#     --userspec, no ninit) proves the helper really is setuid-effective.
+#     setuid-root helper cannot regain root. NNP is scoped to a real identity
+#     change (uid or gid nonzero): `:user=root` alone behaves like no `:user=`.
+#     The control run (chroot --userspec, no ninit) proves the helper really is
+#     setuid-effective.
 #   - /bin/sh -c semantics are unchanged (shell variable, redirect, pipe).
 printf '\n== 24. PID 1 hardening: explicit child envp + no_new_privs ==\n'
 # The setuid control below needs a filesystem that honors the setuid bit.
@@ -1949,8 +1951,10 @@ envdrop:once:/bin/sh -c "/bin/env > /var/env-drop.out":user=svcuser:group=svcuse
 envroot:once:/bin/sh -c "/bin/env > /var/env-root.out"
 nnpstate:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-drop.out":user=svcuser:group=svcuser
 nnpstateroot:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-root.out"
+nnpstaterootuser:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-rootuser.out":user=root
+nnpstategroup:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-group.out":user=root:group=svcuser
 shellsem:once:/bin/sh -c 'X=ok; echo "$X" > /var/shell.out && printf "a b\n" | /bin/cat >> /var/shell.out'
-stopper:once:/bin/sh -c "/bin/sleep 1 && echo poweroff > /run/initctl":requires=nnp,envdrop,envroot,nnpstate,nnpstateroot,shellsem
+stopper:once:/bin/sh -c "/bin/sleep 1 && echo poweroff > /run/initctl":requires=nnp,envdrop,envroot,nnpstate,nnpstateroot,nnpstaterootuser,nnpstategroup,shellsem
 EOCFG
 
 	# PID 1 itself starts with a hostile environment: the child must not see it.
@@ -1982,6 +1986,16 @@ EOCFG
 		ok "24: NoNewPrivs stays 0 for a service that does not drop privileges"
 	else
 		bad "24: NoNewPrivs leaked to a non-dropping service: '$(cat "$ROOT/var/nnp-root.out" 2>/dev/null || printf missing)'"
+	fi
+	if [ -f "$ROOT/var/nnp-rootuser.out" ] && grep -Eq '^NoNewPrivs:[[:space:]]+0$' "$ROOT/var/nnp-rootuser.out"; then
+		ok "24: NoNewPrivs stays 0 for :user=root (explicit root is not a drop)"
+	else
+		bad "24: NoNewPrivs set for :user=root: '$(cat "$ROOT/var/nnp-rootuser.out" 2>/dev/null || printf missing)'"
+	fi
+	if [ -f "$ROOT/var/nnp-group.out" ] && grep -Eq '^NoNewPrivs:[[:space:]]+1$' "$ROOT/var/nnp-group.out"; then
+		ok "24: NoNewPrivs=1 for :user=root with a :group= drop"
+	else
+		bad "24: NoNewPrivs not set for :user=root:group=svcuser: '$(cat "$ROOT/var/nnp-group.out" 2>/dev/null || printf missing)'"
 	fi
 
 	check_service_env() {

@@ -308,8 +308,12 @@ static int spawn_service(service_t *svc)
             /* After the drop is verified, forbid ANY further privilege gain
                across exec (setuid/setgid/file capabilities). Irreversible and
                inherited, so a setuid helper executed by the service cannot
-               regain root. Fail closed: no exec without this guarantee. */
-            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+               regain root. Fail closed: no exec without this guarantee.
+               Only for a real identity change: :user=root is the documented
+               way to spell UID 0 and must behave exactly like a service
+               without :user= (no NNP). A nonzero gid still counts as a drop. */
+            if ((svc->uid != 0 || svc->gid != 0) &&
+                prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
                 _exit(126);
         }
 

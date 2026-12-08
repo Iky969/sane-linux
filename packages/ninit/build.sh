@@ -37,11 +37,17 @@ readelf -h "$PKG_DIR/x/sbin/init" >/dev/null 2>&1 || {
     printf 'ERROR: %s is not a valid ELF binary\n' "$PKG_DIR/x/sbin/init" >&2
     exit 1
 }
-if readelf -lW "$PKG_DIR/x/sbin/init" 2>/dev/null | grep -E -q '(^|[[:space:]])INTERP([[:space:]]|$)|PT_INTERP'; then
+# Capture program headers once and check readelf's exit status explicitly: a
+# failed inspection must not read as "no INTERP/DYNAMIC found" (fail closed).
+if ! init_phdr=$(readelf -lW "$PKG_DIR/x/sbin/init" 2>/dev/null); then
+    printf 'ERROR: readelf failed to inspect %s\n' "$PKG_DIR/x/sbin/init" >&2
+    exit 1
+fi
+if printf '%s\n' "$init_phdr" | grep -E -q '(^|[[:space:]])INTERP([[:space:]]|$)|PT_INTERP'; then
     printf 'ERROR: %s contains dynamic INTERP segment (must be statically linked)\n' "$PKG_DIR/x/sbin/init" >&2
     exit 1
 fi
-if readelf -lW "$PKG_DIR/x/sbin/init" 2>/dev/null | grep -E -q '[[:space:]]DYNAMIC[[:space:]]'; then
+if printf '%s\n' "$init_phdr" | grep -E -q '[[:space:]]DYNAMIC[[:space:]]'; then
     printf 'ERROR: %s contains DYNAMIC segment (must be statically linked)\n' "$PKG_DIR/x/sbin/init" >&2
     exit 1
 fi
