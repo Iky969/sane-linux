@@ -8,10 +8,15 @@ OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
 mkdir -p "$OUT_DIR" "$PKG_DIR/x/sbin" "$PKG_DIR/x/usr/bin" "$PKG_DIR/x/usr/share/ninit/services"
 
-# When $REPO_ROOT/ninit.c is present, always compile fresh static binary
+# When $REPO_ROOT/ninit.c is present, always compile fresh static binary.
+# The flag set comes from the SAME source as the Makefile (scripts/ninit-cflags.sh):
+# the package/release binary must never lose hardening the development binary has.
 if [ -f "$REPO_ROOT/ninit.c" ]; then
     printf '==> Compiling fresh static ninit binary from source...\n'
-    gcc -static -O2 -Wall -Wextra -D_GNU_SOURCE "$REPO_ROOT/ninit.c" -o "$REPO_ROOT/ninit"
+    CC=${CC:-gcc}
+    sh "$REPO_ROOT/scripts/ninit-cflags.sh" --check "$CC"
+    read -r -a NINIT_CFLAGS <<< "$(sh "$REPO_ROOT/scripts/ninit-cflags.sh")"
+    "$CC" "${NINIT_CFLAGS[@]}" "$REPO_ROOT/ninit.c" -o "$REPO_ROOT/ninit"
 fi
 
 [ -f "$REPO_ROOT/ninit" ] || { printf 'ERROR: ninit binary not found at %s\n' "$REPO_ROOT/ninit" >&2; exit 1; }

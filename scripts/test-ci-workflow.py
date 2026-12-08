@@ -20,6 +20,10 @@ def copy_ninit_modules(tmp: Path) -> None:
     shutil.copy2(ROOT / "ninit.c", tmp / "ninit.c")
     for module in ROOT.glob("ninit_*.c"):
         shutil.copy2(module, tmp / module.name)
+    # The Makefile takes its flag set from this one shared source.
+    scripts = tmp / "scripts"
+    scripts.mkdir(exist_ok=True)
+    shutil.copy2(ROOT / "scripts/ninit-cflags.sh", scripts / "ninit-cflags.sh")
 
 
 def job_block() -> str:
@@ -31,6 +35,8 @@ def job_block() -> str:
 
 def job_environment() -> dict[str, str]:
     block = job_block()
+    if "    env:\n" not in block:
+        return {}
     env_text = block.split("    env:\n", 1)[1].split("    steps:\n", 1)[0]
     result: dict[str, str] = {}
     for line in env_text.splitlines():

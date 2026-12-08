@@ -8,12 +8,12 @@ Prerequisites: `build-essential`, `busybox-static`, `python3`, `shellcheck`, and
 
 ```bash
 sudo apt-get update && sudo apt-get install build-essential busybox-static python3 shellcheck openssl
-make            # -> ./ninit (gcc -static -O2 -Wall -Werror -fstack-protector-strong)
+make            # -> ./ninit (hardening flags from scripts/ninit-cflags.sh)
 ```
 
 - The binary must be **static** so it executes without an external dynamic loader in minimal root filesystems.
-- `Makefile` enables `-Werror -fstack-protector-strong` by default so warnings fail the build (`make clean && make`).
-- On distributions without static glibc (e.g. Alpine): `make CC=musl-gcc`.
+- `Makefile` takes every compile flag from `scripts/ninit-cflags.sh` (shared with `packages/ninit/build.sh`), including `-Werror`, `-fstack-protector-strong`, `-Wformat=2` and `-D_FORTIFY_SOURCE=2`, so warnings fail the build (`make clean && make`).
+- On distributions without a fortify-capable static libc (e.g. Alpine's `musl-gcc`): the hardening probe fails clearly instead of silently dropping `-D_FORTIFY_SOURCE`; use a glibc toolchain for ninit.
 - `make clean` removes `./ninit`. Build artifacts are ignored by `.gitignore`.
 
 ## Building the Distro Rootfs
@@ -274,7 +274,7 @@ Full init logs are recorded in `/tmp/myrootfs/var/log/ninit.log`.
 
 Runs on `ubuntu-latest` with SHA-pinned actions across five jobs:
 - `security-scan`: Scans git history for secret leaks using Gitleaks (`gitleaks-action`).
-- `build-and-smoke-test`: Installs dependencies (`build-essential`, `busybox-static`, `python3`, `shellcheck`, `openssl`, …) → `make` (default `-Werror -fstack-protector-strong`) → verifies static binary via `readelf` (asserts no `INTERP`) → `make lint` (pattern/format linters + `lint-shell` gate across 13 production scripts) → builds `./ninit-test` → runs all 13 `make test` suites (8 privileged via `sudo -E BIN=./ninit-test`, plus `sudo -E sh ./scripts/test-accounts.sh` for root owner checks, and the 4 other unprivileged suites) → checks zero `/sys/fs/cgroup/ninit*` cgroup leaks → fuzz harness.
+- `build-and-smoke-test`: Installs dependencies (`build-essential`, `busybox-static`, `python3`, `shellcheck`, `openssl`, …) → `make` (shared hardening flags from `scripts/ninit-cflags.sh`) → verifies static binary via `readelf` (asserts no `INTERP`) → `make lint` (pattern/format linters + `lint-shell` gate across 13 production scripts) → builds `./ninit-test` → runs all 13 `make test` suites (8 privileged via `sudo -E BIN=./ninit-test`, plus `sudo -E sh ./scripts/test-accounts.sh` for root owner checks, and the 4 other unprivileged suites) → checks zero `/sys/fs/cgroup/ninit*` cgroup leaks → fuzz harness.
 - `rootfs-distro`: Validates distro builder and QEMU boot paths: installs dependencies → builds `ninit` and `ninit-test` → `sudo sh ./scripts/build-rootfs.sh` → boots QEMU (`sudo SECS=20 sh ./scripts/run-qemu.sh`, with pinned SHA-256 verification for Alpine `vmlinuz-virt`) → runs cross-layer integration boot (`sudo SECS=40 sh ./scripts/test-integration.sh`) → panic-path regression (`BIN=./ninit-test`).
 - `boot-lifecycle`: Builds the disk image and runs the 9 QEMU lifecycle scenarios (`make test-lifecycle`), failing explicitly under `CI=true` if prerequisites or the image are missing instead of skipping.
 - `clawrza-packages`: Builds the three self-hosting recipe packages and installs them with `spm` into a temporary root, verifying payload checksums.
@@ -291,7 +291,7 @@ Runs on `ubuntu-latest` with SHA-pinned actions across five jobs:
 | Service fails to spawn, `execl` fails | `/bin/sh` missing from rootfs; install static BusyBox as `/bin/sh`. |
 | Service output absent | `/run` must be mounted as `tmpfs` (automated via `setup_pseudo_fs()`) and services must write to stdout/stderr. |
 | Service killed with `exit status=0x9` | Service did not handle `SIGTERM`: inherited signal mask was not cleared or service ignores `SIGTERM`. Verify with `test-sigterm.sh`. |
-| `collect2: cannot find -lc` | Static libc missing; install `libc6-dev` / `libc-dev` or compile with `make CC=musl-gcc`. |
+| `collect2: cannot find -lc` | Static libc missing; install `libc6-dev` / `libc-dev`. ninit requires a fortify-capable libc, so `musl-gcc` is rejected by the hardening probe. |
 | Fstab logs appear only on console | Expected architectural ordering: `mount_fstab()` executes before `/var/log/ninit.log` is opened. |
 | `FATAL: Dependency '<x>' for '<y>' not found` | `:requires=` references an undeclared service. Correct `/etc/init.conf` and reboot. |
 | `FATAL: CYCLE DETECTED at <x> -> <y>` | Circular dependency graph. Break cyclic `:requires=` dependencies. |
