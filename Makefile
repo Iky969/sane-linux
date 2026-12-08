@@ -32,11 +32,11 @@
 # Makefile and packages/ninit/build.sh.
 
 CC     = gcc
-# CFLAGS is assigned (not ?=) so an exported environment CFLAGS cannot silently
-# drop hardening. Use EXTRA_CFLAGS for local additions; the shared script is
-# the only place the mandatory flag set lives.
+# CFLAGS is fixed with override: even `make CFLAGS=...` cannot replace the
+# canonical set, so a successful hardening probe always describes the binary
+# that is actually built. The shared script is the only place flags live.
 NINIT_CFLAGS := $(shell sh ./scripts/ninit-cflags.sh)
-CFLAGS := $(NINIT_CFLAGS) $(EXTRA_CFLAGS)
+override CFLAGS := $(NINIT_CFLAGS)
 BIN    ?= ninit
 TESTBIN ?= ninit-test
 SRC    ?= ninit.c
@@ -46,7 +46,7 @@ MODULES := $(wildcard ninit_*.c)
 
 all: $(BIN)
 
-$(BIN): $(SRC) $(MODULES)
+$(BIN): $(SRC) $(MODULES) scripts/ninit-cflags.sh Makefile
 	@sh ./scripts/ninit-cflags.sh --check $(CC) >/dev/null
 	$(CC) $(CFLAGS) -MMD -MP -MF $(basename $@).d -o $@ $<
 
@@ -57,7 +57,7 @@ $(BIN): $(SRC) $(MODULES)
 # PID 1's cgroup operations. Every suite run by `make test` therefore uses this
 # binary via BIN=./$(TESTBIN); a suite handed the production binary would lose
 # isolation, which the cgroup guard at the end of `test` catches.
-$(TESTBIN): $(SRC) $(MODULES)
+$(TESTBIN): $(SRC) $(MODULES) scripts/ninit-cflags.sh Makefile
 	@sh ./scripts/ninit-cflags.sh --check $(CC) >/dev/null
 	$(CC) $(CFLAGS) -MMD -MP -MF $(basename $@).d -DNINIT_TESTING -o $@ $<
 

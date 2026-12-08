@@ -22,6 +22,13 @@ if [ "${1:-}" = "--check" ]; then
 		printf 'ERROR: ninit: compiler %s not found\n' "$CC" >&2
 		exit 1
 	}
+	# The ELF checks below are part of the contract: without readelf they
+	# would be skipped and --check could report success for a dynamic or
+	# non-fortified binary.
+	command -v readelf >/dev/null 2>&1 || {
+		printf 'ERROR: ninit: readelf is required to verify hardening flags\n' >&2
+		exit 1
+	}
 
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/ninit-cflags.XXXXXX")
 	trap 'rm -rf "$tmp"' EXIT HUP INT TERM
@@ -52,8 +59,7 @@ if [ "${1:-}" = "--check" ]; then
 	fi
 
 	# A toolchain that quietly ignores -static would produce a dynamic PID 1.
-	if command -v readelf >/dev/null 2>&1 &&
-	   readelf -lW "$tmp/probe" 2>/dev/null | grep -q 'INTERP'; then
+	if readelf -lW "$tmp/probe" 2>/dev/null | grep -q 'INTERP'; then
 		printf 'ERROR: %s produced a dynamic probe despite -static (PT_INTERP present).\n' "$CC" >&2
 		printf 'ERROR: refusing to build a non-static ninit.\n' >&2
 		exit 1
@@ -72,8 +78,7 @@ EOF
 		sed 's/^/  | /' "$tmp/forterr" >&2
 		exit 1
 	fi
-	if command -v readelf >/dev/null 2>&1 &&
-	   ! readelf -sW "$tmp/fortify" 2>/dev/null | grep -q '__memcpy_chk'; then
+	if ! readelf -sW "$tmp/fortify" 2>/dev/null | grep -q '__memcpy_chk'; then
 		printf 'ERROR: %s accepts -D_FORTIFY_SOURCE=2 but does not implement it\n' "$CC" >&2
 		printf 'ERROR: (no __memcpy_chk in the probe). Refusing to build without FORTIFY.\n' >&2
 		exit 1

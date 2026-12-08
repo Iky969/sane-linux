@@ -1881,8 +1881,8 @@ TEST_ROOT_BASE=""
 LOG27="$LOG"
 mkdir -p "$ROOT/bin" "$ROOT/var" "$ROOT/home/svcuser"
 chmod 0777 "$ROOT/var"
-$SUDO chown 1000:1000 "$ROOT/home/svcuser"
-for a in env cat sleep echo; do
+$SUDO chown 2000:2000 "$ROOT/home/svcuser"
+for a in env cat grep sleep echo; do
 	cp "$BUSYBOX" "$ROOT/bin/$a"
 	chmod 0755 "$ROOT/bin/$a"
 done
@@ -1890,11 +1890,11 @@ chmod 0755 "$ROOT/bin/sh"
 
 cat > "$ROOT/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
-svcuser:x:1000:1000:Service User:/home/svcuser:/bin/sh
+svcuser:x:2000:2000:Service User:/home/svcuser:/bin/sh
 EOF
 cat > "$ROOT/etc/group" <<'EOF'
 root:x:0:
-svcuser:x:1000:
+svcuser:x:2000:
 EOF
 
 HARDENING_PROBE=0
@@ -1902,10 +1902,15 @@ if command -v gcc >/dev/null 2>&1; then
 	cat > "$ROOT/setuid-probe.c" <<'EOPROBE'
 #include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv)
 {
-	const char *out = (argc > 1) ? argv[1] : "/var/probe.out";
+	const char *out;
+	if (argc != 2) return 2;
+	if (strcmp(argv[1], "control") == 0) out = "/var/control.out";
+	else if (strcmp(argv[1], "service") == 0) out = "/var/nnp.out";
+	else return 2;
 	int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0) return 2;
 	dprintf(fd, "ruid=%ld euid=%ld rgid=%ld egid=%ld\n",
@@ -1915,7 +1920,10 @@ int main(int argc, char **argv)
 }
 EOPROBE
 	if gcc -static -O2 -Wall -Wextra -Werror "$ROOT/setuid-probe.c" -o "$ROOT/setuid-probe"; then
-		$SUDO chown 0:0 "$ROOT/setuid-probe"
+		# The helper is deliberately owned by an unprivileged account: the
+		# test root is traversable, so a root-owned setuid helper would let a
+		# local host user act as root during the suite window.
+		$SUDO chown 65534:65534 "$ROOT/setuid-probe"
 		$SUDO chmod 4755 "$ROOT/setuid-probe"
 		HARDENING_PROBE=1
 	fi
@@ -1924,18 +1932,19 @@ fi
 if [ "$HARDENING_PROBE" -ne 1 ]; then
 	printf '  [SKIP]   24 skipped: gcc unavailable for the setuid probe\n'
 else
-	# Control: as uid 1000, without ninit, the setuid helper really gains euid 0.
-	$SUDO chroot --userspec=1000:1000 "$ROOT" /setuid-probe /var/control.out 2>/dev/null || true
-	if [ -f "$ROOT/var/control.out" ] && grep -q 'ruid=1000 euid=0 ' "$ROOT/var/control.out"; then
-		ok "24: control setuid helper gains euid 0 when run as uid 1000 without ninit"
+	# Control: as uid 2000, without ninit, the setuid helper really gains
+	# euid 65534 (nobody). The helper never has root privileges.
+	$SUDO chroot --userspec=2000:2000 "$ROOT" /setuid-probe control 2>/dev/null || true
+	if [ -f "$ROOT/var/control.out" ] && grep -q 'ruid=2000 euid=65534 ' "$ROOT/var/control.out"; then
+		ok "24: control setuid helper gains euid 65534 when run as uid 2000 without ninit"
 		CONTROL_SETUID=1
 	else
-		bad "24: control setuid helper did not gain euid 0 (nosuid mount?) - NNP assertion is inconclusive"
+		bad "24: control setuid helper did not gain euid 65534 (nosuid mount?) - NNP assertion is inconclusive"
 		CONTROL_SETUID=0
 	fi
 
 	cat > "$ROOT/etc/init.conf" <<'EOCFG'
-nnp:once:/setuid-probe /var/nnp.out:user=svcuser:group=svcuser
+nnp:once:/setuid-probe service:user=svcuser:group=svcuser
 envdrop:once:/bin/sh -c "/bin/env > /var/env-drop.out":user=svcuser:group=svcuser
 envroot:once:/bin/sh -c "/bin/env > /var/env-root.out"
 nnpstate:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-drop.out":user=svcuser:group=svcuser
@@ -1953,15 +1962,15 @@ EOCFG
 	INIT_PID="${init_pid:-}"
 	stop_init
 
-	if [ -f "$ROOT/var/nnp.out" ] && grep -q 'ruid=1000 euid=1000 ' "$ROOT/var/nnp.out"; then
-		ok "24: setuid exec under :user=svcuser keeps euid 1000 (NNP effective)"
+	if [ -f "$ROOT/var/nnp.out" ] && grep -q 'ruid=2000 euid=2000 ' "$ROOT/var/nnp.out"; then
+		ok "24: setuid exec under :user=svcuser keeps euid 2000 (NNP effective)"
 	else
 		bad "24: setuid exec under :user=svcuser changed euid: '$(cat "$ROOT/var/nnp.out" 2>/dev/null || printf missing)'"
 	fi
-	if [ "$CONTROL_SETUID" -eq 1 ] && [ -f "$ROOT/var/nnp.out" ] && grep -q 'euid=0' "$ROOT/var/nnp.out"; then
-		bad "24: dropped service regained euid 0 through the setuid helper"
+	if [ "$CONTROL_SETUID" -eq 1 ] && [ -f "$ROOT/var/nnp.out" ] && grep -q 'euid=65534' "$ROOT/var/nnp.out"; then
+		bad "24: dropped service regained euid 65534 through the setuid helper"
 	elif [ "$CONTROL_SETUID" -eq 1 ]; then
-		ok "24: dropped service did not regain euid 0 through the setuid helper"
+		ok "24: dropped service did not regain euid 65534 through the setuid helper"
 	fi
 
 	if [ -f "$ROOT/var/nnp-drop.out" ] && grep -Eq '^NoNewPrivs:[[:space:]]+1$' "$ROOT/var/nnp-drop.out"; then

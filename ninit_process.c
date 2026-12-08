@@ -13,19 +13,13 @@
    BASH_ENV turn every exec into code execution. Build a minimal environment
    instead: HOME/USER/LOGNAME follow the account the service actually runs as
    (never a hardcoded root identity for a dropped service), PATH is fixed and
-   TERM is only passed through when it is a plain token. */
-static void exec_service_child(service_t *svc)
+   TERM is only passed through when it is a plain token.
+
+   acct/home are resolved by the caller BEFORE dropping privileges: reopening
+   /etc/passwd as the service uid could fail on a root-only identity file and
+   turn a valid configuration into exit 126. */
+static void exec_service_child(const service_t *svc, const char *acct, const char *home)
 {
-    char acct[64] = "root";
-    char home[256] = "/root";
-
-    uid_t env_uid = svc->need_drop ? svc->uid : 0;
-    if (!lookup_account_by_uid(env_uid, acct, sizeof(acct), home, sizeof(home))) {
-        if (svc->need_drop) _exit(126);   /* resolved at parse time: fail closed */
-        snprintf(acct, sizeof(acct), "root");
-        snprintf(home, sizeof(home), "/root");
-    }
-
     const char *term = getenv("TERM");
     if (!term || !*term || strlen(term) > 32 ||
         strspn(term, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
@@ -33,9 +27,9 @@ static void exec_service_child(service_t *svc)
         term = "linux";
 
     char path_env[]    = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
-    char home_env[300];
-    char user_env[100];
-    char logname_env[100];
+    char home_env[MAX_LINE + 8];
+    char user_env[256];
+    char logname_env[256];
     char term_env[64];
     snprintf(home_env, sizeof(home_env), "HOME=%s", home);
     snprintf(user_env, sizeof(user_env), "USER=%s", acct);
@@ -286,6 +280,18 @@ static int spawn_service(service_t *svc)
         if (g_log_fifo_fd > 2) close(g_log_fifo_fd);
         if (log_file_fd > 2)   close(log_file_fd);
 
+        /* Resolve the identity environment while still privileged: /etc/passwd
+           may legitimately be unreadable to the service uid, and that must not
+           turn a configuration accepted at parse time into exit 126. */
+        char acct[128] = "root";
+        char home[MAX_LINE] = "/root";
+        if (!lookup_account_by_uid(svc->need_drop ? svc->uid : 0,
+                                   acct, sizeof(acct), home, sizeof(home))) {
+            if (svc->need_drop) _exit(126);   /* validated at parse time: fail closed */
+            snprintf(acct, sizeof(acct), "root");
+            snprintf(home, sizeof(home), "/root");
+        }
+
         if (svc->need_drop) {
             if (svc->uid == (uid_t)-1 || svc->gid == (gid_t)-1) _exit(126);
             if (setgroups(1, &svc->gid) < 0) _exit(126);
@@ -307,7 +313,7 @@ static int spawn_service(service_t *svc)
                 _exit(126);
         }
 
-        exec_service_child(svc);
+        exec_service_child(svc, acct, home);
         _exit(127);
     }
 
