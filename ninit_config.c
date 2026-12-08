@@ -152,7 +152,19 @@ static int parse_numeric_id(const char *str, unsigned long *out_val)
     return 0;
 }
 
-static int lookup_user(const char *name_or_uid, uid_t *out_uid, gid_t *out_gid)
+/* Bounded copy that always NUL-terminates (no -Wformat-truncation noise from
+   copying a MAX_LINE field into a smaller identity buffer). */
+static void copy_trunc(char *dst, size_t dst_sz, const char *src)
+{
+    if (!dst || !src || dst_sz == 0) return;
+    size_t n = strlen(src);
+    if (n >= dst_sz) n = dst_sz - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static int lookup_user(const char *name_or_uid, uid_t *out_uid, gid_t *out_gid,
+                       char *out_name, size_t out_name_sz)
 {
     if (!name_or_uid || !*name_or_uid) return -1;
 
@@ -183,6 +195,7 @@ static int lookup_user(const char *name_or_uid, uid_t *out_uid, gid_t *out_gid)
                 if (parse_numeric_id(u_uid, &rec_uid) == 0 && rec_uid == u) {
                     if (parse_numeric_id(u_gid, &rec_gid) == 0) {
                         *out_gid = (gid_t)rec_gid;
+                        copy_trunc(out_name, out_name_sz, u_name);
                         found = 1;
                         break;
                     }
@@ -213,6 +226,7 @@ static int lookup_user(const char *name_or_uid, uid_t *out_uid, gid_t *out_gid)
                     parse_numeric_id(u_gid, &parsed_gid) == 0) {
                     *out_uid = (uid_t)parsed_uid;
                     *out_gid = (gid_t)parsed_gid;
+                    copy_trunc(out_name, out_name_sz, u_name);
                     found = 1;
                     break;
                 }
@@ -281,6 +295,66 @@ static int lookup_group(const char *name_or_gid, gid_t *out_gid)
     }
     fclose(f);
     return found ? 0 : -1;
+}
+
+/* Read one colon-separated record of arbitrary length: a very long field
+   (e.g. a >1KB GECOS) must not hide the fields after it. Field i is copied
+   (truncated to cap[i]) into out[i] when that buffer is non-NULL. Returns the
+   number of fields in the record, or 0 at EOF. */
+static int read_colon_record(FILE *f, char *const *out, const size_t *cap, int nfields)
+{
+    int ch, field = 0, any = 0;
+    size_t len[8] = { 0 };
+
+    /* Only the first 8 fields can be extracted; extra fields are still
+       consumed so the next record starts at the right place. */
+    if (nfields > (int)(sizeof(len) / sizeof(len[0])))
+        nfields = (int)(sizeof(len) / sizeof(len[0]));
+    for (int i = 0; i < nfields; i++)
+        if (out[i] && cap[i]) out[i][0] = '\0';
+    while ((ch = fgetc(f)) != EOF) {
+        any = 1;
+        if (ch == '\n') break;
+        if (ch == ':') { field++; continue; }
+        if (field < nfields && out[field] && cap[field] > 0 &&
+            len[field] < cap[field] - 1) {
+            out[field][len[field]++] = (char)ch;
+            out[field][len[field]] = '\0';
+        }
+    }
+    return any ? field + 1 : 0;
+}
+
+/* Resolve the home directory of the exact account selected at parse time for
+   the explicit service environment. Matching by name (not only by uid) matters
+   when two passwd entries share a uid: a uid-only lookup could pick the other
+   entry and hand the service a foreign HOME/USER/LOGNAME. /etc/passwd is parsed
+   directly, like lookup_user()/lookup_group(), so PID 1 never depends on NSS
+   modules in a static binary. Returns 1 on success, 0 when the account has no
+   entry. */
+static int lookup_account_by_name(const char *acct, char *home, size_t home_sz)
+{
+    if (!acct || !*acct || home_sz == 0) return 0;
+
+    FILE *f = fopen("/etc/passwd", "r");
+    if (!f) return 0;
+
+    char u_name[MAX_LINE] = "", u_uid[32] = "", u_home[MAX_LINE] = "";
+    char *fields[6] = { u_name, NULL, u_uid, NULL, NULL, u_home };
+    size_t caps[6] = { sizeof(u_name), 0, sizeof(u_uid), 0, 0, sizeof(u_home) };
+    int found = 0, nf;
+    while ((nf = read_colon_record(f, fields, caps, 6)) > 0) {
+        unsigned long parsed_uid = 0;
+        if (nf < 6 || !u_name[0] || parse_numeric_id(u_uid, &parsed_uid) < 0)
+            continue;
+        if (strcmp(u_name, acct) != 0)
+            continue;
+        snprintf(home, home_sz, "%s", u_home[0] ? u_home : "/");
+        found = 1;
+        break;
+    }
+    fclose(f);
+    return found;
 }
 
 /* Return 1 when p points to a ':key=' option tag candidate (identifier key
@@ -413,6 +487,7 @@ static int parse_config(const char *path)
         int group_seen = 0;
         uid_t user_uid = 0;
         gid_t user_gid = 0;
+        char  user_acct[MAX_LINE] = "root";
         gid_t group_gid = 0;
         int opt_err = 0;
 
@@ -462,13 +537,15 @@ static int parse_config(const char *path)
                     } else {
                         uid_t tmp_u = 0;
                         gid_t tmp_g = 0;
-                        if (lookup_user(uval, &tmp_u, &tmp_g) < 0) {
+                        char  tmp_name[MAX_LINE] = "";
+                        if (lookup_user(uval, &tmp_u, &tmp_g, tmp_name, sizeof(tmp_name)) < 0) {
                             init_log("Parse err: user '%s' on service '%s' could not be resolved, entry rejected",
                                      uval, name);
                             opt_err = 1;
                         } else {
                             user_uid = tmp_u;
                             user_gid = tmp_g;
+                            snprintf(user_acct, sizeof(user_acct), "%s", tmp_name);
                         }
                     }
                 } else if (strncmp(scan, "group=", 6) == 0) {
@@ -656,6 +733,8 @@ static int parse_config(const char *path)
         services[num_services].uid          = parsed_uid;
         services[num_services].gid          = parsed_gid;
         services[num_services].need_drop    = need_drop;
+        snprintf(services[num_services].acct, sizeof(services[num_services].acct),
+                 "%s", user_acct);
         services[num_services].manual_stop  = 0;
         services[num_services].restart_pending = 0;
         services[num_services].on_fail_rescue = on_fail_rescue_val;

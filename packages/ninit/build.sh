@@ -8,10 +8,15 @@ OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
 mkdir -p "$OUT_DIR" "$PKG_DIR/x/sbin" "$PKG_DIR/x/usr/bin" "$PKG_DIR/x/usr/share/ninit/services"
 
-# When $REPO_ROOT/ninit.c is present, always compile fresh static binary
+# When $REPO_ROOT/ninit.c is present, always compile fresh static binary.
+# The flag set comes from the SAME source as the Makefile (scripts/ninit-cflags.sh):
+# the package/release binary must never lose hardening the development binary has.
 if [ -f "$REPO_ROOT/ninit.c" ]; then
     printf '==> Compiling fresh static ninit binary from source...\n'
-    gcc -static -O2 -Wall -Wextra -D_GNU_SOURCE "$REPO_ROOT/ninit.c" -o "$REPO_ROOT/ninit"
+    CC=${CC:-gcc}
+    sh "$REPO_ROOT/scripts/ninit-cflags.sh" --check "$CC"
+    read -r -a NINIT_CFLAGS <<< "$(sh "$REPO_ROOT/scripts/ninit-cflags.sh")"
+    "$CC" "${NINIT_CFLAGS[@]}" "$REPO_ROOT/ninit.c" -o "$REPO_ROOT/ninit"
 fi
 
 [ -f "$REPO_ROOT/ninit" ] || { printf 'ERROR: ninit binary not found at %s\n' "$REPO_ROOT/ninit" >&2; exit 1; }
@@ -32,11 +37,17 @@ readelf -h "$PKG_DIR/x/sbin/init" >/dev/null 2>&1 || {
     printf 'ERROR: %s is not a valid ELF binary\n' "$PKG_DIR/x/sbin/init" >&2
     exit 1
 }
-if readelf -lW "$PKG_DIR/x/sbin/init" 2>/dev/null | grep -E -q '(^|[[:space:]])INTERP([[:space:]]|$)|PT_INTERP'; then
+# Capture program headers once and check readelf's exit status explicitly: a
+# failed inspection must not read as "no INTERP/DYNAMIC found" (fail closed).
+if ! init_phdr=$(readelf -lW "$PKG_DIR/x/sbin/init" 2>/dev/null); then
+    printf 'ERROR: readelf failed to inspect %s\n' "$PKG_DIR/x/sbin/init" >&2
+    exit 1
+fi
+if printf '%s\n' "$init_phdr" | grep -E -q '(^|[[:space:]])INTERP([[:space:]]|$)|PT_INTERP'; then
     printf 'ERROR: %s contains dynamic INTERP segment (must be statically linked)\n' "$PKG_DIR/x/sbin/init" >&2
     exit 1
 fi
-if readelf -lW "$PKG_DIR/x/sbin/init" 2>/dev/null | grep -E -q '[[:space:]]DYNAMIC[[:space:]]'; then
+if printf '%s\n' "$init_phdr" | grep -E -q '[[:space:]]DYNAMIC[[:space:]]'; then
     printf 'ERROR: %s contains DYNAMIC segment (must be statically linked)\n' "$PKG_DIR/x/sbin/init" >&2
     exit 1
 fi

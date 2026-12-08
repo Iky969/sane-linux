@@ -14,7 +14,6 @@ jobs:
     name: Build raw GPT disk image
     runs-on: ubuntu-latest
     env:
-      CFLAGS: "-static -O2 -Wall -Werror -fstack-protector-strong"
       BUSYBOX_MODE: source
       BB_URL: https://distfiles.alpinelinux.org/distfiles/v3.20/busybox-1.36.1.tar.bz2
     steps:

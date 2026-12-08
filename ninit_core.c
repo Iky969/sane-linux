@@ -101,6 +101,7 @@ typedef struct {
     char        pids_max[64];
     uid_t       uid;            /* FEAT-62: privilege dropping */
     gid_t       gid;
+    char        acct[MAX_LINE]; /* canonical account name selected at parse time */
     int         need_drop;
     int         manual_stop;    /* FEAT-63: manually stopped via initctl */
     int         restart_pending;/* FEAT-63: restart requested via initctl */

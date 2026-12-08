@@ -13,8 +13,6 @@ jobs:
   test-installer:
     name: Guest offline installer verification (INST-50 / INST-51)
     runs-on: ubuntu-latest
-    env:
-      CFLAGS: "-static -O2 -Wall -Werror -fstack-protector-strong"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

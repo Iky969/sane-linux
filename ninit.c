@@ -84,6 +84,7 @@
 #include <poll.h>
 #include <ctype.h>
 #include <sys/ioctl.h>   /* TIOCSCTTY: rescue shell controlling tty (T15) */
+#include <sys/prctl.h>   /* PR_SET_NO_NEW_PRIVS for privilege-dropping services */
 #include <pwd.h>
 #include <grp.h>
 

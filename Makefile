@@ -1,6 +1,8 @@
 # ninit -- minimal init system (PID 1)
 #
-#   make            build static binary ./ninit  (gcc -static -O2 -Wall -Werror -fstack-protector-strong)
+#   make            build static binary ./ninit  (flags from scripts/ninit-cflags.sh:
+#                   -static -O2 -Wall -Wextra -Werror -fstack-protector-strong
+#                   -Wformat=2 -D_FORTIFY_SOURCE=2)
 #   make ninit-test build the test binary (production flags + -DNINIT_TESTING)
 #   make test       test PID 1 in temporary chroot with ./ninit-test: all 13
 #                   TEST_SCRIPTS suites (8 root-required + 5 unprivileged)
@@ -22,11 +24,22 @@
 #   make clean-distro remove distro build artifacts
 #
 # Requires: build-essential + busybox-static (busybox used as /bin/sh in test rootfs).
-# On distros without static glibc (e.g. Alpine):  make CC=musl-gcc
-# Zero-warning gate: -Werror is enabled by default alongside -Wall and -fstack-protector-strong.
+# CC=musl-gcc is rejected by the hardening probe: musl accepts
+# -D_FORTIFY_SOURCE but does not implement it, and this build refuses to
+# silently drop hardening. Use a glibc toolchain for release binaries.
+# Zero-warning gate: -Werror is enabled alongside -Wall/-Wextra and every
+# hardening flag; scripts/ninit-cflags.sh is the single source for both this
+# Makefile and packages/ninit/build.sh.
 
 CC     = gcc
-CFLAGS ?= -static -O2 -Wall -Werror -fstack-protector-strong
+# Both CFLAGS and NINIT_CFLAGS are fixed with override: even
+# `make CFLAGS=...` or `make NINIT_CFLAGS=...` cannot replace the canonical set,
+# so a successful hardening probe always describes the binary that is actually
+# built. The shared script is the only place flags live. EXTRA_CFLAGS is
+# deliberately not honoured: an appended flag could silently undo hardening
+# (e.g. -fno-stack-protector). For local additions use `make CC="gcc -g"`.
+override NINIT_CFLAGS := $(shell sh ./scripts/ninit-cflags.sh)
+override CFLAGS := $(NINIT_CFLAGS)
 BIN    ?= ninit
 TESTBIN ?= ninit-test
 SRC    ?= ninit.c
@@ -36,7 +49,8 @@ MODULES := $(wildcard ninit_*.c)
 
 all: $(BIN)
 
-$(BIN): $(SRC) $(MODULES)
+$(BIN): $(SRC) $(MODULES) scripts/ninit-cflags.sh Makefile
+	@sh ./scripts/ninit-cflags.sh --check $(CC) >/dev/null
 	$(CC) $(CFLAGS) -MMD -MP -MF $(basename $@).d -o $@ $<
 
 # Test binary. -DNINIT_TESTING compiles in the NINIT_CGROUP_BASE override so each
@@ -46,7 +60,8 @@ $(BIN): $(SRC) $(MODULES)
 # PID 1's cgroup operations. Every suite run by `make test` therefore uses this
 # binary via BIN=./$(TESTBIN); a suite handed the production binary would lose
 # isolation, which the cgroup guard at the end of `test` catches.
-$(TESTBIN): $(SRC) $(MODULES)
+$(TESTBIN): $(SRC) $(MODULES) scripts/ninit-cflags.sh Makefile
+	@sh ./scripts/ninit-cflags.sh --check $(CC) >/dev/null
 	$(CC) $(CFLAGS) -MMD -MP -MF $(basename $@).d -DNINIT_TESTING -o $@ $<
 
 # Static UBSan build. Static linking is required: the chroot-based suites copy
@@ -119,6 +134,7 @@ lint:
 	python3 ./scripts/lint-log-patterns.py
 	python3 ./scripts/verify-format-strings.py
 	python3 ./scripts/check-tracked-binaries.py
+	sh ./scripts/check-ninit-hardening-flags.sh
 	$(MAKE) lint-shell
 
 # Real, failing gate over the 13 production shell scripts. Test, smoke, fuzz

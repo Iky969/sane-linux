@@ -25,8 +25,6 @@ jobs:
 
   build-and-smoke-test:
     runs-on: ubuntu-latest
-    env:
-      CFLAGS: "-static -O2 -Wall -Werror -fstack-protector-strong"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -144,8 +142,8 @@ jobs:
       - name: ASan+UBSan parser fuzz harness
         run: sh ./scripts/fuzz-parsers.sh
 
-      - name: Build with zero warnings (-Wall -Werror)
-        run: make clean && make CFLAGS="-static -O2 -Wall -Werror -fstack-protector-strong"
+      - name: Build with zero warnings (-Wall -Wextra -Werror from the shared flag source)
+        run: make clean && make
 
   rootfs-distro:
     # scripts/build-rootfs.sh and scripts/run-qemu.sh are not used in the job above,
@@ -153,8 +151,6 @@ jobs:
     # BusyBox defconfig compilation previously failed completely on newer kernel headers
     # without detection because nothing was building it.
     runs-on: ubuntu-latest
-    env:
-      CFLAGS: "-static -O2 -Wall -Werror -fstack-protector-strong"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -186,8 +182,6 @@ jobs:
     name: boot + account lifecycle scenarios (QEMU)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      CFLAGS: "-static -O2 -Wall -Werror -fstack-protector-strong"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

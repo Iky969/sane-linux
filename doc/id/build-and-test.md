@@ -8,12 +8,12 @@ Butuh `build-essential`, `busybox-static`, `python3`, `shellcheck`, dan `openssl
 
 ```bash
 sudo apt-get update && sudo apt-get install build-essential busybox-static python3 shellcheck openssl
-make            # -> ./ninit  (gcc -static -O2 -Wall -Werror -fstack-protector-strong)
+make            # -> ./ninit  (flag hardening dari scripts/ninit-cflags.sh)
 ```
 
 - Biner harus **statis** agar bisa dipakai tanpa loader di rootfs minimal.
-- `Makefile` kini mengaktifkan `-Werror` secara default agar tidak ada kompilasi yang meloloskan warning (`make clean && make`).
-- Pada distro tanpa libc statis glibc (mis. Alpine): `make CC=musl-gcc`.
+- `Makefile` mengambil seluruh flag kompilasi dari `scripts/ninit-cflags.sh` (dipakai bersama `packages/ninit/build.sh`), termasuk `-Werror`, `-fstack-protector-strong`, `-Wformat=2`, dan `-D_FORTIFY_SOURCE=2`, sehingga warning menggagalkan build (`make clean && make`).
+- Pada distro tanpa libc statis yang mendukung fortify (mis. `musl-gcc` di Alpine): probe hardening gagal dengan jelas alih-alih diam-diam membuang `-D_FORTIFY_SOURCE`; gunakan toolchain glibc untuk ninit.
 - `make clean` menghapus `./ninit`. Biner hasil build diabaikan `.gitignore`.
 
 ## Uji otomatis
@@ -348,7 +348,7 @@ minimal (BusyBox statis) + initramfs di-boot QEMU dengan konsol serial; lihat
 
 Workflow berjalan di runner `ubuntu-latest` dengan seluruh action ter-pin SHA pada lima job:
 - `security-scan`: pemindaian riwayat komit untuk mencegah kebocoran secret atau kredensial via Gitleaks (`gitleaks-action`).
-- `build-and-smoke-test`: install `build-essential`, `busybox-static`, `python3`, `shellcheck`, `openssl` → `make` (default `-Werror -fstack-protector-strong`) → cek biner statis lewat `readelf` (tidak boleh ada `INTERP`) → `make lint` (pola/format + `lint-shell` pada 13 skrip produksi) → `make ninit-test` → menjalankan seluruh **13** suite `make test` (8 root lewat `sudo -E BIN=./ninit-test` plus `sudo -E sh ./scripts/test-accounts.sh` untuk pemeriksaan kepemilikan root, dan 4 suite tanpa root lainnya) serta memeriksa tidak ada kebocoran cgroup `/sys/fs/cgroup/ninit*` → fuzz harness.
+- `build-and-smoke-test`: install `build-essential`, `busybox-static`, `python3`, `shellcheck`, `openssl` → `make` (flag hardening bersama dari `scripts/ninit-cflags.sh`) → cek biner statis lewat `readelf` (tidak boleh ada `INTERP`) → `make lint` (pola/format + `lint-shell` pada 13 skrip produksi) → `make ninit-test` → menjalankan seluruh **13** suite `make test` (8 root lewat `sudo -E BIN=./ninit-test` plus `sudo -E sh ./scripts/test-accounts.sh` untuk pemeriksaan kepemilikan root, dan 4 suite tanpa root lainnya) serta memeriksa tidak ada kebocoran cgroup `/sys/fs/cgroup/ninit*` → fuzz harness.
 - `rootfs-distro`: membangun `rootfs`, menjalankan boot QEMU (`sudo SECS=20 sh ./scripts/run-qemu.sh`, dengan kernel Alpine terverifikasi SHA-256), `test-integration.sh`, serta regresi kernel-panic dengan `BIN=./ninit-test`.
 - `boot-lifecycle`: membangun image disk dan menjalankan ke-9 skenario QEMU (`make test-lifecycle`, gagal eksplisit bila `CI=true` dan prasyarat tidak terpenuhi).
 - `clawrza-packages`: membangun tiga resep paket self-hosting dan memasangnya dengan `spm` ke root sementara sambil memverifikasi checksum payload.
@@ -365,7 +365,7 @@ Workflow berjalan di runner `ubuntu-latest` dengan seluruh action ter-pin SHA pa
 | Layanan tidak dapat dijalankan, `execl` gagal | `/bin/sh` tidak ada di rootfs; pasang busybox statis sebagai `/bin/sh`. |
 | Log layanan tidak muncul | `/run` harus ter-mount `tmpfs` (otomatis oleh `setup_pseudo_fs()`) dan layanan menulis ke stdout/stderr. |
 | Layanan `exit status=0x9` (dibunuh paksa) | `SIGTERM` tidak sampai ke layanan: mask sinyal warisan PID 1 tidak dibersihkan, atau layanan memang mengabaikan `SIGTERM`. Verifikasi dengan `sudo sh ./scripts/test-sigterm.sh`. |
-| `collect2: cannot find -lc` saat build | Libc statis tidak terpasang; gunakan `gcc-multilib`/`libc6-dev-static` sesuai distro atau `make CC=musl-gcc`. |
+| `collect2: cannot find -lc` saat build | Libc statis tidak terpasang; gunakan `gcc-multilib`/`libc6-dev-static` sesuai distro. ninit membutuhkan libc yang mendukung fortify, jadi `musl-gcc` ditolak oleh probe hardening. |
 | Pesan fstab hanya di console, bukan di file log | Urutan yang disengaja: `mount_fstab()` berjalan sebelum `/var/log/ninit.log` dibuka. |
 | `FATAL: Dependensi '<x>' untuk '<y>' tidak ditemukan` | `:requires=` menunjuk layanan yang tidak ada di `/etc/init.conf` (termasuk bila barisnya terpotong karena melewati batas 64 layanan). Init masuk rescue shell; perbaiki konfigurasi lalu boot ulang. |
 | `FATAL: CYCLE DETECTED di <x> -> <y>` | Dependensi melingkar; pecahkan salah satu `:requires=` agar tidak ada siklus. |
