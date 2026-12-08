@@ -156,7 +156,7 @@ static int parse_numeric_id(const char *str, unsigned long *out_val)
    copying a MAX_LINE field into a smaller identity buffer). */
 static void copy_trunc(char *dst, size_t dst_sz, const char *src)
 {
-    if (dst_sz == 0) return;
+    if (!dst || !src || dst_sz == 0) return;
     size_t n = strlen(src);
     if (n >= dst_sz) n = dst_sz - 1;
     memcpy(dst, src, n);
@@ -306,6 +306,10 @@ static int read_colon_record(FILE *f, char *const *out, const size_t *cap, int n
     int ch, field = 0, any = 0;
     size_t len[8] = { 0 };
 
+    /* Only the first 8 fields can be extracted; extra fields are still
+       consumed so the next record starts at the right place. */
+    if (nfields > (int)(sizeof(len) / sizeof(len[0])))
+        nfields = (int)(sizeof(len) / sizeof(len[0]));
     for (int i = 0; i < nfields; i++)
         if (out[i] && cap[i]) out[i][0] = '\0';
     while ((ch = fgetc(f)) != EOF) {
