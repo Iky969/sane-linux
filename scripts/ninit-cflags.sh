@@ -6,7 +6,9 @@
 #   sh scripts/ninit-cflags.sh --check CC  probe every flag with CC
 #
 # Hardening flags are mandatory: a toolchain that cannot honour one is a build
-# failure, never a silent downgrade. -U_FORTIFY_SOURCE makes the explicit
+# failure, never a silent downgrade. Flags are emitted whitespace-separated,
+# one token per flag: consumers split on whitespace, so a flag must never
+# contain spaces. -U_FORTIFY_SOURCE makes the explicit
 # -D_FORTIFY_SOURCE=2 win even when the compiler driver predefines it (some
 # distros do that at -O2, and a redefinition would trip -Werror).
 # --check also verifies that FORTIFY is actually implemented (a fortified call
@@ -41,10 +43,12 @@ if [ "${1:-}" = "--check" ]; then
 		bad=""
 		for flag in $FLAGS; do
 			case $flag in
-				-U_FORTIFY_SOURCE) continue ;;   # paired with -D below
+				-U_FORTIFY_SOURCE) continue ;;   # probed together with -D below
+				-D_FORTIFY_SOURCE=*) probe="-U_FORTIFY_SOURCE $flag" ;;
+				*) probe=$flag ;;
 			esac
 			# shellcheck disable=SC2086
-			if ! "$CC" -O2 "$flag" -Werror "$tmp/probe.c" -o "$tmp/probe" 2>/dev/null; then
+			if ! "$CC" -O2 $probe -Werror "$tmp/probe.c" -o "$tmp/probe" 2>/dev/null; then
 				bad=$flag
 				break
 			fi

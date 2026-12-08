@@ -31,6 +31,7 @@ Line format:
 - Lines exceeding 1023 characters are rejected in full (`Parse err: line exceeds MAX_LINE ...`); subsequent lines continue to be processed. The same rule applies to `/etc/fstab`.
 - Lines missing the first or second `:` delimiter are logged as `Parse err: ...` and skipped.
 - Option tags (`:requires=`, `:memory_max=`, `:cpu_max=`, `:pids_max=`, `:timeout=`, `:grace=`, `:user=`, `:group=`, `:on_fail=`) may appear in any order following `<command>`.
+- Service children get an explicit environment, never PID 1's: `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `HOME`/`USER`/`LOGNAME` from the account the service runs as (`:user=` target, otherwise root), and a sanitized `TERM` (fallback `linux`). Inherited variables such as `LD_PRELOAD`, `ENV`, or `BASH_ENV` are never passed through.
 - Cgroup resource limits are applied to the leaf `/sys/fs/cgroup/ninit/<name>/` before the child PID is added to `cgroup.procs`. Writing controller masks (`+memory +cpu +pids`) to `/sys/fs/cgroup/cgroup.subtree_control` tolerates partial failures in nested/container environments without failing boot.
 - Graceful error handling: malformed resource limit values are ignored with a warning (`Parse err: ... invalid on service '...', limit ignored`), running the service unconstrained without crashing init or triggering a rescue shell.
 - Lifecycle orphan cleanup:

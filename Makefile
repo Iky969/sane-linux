@@ -35,7 +35,9 @@ CC     = gcc
 # Both CFLAGS and NINIT_CFLAGS are fixed with override: even
 # `make CFLAGS=...` or `make NINIT_CFLAGS=...` cannot replace the canonical set,
 # so a successful hardening probe always describes the binary that is actually
-# built. The shared script is the only place flags live.
+# built. The shared script is the only place flags live. EXTRA_CFLAGS is
+# deliberately not honoured: an appended flag could silently undo hardening
+# (e.g. -fno-stack-protector). For local additions use `make CC="gcc -g"`.
 override NINIT_CFLAGS := $(shell sh ./scripts/ninit-cflags.sh)
 override CFLAGS := $(NINIT_CFLAGS)
 BIN    ?= ninit

@@ -290,6 +290,10 @@ static int lookup_group(const char *name_or_gid, gid_t *out_gid)
 static int lookup_account_by_uid(uid_t uid, char *name, size_t name_sz,
                                  char *home, size_t home_sz)
 {
+    /* Defensive: a zero-sized buffer would turn the %.*s precision below into
+       -1 ("no precision") and copy unbounded. Callers pass fixed buffers
+       today; keep the helper safe by construction. */
+    if (name_sz == 0 || home_sz == 0) return 0;
     FILE *f = fopen("/etc/passwd", "r");
     if (!f) return 0;
 
