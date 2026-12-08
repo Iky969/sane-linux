@@ -1263,14 +1263,13 @@ exit 0
 EOF
 	chmod 0755 "$R9/bin/check_escape.sh"
 
-	cat > "$R9/etc/init.conf" << 'EOF'
-# escape_svc is deliberately 'respawn': when the leader exits, ninit calls
-# cgroup_kill_service but does NOT rmdir the leaf yet, so the checker can
-# verify cgroup.events (populated 0) and cgroup.procs empty BEFORE the rmdir
-# (the leaf rmdir happens at shutdown).
-escape_svc:respawn:/bin/escape_workload
-checker:once:/bin/sh /bin/check_escape.sh
-EOF
+	# Services no longer inherit PID 1's environment (hardening P1), so the
+	# test-only cgroup base must be passed explicitly to the workload and the
+	# checker instead of relying on the exported variable leaking through.
+	{
+		printf 'escape_svc:respawn:NINIT_CGROUP_BASE=%s /bin/escape_workload\n' "$RUN_CG_BASE"
+		printf 'checker:once:NINIT_CGROUP_BASE=%s /bin/sh /bin/check_escape.sh\n' "$RUN_CG_BASE"
+	} > "$R9/etc/init.conf"
 
 	boot_guest "$R9" "$WAIT9" >"$L9" 2>&1
 

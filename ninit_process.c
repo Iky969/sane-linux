@@ -6,7 +6,46 @@
  * to the main source file so the consumer guard stays green.
  */
 
-/* ---------- process management ---------- */
+/* ---------- process management ----------
+   Explicit service environment: a service must never inherit PID 1's
+   environment. PID 1 is started by the kernel/bootloader with an
+   attacker-influenced environment, and variables such as LD_PRELOAD, ENV or
+   BASH_ENV turn every exec into code execution. Build a minimal environment
+   instead: HOME/USER/LOGNAME follow the account the service actually runs as
+   (never a hardcoded root identity for a dropped service), PATH is fixed and
+   TERM is only passed through when it is a plain token. */
+static void exec_service_child(service_t *svc)
+{
+    char acct[64] = "root";
+    char home[256] = "/root";
+
+    uid_t env_uid = svc->need_drop ? svc->uid : 0;
+    if (!lookup_account_by_uid(env_uid, acct, sizeof(acct), home, sizeof(home))) {
+        if (svc->need_drop) _exit(126);   /* resolved at parse time: fail closed */
+        snprintf(acct, sizeof(acct), "root");
+        snprintf(home, sizeof(home), "/root");
+    }
+
+    const char *term = getenv("TERM");
+    if (!term || !*term || strlen(term) > 32 ||
+        strspn(term, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+            != strlen(term))
+        term = "linux";
+
+    char path_env[]    = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
+    char home_env[300];
+    char user_env[100];
+    char logname_env[100];
+    char term_env[64];
+    snprintf(home_env, sizeof(home_env), "HOME=%s", home);
+    snprintf(user_env, sizeof(user_env), "USER=%s", acct);
+    snprintf(logname_env, sizeof(logname_env), "LOGNAME=%s", acct);
+    snprintf(term_env, sizeof(term_env), "TERM=%s", term);
+
+    char *envp[] = { path_env, home_env, user_env, logname_env, term_env, NULL };
+    execle("/bin/sh", "sh", "-c", svc->cmd, (char *)NULL, envp);
+}
+
 /* Return values:
      1 = concrete progress made (process spawned, OR terminal failure reached)
          -> caller may mark progress
@@ -260,9 +299,15 @@ static int spawn_service(service_t *svc)
             if (getresuid(&ru, &eu, &su) < 0 ||
                 ru != svc->uid || eu != svc->uid || su != svc->uid)
                 _exit(126);
+            /* After the drop is verified, forbid ANY further privilege gain
+               across exec (setuid/setgid/file capabilities). Irreversible and
+               inherited, so a setuid helper executed by the service cannot
+               regain root. Fail closed: no exec without this guarantee. */
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+                _exit(126);
         }
 
-        execl("/bin/sh", "sh", "-c", svc->cmd, (char *)NULL);
+        exec_service_child(svc);
         _exit(127);
     }
 

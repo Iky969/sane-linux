@@ -82,6 +82,8 @@ INIT_PID=""
 HOLDER=""
 SLOT_HOLDER=""
 INIT_STDIN=/dev/null
+INIT_CMD_PREFIX=""
+TEST_ROOT_BASE=""
 INIT_CG_TARGET=""
 
 RUN_ID="ninit-config-$$-$(date +%s%N 2>/dev/null || date +%s)"
@@ -226,7 +228,7 @@ trap cleanup EXIT INT TERM
 
 # Prepare a separate test rootfs for each scenario ($1 = test name/tag).
 start_root() {
-	ROOT=$(mktemp -d "/tmp/ninit-$1.XXXXXX")
+	ROOT=$(mktemp -d "${TEST_ROOT_BASE:-/tmp}/ninit-$1.XXXXXX")
 	chmod 0755 "$ROOT"
 	LOG=$(mktemp "/tmp/ninit-$1-log.XXXXXX")
 	ROOTS="$ROOTS $ROOT"
@@ -246,7 +248,7 @@ run_init() {
 	(
 		$SUDO timeout -k 5 30 unshare --pid --fork --kill-child=SIGKILL \
 			--mount --propagation private ${TEST_UNSHARE_OPTS:-} \
-			sh -c "umask ${TEST_UMASK:-0022}; mount -t proc proc '$ROOT/proc' && export NINIT_CGROUP_BASE='$SUITE_CG_BASE' && echo \$\$ > '$cg_target/cgroup.procs' && exec chroot '$ROOT' /ninit ${INIT_ARGS:-}" \
+			sh -c "umask ${TEST_UMASK:-0022}; mount -t proc proc '$ROOT/proc' && export NINIT_CGROUP_BASE='$SUITE_CG_BASE' && echo \$\$ > '$cg_target/cgroup.procs' && exec chroot '$ROOT' ${INIT_CMD_PREFIX:-} /ninit ${INIT_ARGS:-}" \
 			>"$LOG" 2>&1 <"$INIT_STDIN"
 	) &
 	JOB=$!
@@ -1861,6 +1863,147 @@ else
 fi
 check "ninit rejected un-named 'once:/bin/echo ...' snippet" "Parse err: unknown mode '/bin/echo \"hello ' for 'once', entry rejected"
 
+# ------------------------------------------------------------- scenario 24
+# PID 1 hardening P1 (2026-12-08):
+#   - The service child gets an EXPLICIT environment (execle), not PID 1's.
+#     HOME/USER follow the target account of :user=, PATH is fixed, and
+#     dangerous variables (LD_PRELOAD, ENV, BASH_ENV, ...) never leak.
+#   - A privilege-dropping service sets PR_SET_NO_NEW_PRIVS, so exec of a
+#     setuid-root helper cannot regain root. The control run (chroot
+#     --userspec, no ninit) proves the helper really is setuid-effective.
+#   - /bin/sh -c semantics are unchanged (shell variable, redirect, pipe).
+printf '\n== 24. PID 1 hardening: explicit child envp + no_new_privs ==\n'
+# The setuid control below needs a filesystem that honors the setuid bit.
+# /tmp is mounted nosuid on some hosts, so this scenario uses /var/tmp.
+TEST_ROOT_BASE=/var/tmp
+start_root hardening
+TEST_ROOT_BASE=""
+LOG27="$LOG"
+mkdir -p "$ROOT/bin" "$ROOT/var" "$ROOT/home/svcuser"
+chmod 0777 "$ROOT/var"
+$SUDO chown 1000:1000 "$ROOT/home/svcuser"
+for a in env cat sleep echo; do
+	cp "$BUSYBOX" "$ROOT/bin/$a"
+	chmod 0755 "$ROOT/bin/$a"
+done
+chmod 0755 "$ROOT/bin/sh"
+
+cat > "$ROOT/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/sh
+svcuser:x:1000:1000:Service User:/home/svcuser:/bin/sh
+EOF
+cat > "$ROOT/etc/group" <<'EOF'
+root:x:0:
+svcuser:x:1000:
+EOF
+
+HARDENING_PROBE=0
+if command -v gcc >/dev/null 2>&1; then
+	cat > "$ROOT/setuid-probe.c" <<'EOPROBE'
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv)
+{
+	const char *out = (argc > 1) ? argv[1] : "/var/probe.out";
+	int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return 2;
+	dprintf(fd, "ruid=%ld euid=%ld rgid=%ld egid=%ld\n",
+		(long)getuid(), (long)geteuid(), (long)getgid(), (long)getegid());
+	close(fd);
+	return 0;
+}
+EOPROBE
+	if gcc -static -O2 -Wall -Wextra -Werror "$ROOT/setuid-probe.c" -o "$ROOT/setuid-probe"; then
+		$SUDO chown 0:0 "$ROOT/setuid-probe"
+		$SUDO chmod 4755 "$ROOT/setuid-probe"
+		HARDENING_PROBE=1
+	fi
+fi
+
+if [ "$HARDENING_PROBE" -ne 1 ]; then
+	printf '  [SKIP]   24 skipped: gcc unavailable for the setuid probe\n'
+else
+	# Control: as uid 1000, without ninit, the setuid helper really gains euid 0.
+	$SUDO chroot --userspec=1000:1000 "$ROOT" /setuid-probe /var/control.out 2>/dev/null || true
+	if [ -f "$ROOT/var/control.out" ] && grep -q 'ruid=1000 euid=0 ' "$ROOT/var/control.out"; then
+		ok "24: control setuid helper gains euid 0 when run as uid 1000 without ninit"
+		CONTROL_SETUID=1
+	else
+		bad "24: control setuid helper did not gain euid 0 (nosuid mount?) - NNP assertion is inconclusive"
+		CONTROL_SETUID=0
+	fi
+
+	cat > "$ROOT/etc/init.conf" <<'EOCFG'
+nnp:once:/setuid-probe /var/nnp.out:user=svcuser:group=svcuser
+envdrop:once:/bin/sh -c "/bin/env > /var/env-drop.out":user=svcuser:group=svcuser
+envroot:once:/bin/sh -c "/bin/env > /var/env-root.out"
+nnpstate:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-drop.out":user=svcuser:group=svcuser
+nnpstateroot:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-root.out"
+shellsem:once:/bin/sh -c 'X=ok; echo "$X" > /var/shell.out && printf "a b\n" | /bin/cat >> /var/shell.out'
+stopper:once:/bin/sh -c "/bin/sleep 1 && echo poweroff > /run/initctl":requires=nnp,envdrop,envroot,nnpstate,nnpstateroot,shellsem
+EOCFG
+
+	# PID 1 itself starts with a hostile environment: the child must not see it.
+	INIT_CMD_PREFIX="/bin/env LD_PRELOAD=/tmp/ninit-evil.so ENV=/tmp/ninit-evil BASH_ENV=/tmp/ninit-evil SANE_TEST_INHERITED=leak HOME=/tmp/evil-home USER=evil-user LOGNAME=evil-user TERM=bad/term"
+	run_init
+	INIT_CMD_PREFIX=""
+	wait_for 'graceful shutdown' || true
+	init_pid=$(find_init_pid || true)
+	INIT_PID="${init_pid:-}"
+	stop_init
+
+	if [ -f "$ROOT/var/nnp.out" ] && grep -q 'ruid=1000 euid=1000 ' "$ROOT/var/nnp.out"; then
+		ok "24: setuid exec under :user=svcuser keeps euid 1000 (NNP effective)"
+	else
+		bad "24: setuid exec under :user=svcuser changed euid: '$(cat "$ROOT/var/nnp.out" 2>/dev/null || printf missing)'"
+	fi
+	if [ "$CONTROL_SETUID" -eq 1 ] && [ -f "$ROOT/var/nnp.out" ] && grep -q 'euid=0' "$ROOT/var/nnp.out"; then
+		bad "24: dropped service regained euid 0 through the setuid helper"
+	elif [ "$CONTROL_SETUID" -eq 1 ]; then
+		ok "24: dropped service did not regain euid 0 through the setuid helper"
+	fi
+
+	if [ -f "$ROOT/var/nnp-drop.out" ] && grep -Eq '^NoNewPrivs:[[:space:]]+1$' "$ROOT/var/nnp-drop.out"; then
+		ok "24: NoNewPrivs=1 for the privilege-dropping service"
+	else
+		bad "24: NoNewPrivs not set for the privilege-dropping service: '$(cat "$ROOT/var/nnp-drop.out" 2>/dev/null || printf missing)'"
+	fi
+	if [ -f "$ROOT/var/nnp-root.out" ] && grep -Eq '^NoNewPrivs:[[:space:]]+0$' "$ROOT/var/nnp-root.out"; then
+		ok "24: NoNewPrivs stays 0 for a service that does not drop privileges"
+	else
+		bad "24: NoNewPrivs leaked to a non-dropping service: '$(cat "$ROOT/var/nnp-root.out" 2>/dev/null || printf missing)'"
+	fi
+
+	check_service_env() {
+		tag=$1 file=$2 home=$3 user=$4
+		if [ ! -f "$file" ]; then
+			bad "24: $tag environment dump missing"
+			return
+		fi
+		for want in "PATH=/usr/sbin:/usr/bin:/sbin:/bin" "HOME=$home" "USER=$user" "LOGNAME=$user" "TERM=linux"; do
+			if grep -qx "$want" "$file"; then
+				ok "24: $tag env has $want"
+			else
+				bad "24: $tag env missing $want"
+			fi
+		done
+		if grep -Eq '^(LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|CDPATH|IFS|PYTHONPATH|SANE_TEST_INHERITED)=' "$file"; then
+			bad "24: $tag inherited a dangerous variable: $(grep -E '^(LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|CDPATH|IFS|PYTHONPATH|SANE_TEST_INHERITED)=' "$file" | tr '\n' ' ')"
+		else
+			ok "24: $tag env has no inherited dangerous variable"
+		fi
+	}
+	check_service_env "dropped" "$ROOT/var/env-drop.out" "/home/svcuser" "svcuser"
+	check_service_env "root" "$ROOT/var/env-root.out" "/root" "root"
+
+	if [ -f "$ROOT/var/shell.out" ] && grep -qx 'ok' "$ROOT/var/shell.out" && grep -qx 'a b' "$ROOT/var/shell.out"; then
+		ok "24: /bin/sh -c still expands variables, redirects and pipes"
+	else
+		bad "24: /bin/sh -c behaviour changed: '$(cat "$ROOT/var/shell.out" 2>/dev/null || printf missing)'"
+	fi
+fi
+
 # --------------------------------------------------------------- summary
 printf '\n== log 1a (dependency order) ==\n'
 sed 's/^/  | /' "$LOG1"
@@ -1929,6 +2072,8 @@ printf '\n== log 22 (isolated uid-1000 initctl rejection) ==\n'
 sed 's/^/  | /' "$LOG25"
 printf '\n== log 23 (spm <-> ninit parity) ==\n'
 sed 's/^/  | /' "$LOG26"
+printf '\n== log 24 (PID 1 hardening: envp + no_new_privs) ==\n'
+sed 's/^/  | /' "$LOG27"
 
 if [ "$fail_count" -eq 0 ]; then
 	printf '\nRESULT: PASS (all checks)\n'

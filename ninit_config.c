@@ -283,6 +283,45 @@ static int lookup_group(const char *name_or_gid, gid_t *out_gid)
     return found ? 0 : -1;
 }
 
+/* Resolve the account name and home directory of an already-validated uid for
+   the explicit service environment. /etc/passwd is parsed directly, like
+   lookup_user()/lookup_group(), so PID 1 never depends on NSS modules in a
+   static binary. Returns 1 on success, 0 when the uid has no entry. */
+static int lookup_account_by_uid(uid_t uid, char *name, size_t name_sz,
+                                 char *home, size_t home_sz)
+{
+    FILE *f = fopen("/etc/passwd", "r");
+    if (!f) return 0;
+
+    char buf[MAX_LINE];
+    int found = 0;
+    while (fgets(buf, sizeof(buf), f)) {
+        buf[strcspn(buf, "\n")] = 0;
+        char *ptr = buf;
+        char *u_name  = next_colon_field(&ptr);
+        char *u_pwd   = next_colon_field(&ptr);
+        char *u_uid   = next_colon_field(&ptr);
+        char *u_gid   = next_colon_field(&ptr);
+        char *u_gecos = next_colon_field(&ptr);
+        char *u_home  = next_colon_field(&ptr);
+
+        if (!u_name || !*u_name || !u_pwd || !u_uid || !u_gid ||
+            !u_gecos || !u_home)
+            continue;
+
+        unsigned long parsed_uid = 0;
+        if (parse_numeric_id(u_uid, &parsed_uid) < 0 || (uid_t)parsed_uid != uid)
+            continue;
+
+        snprintf(name, name_sz, "%.*s", (int)name_sz - 1, u_name);
+        snprintf(home, home_sz, "%.*s", (int)home_sz - 1, *u_home ? u_home : "/");
+        found = 1;
+        break;
+    }
+    fclose(f);
+    return found;
+}
+
 /* Return 1 when p points to a ':key=' option tag candidate (identifier key
  * starting with [A-Za-z_] followed by [A-Za-z0-9_-]* and '='). */
 static int is_option_tag_candidate(const char *p)
