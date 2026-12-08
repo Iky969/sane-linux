@@ -28,8 +28,8 @@ static void exec_service_child(const service_t *svc, const char *acct, const cha
 
     char path_env[]    = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
     char home_env[MAX_LINE + 8];
-    char user_env[256];
-    char logname_env[256];
+    char user_env[MAX_LINE + 8];
+    char logname_env[MAX_LINE + 8];
     char term_env[64];
     snprintf(home_env, sizeof(home_env), "HOME=%s", home);
     snprintf(user_env, sizeof(user_env), "USER=%s", acct);
@@ -285,7 +285,7 @@ static int spawn_service(service_t *svc)
            turn a configuration accepted at parse time into exit 126. The
            account name is the one selected at parse time, so a second passwd
            entry sharing the uid cannot supply a foreign HOME/USER/LOGNAME. */
-        char acct[128] = "root";
+        char acct[MAX_LINE] = "root";
         char home[MAX_LINE] = "/root";
         snprintf(acct, sizeof(acct), "%s", svc->acct[0] ? svc->acct : "root");
         if (!lookup_account_by_name(acct, home, sizeof(home))) {

@@ -1894,10 +1894,16 @@ chmod 0755 "$ROOT/bin/sh"
 # still describe svcuser, the account selected by :user=svcuser. The very long
 # GECOS pushes the home field past a 1KB fgets buffer.
 LONG_GECOS=$(awk 'BEGIN { for (i = 0; i < 1200; i++) printf "g" }')
+# Two 128-character names sharing their first 127 characters, distinct UIDs:
+# a truncating identity buffer would collapse them and mix up HOME/USER.
+LONG_A=$(awk 'BEGIN { for (i = 0; i < 127; i++) printf "a"; printf "x" }')
+LONG_B=$(awk 'BEGIN { for (i = 0; i < 127; i++) printf "a"; printf "y" }')
 cat > "$ROOT/etc/passwd" <<EOF
 root:x:0:0:root:/root:/bin/sh
 alias:x:2000:2000:Shared uid alias:/home/alias:/bin/sh
 svcuser:x:2000:2000:$LONG_GECOS:/home/svcuser:/bin/sh
+$LONG_A:x:2001:2001::/home/longa:/bin/sh
+$LONG_B:x:2002:2002::/home/longb:/bin/sh
 EOF
 cat > "$ROOT/etc/group" <<'EOF'
 root:x:0:
@@ -1950,7 +1956,7 @@ else
 		CONTROL_SETUID=0
 	fi
 
-	cat > "$ROOT/etc/init.conf" <<'EOCFG'
+	sed "s/__LONGIDENT__/$LONG_B/" > "$ROOT/etc/init.conf" <<'EOCFG'
 nnp:once:/setuid-probe service:user=svcuser:group=svcuser
 envdrop:once:/bin/sh -c "/bin/env > /var/env-drop.out":user=svcuser:group=svcuser
 envroot:once:/bin/sh -c "/bin/env > /var/env-root.out"
@@ -1958,8 +1964,9 @@ nnpstate:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-drop.
 nnpstateroot:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-root.out"
 nnpstaterootuser:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-rootuser.out":user=root
 nnpstategroup:once:/bin/sh -c "grep '^NoNewPrivs:' /proc/self/status > /var/nnp-group.out":user=root:group=svcuser
+longident:once:/bin/sh -c "/bin/env > /var/longident.out":user=__LONGIDENT__
 shellsem:once:/bin/sh -c 'X=ok; echo "$X" > /var/shell.out && printf "a b\n" | /bin/cat >> /var/shell.out'
-stopper:once:/bin/sh -c "/bin/sleep 1 && echo poweroff > /run/initctl":requires=nnp,envdrop,envroot,nnpstate,nnpstateroot,nnpstaterootuser,nnpstategroup,shellsem
+stopper:once:/bin/sh -c "/bin/sleep 1 && echo poweroff > /run/initctl":requires=nnp,envdrop,envroot,nnpstate,nnpstateroot,nnpstaterootuser,nnpstategroup,longident,shellsem
 EOCFG
 
 	# PID 1 itself starts with a hostile environment: the child must not see it.
@@ -2001,6 +2008,12 @@ EOCFG
 		ok "24: NoNewPrivs=1 for :user=root with a :group= drop"
 	else
 		bad "24: NoNewPrivs not set for :user=root:group=svcuser: '$(cat "$ROOT/var/nnp-group.out" 2>/dev/null || printf missing)'"
+	fi
+	if [ -f "$ROOT/var/longident.out" ] && grep -qx "HOME=/home/longb" "$ROOT/var/longident.out" \
+		&& grep -qx "USER=$LONG_B" "$ROOT/var/longident.out"; then
+		ok "24: 128-char account names preserved (shared 127-char prefix, distinct UIDs)"
+	else
+		bad "24: long account name truncated or mixed up: '$(grep -E '^(HOME|USER)=' "$ROOT/var/longident.out" 2>/dev/null | cut -c1-40 | tr '\n' ' ' || printf missing)'"
 	fi
 
 	check_service_env() {

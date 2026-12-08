@@ -335,7 +335,7 @@ static int lookup_account_by_name(const char *acct, char *home, size_t home_sz)
     FILE *f = fopen("/etc/passwd", "r");
     if (!f) return 0;
 
-    char u_name[128], u_uid[32], u_home[MAX_LINE];
+    char u_name[MAX_LINE] = "", u_uid[32] = "", u_home[MAX_LINE] = "";
     char *fields[6] = { u_name, NULL, u_uid, NULL, NULL, u_home };
     size_t caps[6] = { sizeof(u_name), 0, sizeof(u_uid), 0, 0, sizeof(u_home) };
     int found = 0, nf;
@@ -483,7 +483,7 @@ static int parse_config(const char *path)
         int group_seen = 0;
         uid_t user_uid = 0;
         gid_t user_gid = 0;
-        char  user_acct[128] = "root";
+        char  user_acct[MAX_LINE] = "root";
         gid_t group_gid = 0;
         int opt_err = 0;
 
@@ -533,7 +533,7 @@ static int parse_config(const char *path)
                     } else {
                         uid_t tmp_u = 0;
                         gid_t tmp_g = 0;
-                        char  tmp_name[128] = "";
+                        char  tmp_name[MAX_LINE] = "";
                         if (lookup_user(uval, &tmp_u, &tmp_g, tmp_name, sizeof(tmp_name)) < 0) {
                             init_log("Parse err: user '%s' on service '%s' could not be resolved, entry rejected",
                                      uval, name);
