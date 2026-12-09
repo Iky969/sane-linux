@@ -406,10 +406,56 @@ static int find_option_tag_start(char *cmd, char **out_tag)
     return 0;
 }
 
+/* Expected owner of a configuration file. Production PID 1 runs as root and
+   must refuse anything a non-root account could have modified. Test builds
+   (ninit-test / fuzz driver) may run as an ordinary user or inside a user
+   namespace, so they compare against the effective uid instead; this is a
+   build-time override, never a runtime environment knob. */
+static uid_t config_file_owner(void)
+{
+#if defined(NINIT_TESTING) || defined(NINIT_FUZZ)
+    return geteuid();
+#else
+    return 0;
+#endif
+}
+
+/* Validate an ALREADY OPENED configuration file through its descriptor.
+   fstat(fileno(f)) instead of stat(path) closes the race where the path is
+   replaced between the check and the parse: the fd keeps pointing at the file
+   that was actually opened. Requirements: regular file, expected owner, and
+   no group/world write permission. Returns 0 when safe, -1 when refused. */
+static int validate_config_fd(int fd, const char *path)
+{
+    struct stat st;
+    uid_t owner = config_file_owner();
+
+    if (fstat(fd, &st) < 0) {
+        init_log("Security: fstat %s failed: %s, refused", path, strerror(errno));
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        init_log("Security: %s is not a regular file, refused", path);
+        return -1;
+    }
+    if (st.st_uid != owner) {
+        init_log("Security: %s owned by uid %u, expected %u, refused",
+                 path, (unsigned)st.st_uid, (unsigned)owner);
+        return -1;
+    }
+    if ((st.st_mode & 0022) != 0) {
+        init_log("Security: %s is group/world-writable (mode %04o), refused",
+                 path, (unsigned)(st.st_mode & 07777));
+        return -1;
+    }
+    return 0;
+}
+
 static int parse_config(const char *path)
 {
     FILE *f = fopen(path, "r");
     if (!f) { init_log("open %s failed: %s", path, strerror(errno)); return -1; }
+    if (validate_config_fd(fileno(f), path) < 0) { fclose(f); return -1; }
 
     char line[MAX_LINE];
     int overlong = 0, has_nul = 0;

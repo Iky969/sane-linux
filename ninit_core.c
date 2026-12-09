@@ -37,6 +37,17 @@
 #define SPAWN_RETRY_BASE_MS 100 /* T11: fork() EAGAIN backoff base: 100/200/400 ms */
 #endif
 
+/* Global init log file: one shared sink for PID 1 messages and every service
+   forwarded from /run/log.fifo. The size cap is global on purpose -- the FIFO
+   is shared and carries no service identity, so per-service throttling would
+   be guesswork. On reaching the cap the file is rotated to "<path>.1". */
+#ifndef LOG_FILE_PATH
+#define LOG_FILE_PATH "/var/log/ninit.log"
+#endif
+#ifndef LOG_FILE_MAX_BYTES
+#define LOG_FILE_MAX_BYTES (1024 * 1024)
+#endif
+
 /* T8D: delay after the Nth consecutive crash. The first crash keeps the base
    RESPAWN_DELAY (2s); each later crash doubles the delay up to BACKOFF_MAX:
    2, 4, 8, 16, 32, 32, ... Keeping this pure makes the contract unit-testable
@@ -125,6 +136,8 @@ static volatile sig_atomic_t sigusr1_flag  = 0;
 static volatile sig_atomic_t sigusr2_flag  = 0;
 
 static int log_file_fd = -1;
+static long long log_file_bytes = 0; /* bytes in log_file_fd since (re)open */
+static int log_file_rotating = 0;    /* reentrancy guard for rotation */
 static int g_log_fifo_fd = -1;  /* read end of /run/log.fifo; also used during shutdown */
 static int initctl_fd = -1;     /* /run/initctl fd; closed before exec */
 static int shutting_down = 0;   /* 1 = shutdown in progress: do not respawn services */

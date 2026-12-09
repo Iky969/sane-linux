@@ -42,6 +42,10 @@ WAITA=${WAITA:-10}
 WAITB=${WAITB:-8}
 
 if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
+# ninit runs as root under $SUDO: config fixtures must satisfy the production
+# ownership contract (root-owned, not group/world writable) or the fd-based
+# validator refuses them.
+conf_fix() { $SUDO chown 0:0 "$1" && $SUDO chmod 0644 "$1"; }
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
@@ -229,6 +233,7 @@ exit 0
 EOF
 	chmod 0755 "$RA/bin/grandparent.sh"
 	printf 'respawn_svc:respawn:/bin/sh /bin/grandparent.sh\n' > "$RA/etc/init.conf"
+	conf_fix "$RA/etc/init.conf"
 	boot_guest "$RA" "$WAITA" >"$LA" 2>&1
 
 	check_in  "generation 1 respawn service ran" "$LA" \
@@ -284,6 +289,7 @@ broken:once:/bin/false
 dep_svc:respawn:/bin/sleep 300:requires=broken
 stopper:once:/bin/sh /bin/stopper.sh
 EOF
+	conf_fix "$RB/etc/init.conf"
 	boot_guest "$RB" "$WAITB" >"$LB" 2>&1
 
 	check_in  "dependency failure detected and the dependent respawn service cancelled" "$LB" \

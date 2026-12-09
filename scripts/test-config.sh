@@ -2045,6 +2045,172 @@ EOCFG
 	fi
 fi
 
+# --------------------------------------------------------------- scenario 25
+# Config files are validated through the ALREADY OPEN fd (fstat), before any
+# parsing: regular file, expected owner, not group/world writable. The path is
+# never re-checked after open, so a concurrent replacement cannot swap it.
+printf '\n== 25. config file validation by fd: regular, owned, not group/world-writable ==\n'
+
+# Helper: run ninit on a bad config and require supervised rescue + reason.
+run_cfg_reject() {
+	tag=$1
+	pattern=$2
+	run_init
+	if wait_for 'rescue mode'; then
+		ok "$tag: rescue mode entered"
+	else
+		bad "$tag: rescue mode NOT entered"
+	fi
+	check "$tag: rejection reason logged" "$pattern"
+	check_absent "$tag: boot did not continue" 'main loop ready'
+	init_pid=$(find_init_pid || true)
+	INIT_PID="${init_pid:-}"
+	stop_init
+}
+
+start_root cfgstat-valid
+printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+# ninit runs as root under $SUDO: the valid fixture must be root-owned 0644
+# even when the suite itself is started by a non-root user.
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
+run_init
+if wait_for 'main loop ready'; then
+	ok "25a valid root-owned 0644 config accepted"
+else
+	bad "25a valid root-owned 0644 config rejected"
+	sed 's/^/  | /' "$LOG"
+fi
+init_pid=$(find_init_pid || true)
+INIT_PID="${init_pid:-}"
+stop_init
+
+start_root cfgstat-nonroot
+printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+$SUDO chown 12345:12345 "$ROOT/etc/init.conf"
+run_cfg_reject "25b non-root-owned" 'owned by uid 12345'
+
+start_root cfgstat-groupw
+printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+chmod 0664 "$ROOT/etc/init.conf"
+run_cfg_reject "25c group-writable" 'group/world-writable'
+
+start_root cfgstat-worldw
+printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+chmod 0666 "$ROOT/etc/init.conf"
+run_cfg_reject "25d world-writable" 'group/world-writable'
+
+start_root cfgstat-nonreg
+mv "$ROOT/etc/init.conf" "$ROOT/etc/init.conf.regular" 2>/dev/null || true
+mkdir "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+run_cfg_reject "25e non-regular file" 'not a regular file'
+
+start_root fstabstat
+mkdir -p "$ROOT/mnt"
+printf 'tmpfs /mnt/x tmpfs size=1M 0 0\n' > "$ROOT/etc/fstab"
+chmod 0666 "$ROOT/etc/fstab"
+$SUDO chown 0:0 "$ROOT/etc/fstab"
+printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
+run_init
+if wait_for 'main loop ready'; then
+	ok "25f boot continues when only fstab is rejected"
+else
+	bad "25f boot did not continue without a usable fstab"
+fi
+check "25f fstab rejection reason logged" '/etc/fstab is group/world-writable'
+check_absent "25f rejected fstab entry not mounted" 'mount tmpfs -> /mnt/x'
+init_pid=$(find_init_pid || true)
+INIT_PID="${init_pid:-}"
+stop_init
+
+# --------------------------------------------------------------- scenario 26
+# Global cap/rotation for /var/log/ninit.log: a service flooding the shared
+# log FIFO must not grow the file without bound; the previous generation is
+# kept as ninit.log.1.
+printf '\n== 26. global log cap and rotation for /var/log/ninit.log ==\n'
+start_root logrotate
+cp "$BUSYBOX" "$ROOT/bin/yes"
+cp "$BUSYBOX" "$ROOT/bin/head"
+printf 'flood:once:/bin/sh -c "yes yyyy | head -c 2500000"\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
+run_init
+wait_for 'flood .* exit status=0x0' || true
+i=0
+while [ "$i" -lt $((READY_TIMEOUT * 10)) ]; do
+	if [ -f "$ROOT/var/log/ninit.log.1" ]; then
+		s1=$(stat -c %s "$ROOT/var/log/ninit.log" 2>/dev/null || echo 0)
+		sleep 0.2
+		s2=$(stat -c %s "$ROOT/var/log/ninit.log" 2>/dev/null || echo 0)
+		[ "$s1" = "$s2" ] && [ "$s1" -gt 0 ] && break
+	fi
+	sleep 0.2
+	i=$((i + 1))
+done
+init_pid=$(find_init_pid || true)
+INIT_PID="${init_pid:-}"
+stop_init
+
+cur=$(stat -c %s "$ROOT/var/log/ninit.log" 2>/dev/null || echo 0)
+old=$(stat -c %s "$ROOT/var/log/ninit.log.1" 2>/dev/null || echo 0)
+if [ "$old" -gt 0 ]; then
+	ok "26 rotation kept the previous generation (ninit.log.1 = $old bytes)"
+else
+	bad "26 rotation did not produce ninit.log.1"
+fi
+if [ "$cur" -le 1048576 ] && [ "$old" -le 1048576 ]; then
+	ok "26 both log generations stayed within the 1 MiB cap (cur=$cur, old=$old)"
+else
+	bad "26 log generation exceeded the 1 MiB cap (cur=$cur, old=$old)"
+fi
+if grep -q 'yyyy' "$ROOT/var/log/ninit.log" 2>/dev/null || grep -q 'yyyy' "$ROOT/var/log/ninit.log.1" 2>/dev/null; then
+	ok "26 flooded service output was still logged"
+else
+	bad "26 flooded service output was lost"
+fi
+
+# --------------------------------------------------------------- scenario 26b
+# A persistently failing rotation must still bound the log. A directory at
+# ninit.log.1 makes rename() fail with EISDIR on every attempt: the in-place
+# truncate (or dropping the file sink) has to keep the file bounded anyway.
+printf '\n== 26b. failed rotation still bounds /var/log/ninit.log ==\n'
+start_root logrotatefail
+cp "$BUSYBOX" "$ROOT/bin/yes"
+cp "$BUSYBOX" "$ROOT/bin/head"
+mkdir -p "$ROOT/var/log/ninit.log.1"
+printf 'flood:once:/bin/sh -c "yes yyyy | head -c 2500000"\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
+run_init
+if wait_for 'flood .* exit status=0x0'; then
+	ok "26b flood completed"
+else
+	bad "26b flood did not complete"
+fi
+sleep 1
+init_pid=$(find_init_pid || true)
+INIT_PID="${init_pid:-}"
+stop_init
+cur=$(stat -c %s "$ROOT/var/log/ninit.log" 2>/dev/null || echo 0)
+if [ "$cur" -gt 0 ] && [ "$cur" -le 1048576 ]; then
+	ok "26b log stayed bounded when rotation kept failing ($cur bytes)"
+else
+	bad "26b log missing or grew unbounded when rotation kept failing ($cur bytes)"
+fi
+# Both documented recovery outcomes are valid, but one of them must be visible:
+# truncate-in-place in the log itself, or the sink being disabled on the console.
+if grep -q 'log file truncated in place' "$ROOT/var/log/ninit.log" 2>/dev/null ||
+	grep -q 'log rotation keeps failing, file log disabled' "$LOG" 2>/dev/null; then
+	ok "26b failed rotation was exercised and recovered (documented outcome)"
+else
+	bad "26b no evidence that the failed-rotation recovery path ran"
+fi
+
 # --------------------------------------------------------------- summary
 printf '\n== log 1a (dependency order) ==\n'
 sed 's/^/  | /' "$LOG1"

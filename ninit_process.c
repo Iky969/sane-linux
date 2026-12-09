@@ -790,8 +790,13 @@ static void drain_log_fifo(void)
         struct tm tm_info; localtime_r(&now, &tm_info);
         strftime(time_buf, sizeof(time_buf), "[%Y-%m-%d %H:%M:%S]", &tm_info);
 
-        fprintf(stderr, "%s [service] %s", time_buf, log_buf);
-        if (log_file_fd >= 0) dprintf(log_file_fd, "%s [service] %s", time_buf, log_buf);
+        char line[1200];
+        int ln = snprintf(line, sizeof(line), "%s [service] %s", time_buf, log_buf);
+        if (ln > 0) {
+            size_t len = (size_t)ln < sizeof(line) ? (size_t)ln : sizeof(line) - 1;
+            fwrite(line, 1, len, stderr);
+            log_file_write(line, len);
+        }
     }
 }
 

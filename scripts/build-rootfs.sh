@@ -552,6 +552,11 @@ EOF
 		printf '# --- EXTRA_FSTAB ---\n' >> "$ROOTFS/etc/fstab"
 		cat "$EXTRA_FSTAB" >> "$ROOTFS/etc/fstab"
 	fi
+
+	# PID 1 validates /etc/init.conf and /etc/fstab through their open fd:
+	# group/world-writable files are refused. The builder's umask must not
+	# decide whether a fresh image boots.
+	chmod 0644 "$ROOTFS/etc/init.conf" "$ROOTFS/etc/fstab"
 }
 
 pack_initramfs() {

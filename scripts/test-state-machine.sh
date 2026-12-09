@@ -36,6 +36,10 @@ SANE_CTL="$REPO_ROOT/packages/ninit/x/usr/bin/sane-ctl"
 [ -x "$BIN" ] || BIN="$SELF_DIR/ninit"
 
 if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
+# ninit runs as root under $SUDO: config fixtures must satisfy the production
+# ownership contract (root-owned, not group/world writable) or the fd-based
+# validator refuses them.
+conf_fix() { $SUDO chown 0:0 "$1" && $SUDO chmod 0644 "$1"; }
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
 [ -x "$BIN" ] || fail "binary '$BIN' not found/not executable"
@@ -164,6 +168,7 @@ exit 0
 EOF
 chmod 0755 "$RA/bin/stopper.sh"
 printf 'stateful:respawn:/bin/sleep 300\nstopper:once:/bin/sh /bin/stopper.sh\n' > "$RA/etc/init.conf"
+conf_fix "$RA/etc/init.conf"
 boot_guest "$RA" 8 "" >"$LA" 2>&1
 
 check_in "STOPPED -> STARTING edge logged"      "$LA" 'stateful: state STOPPED -> STARTING'
@@ -200,6 +205,7 @@ else
 	LB=$(mktemp /tmp/ninit-verify-log.XXXXXX)
 	ROOTS="$ROOTS $RB"; LOGS="$LOGS $LB"
 	printf 'boot:once:exit 0\ndep:once:echo DEP > /var/dep.txt:requires=boot\n' > "$RB/etc/init.conf"
+	conf_fix "$RB/etc/init.conf"
 	boot_guest "$RB" 10 "echo \$\$ > $STARVE_CG/cgroup.procs;" >"$LB" 2>&1
 
 	check_in "retry 1/3 announced with 100ms"  "$LB" "retrying in 100ms (retry 1/3)"
@@ -234,6 +240,7 @@ LC=$(mktemp /tmp/ninit-verify-log.XXXXXX)
 ROOTS="$ROOTS $RC"; LOGS="$LOGS $LC"
 printf 'stub:respawn:trap "" TERM; exec /bin/sleep 300:grace=2\nstop:once:/bin/sh -c "/bin/sleep 1 && echo poweroff > /run/initctl"\n' \
 	> "$RC/etc/init.conf"
+conf_fix "$RC/etc/init.conf"
 t0=$(date +%s%N)
 boot_guest "$RC" 12 "" >"$LC" 2>&1
 t1=$(date +%s%N)
@@ -311,6 +318,7 @@ slow:once:/bin/sleep 2
 waiter:once:/bin/true:requires=slow
 ctl:once:/bin/sh /bin/check_p1_5.sh
 EOF
+conf_fix "$RD/etc/init.conf"
 boot_guest "$RD" 10 "" >"$LD" 2>&1
 
 check_in "dep-waiting service reports initial STOPPED via sane-ctl status" "$RD/var/p1_5.txt" '^WAITER_STATUS=STOPPED$'
@@ -356,6 +364,7 @@ cat > "$RE/etc/init.conf" << 'EOF'
 stub6:respawn:trap "" TERM; exec /bin/sleep 60:grace=6
 ctl:once:/bin/sh /bin/stop6.sh
 EOF
+conf_fix "$RE/etc/init.conf"
 boot_guest "$RE" 14 "" >"$LE" 2>&1
 
 check_in "sane-ctl stop waited past 5s and exited 0 for :grace=6" "$RE/var/stop6.res" '^STOP6_RC=0$'
@@ -375,6 +384,7 @@ cat > "$RF/etc/init.conf" << 'EOF'
 bg:respawn:/bin/sleep 30
 crit:once:/bin/sleep 20:on_fail=rescue:timeout=1
 EOF
+conf_fix "$RF/etc/init.conf"
 mkfifo "$RF/rescue.stdin"
 (
     i=0

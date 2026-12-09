@@ -35,8 +35,8 @@ int main(int argc, char **argv)
     ensure_stdio_open();
     mount_fstab();
     
-    log_file_fd = move_fd_above_stdio(
-        open("/var/log/ninit.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644), 1);
+    log_file_set_fd(move_fd_above_stdio(
+        open(LOG_FILE_PATH, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644), 1));
     init_log("=== ninit start (PID 1) v1.2.0 ===");
 
     set_hostname();
