@@ -2092,17 +2092,20 @@ run_cfg_reject "25b non-root-owned" 'owned by uid 12345'
 
 start_root cfgstat-groupw
 printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
 chmod 0664 "$ROOT/etc/init.conf"
 run_cfg_reject "25c group-writable" 'group/world-writable'
 
 start_root cfgstat-worldw
 printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
 chmod 0666 "$ROOT/etc/init.conf"
 run_cfg_reject "25d world-writable" 'group/world-writable'
 
 start_root cfgstat-nonreg
 mv "$ROOT/etc/init.conf" "$ROOT/etc/init.conf.regular" 2>/dev/null || true
 mkdir "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
 run_cfg_reject "25e non-regular file" 'not a regular file'
 
 start_root fstabstat
@@ -2184,16 +2187,28 @@ printf 'flood:once:/bin/sh -c "yes yyyy | head -c 2500000"\n' > "$ROOT/etc/init.
 $SUDO chown 0:0 "$ROOT/etc/init.conf"
 $SUDO chmod 0644 "$ROOT/etc/init.conf"
 run_init
-wait_for 'flood .* exit status=0x0' || true
+if wait_for 'flood .* exit status=0x0'; then
+	ok "26b flood completed"
+else
+	bad "26b flood did not complete"
+fi
 sleep 1
 init_pid=$(find_init_pid || true)
 INIT_PID="${init_pid:-}"
 stop_init
 cur=$(stat -c %s "$ROOT/var/log/ninit.log" 2>/dev/null || echo 0)
-if [ "$cur" -le 1048576 ]; then
+if [ "$cur" -gt 0 ] && [ "$cur" -le 1048576 ]; then
 	ok "26b log stayed bounded when rotation kept failing ($cur bytes)"
 else
-	bad "26b log grew unbounded when rotation kept failing ($cur bytes)"
+	bad "26b log missing or grew unbounded when rotation kept failing ($cur bytes)"
+fi
+# Both documented recovery outcomes are valid, but one of them must be visible:
+# truncate-in-place in the log itself, or the sink being disabled on the console.
+if grep -q 'log file truncated in place' "$ROOT/var/log/ninit.log" 2>/dev/null ||
+	grep -q 'log rotation keeps failing, file log disabled' "$LOG" 2>/dev/null; then
+	ok "26b failed rotation was exercised and recovered (documented outcome)"
+else
+	bad "26b no evidence that the failed-rotation recovery path ran"
 fi
 
 # --------------------------------------------------------------- summary

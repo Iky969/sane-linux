@@ -38,9 +38,11 @@ static void log_file_rotate(void)
         close(log_file_fd);
         log_file_fd = -1;
     }
-    int renamed = 1;
-    if (rename(LOG_FILE_PATH, LOG_FILE_PATH ".1") < 0 && errno != ENOENT) {
-        renamed = 0;
+    int rotated = 0, rename_failed = 0;
+    if (rename(LOG_FILE_PATH, LOG_FILE_PATH ".1") == 0) {
+        rotated = 1;
+    } else if (errno != ENOENT) {
+        rename_failed = 1;
         fprintf(stderr, "[ninit] log rotation: rename %s failed: %s\n",
                 LOG_FILE_PATH, strerror(errno));
     }
@@ -49,13 +51,16 @@ static void log_file_rotate(void)
                   O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644);
     log_file_set_fd(fd >= 0 ? move_fd_above_stdio(fd, 1) : -1);
 
-    if (renamed) {
+    if (rotated && log_file_fd >= 0) {
         /* The guard stays set while announcing: if the rename had failed the
            file would still be over the cap and this notice would otherwise
            rotate recursively. */
         init_log("log file rotated: %s.1 kept, a new %s started",
                  LOG_FILE_PATH, LOG_FILE_PATH);
-    } else if (log_file_fd >= 0) {
+    } else if (rotated) {
+        fprintf(stderr, "[ninit] log rotation: %s.1 kept but reopening %s failed\n",
+                LOG_FILE_PATH, LOG_FILE_PATH);
+    } else if (rename_failed && log_file_fd >= 0) {
         /* The counter must keep describing the file. If the rename keeps
            failing (e.g. a directory at ninit.log.1), resetting it would allow
            another full cap of growth every cycle, forever. Truncate in place
@@ -86,11 +91,17 @@ static void log_file_write(const char *line, size_t len)
         log_file_rotate();
     if (log_file_fd < 0) return;
 
-    ssize_t n;
-    do {
-        n = write(log_file_fd, line, len);
-    } while (n < 0 && errno == EINTR);
-    if (n > 0) log_file_bytes += n;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(log_file_fd, line + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    log_file_bytes += (long long)off;
 }
 
 static void init_log(const char *fmt, ...)
