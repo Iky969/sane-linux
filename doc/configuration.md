@@ -39,6 +39,7 @@ Line format:
   - `once` services: upon exit (`SVC_STATE_DONE` or `SVC_STATE_FAILED`), `cgroup_kill_service` cleans up orphan processes before `cleanup_cgroup` removes the leaf directory via `rmdir` (polling up to 20 times for `EBUSY` to accommodate kernel reference release latencies).
 - **Cgroup Fail-Open Behavior**: When cgroup v2 is unavailable, services run unconstrained. If resource limits were requested, a warning is emitted: `Warning: resource limits ignored on service '<name>' because cgroup unavailable`.
 - Unreadable or missing configuration files trigger `Config failed to read/parse!` and route to the emergency rescue shell.
+- Configuration files are validated through the **already-open descriptor** (`fstat(fd)`, never a second path lookup) before parsing: must be a regular file, owned by root (uid 0; test builds compare against the effective uid), and not group/world-writable (`mode & 0022 == 0`). A rejected `/etc/init.conf` routes to the rescue shell; a rejected `/etc/fstab` is skipped and boot continues.
 - Maximum capacity: **64 services** (`MAX_SERVICES`); excess services are ignored with a warning.
 - Circular dependencies trigger `FATAL: CYCLE DETECTED` and route to the rescue shell.
 - Missing dependencies trigger `FATAL: Dependency '<dep>' for '<service>' not found` and route to the rescue shell.
@@ -148,6 +149,7 @@ Flag tokens are never forwarded as `data`, preventing filesystem parsers (ext4, 
 - Traversal components (`.` and `..`) are rejected.
 - Skipped entries (`noauto`, `bind`) do not create directories.
 - Default path is `/etc/fstab`, overridable at build time via `-DFSTAB_PATH="\"/path/fstab\""`.
+- The file is validated through its already-open descriptor before parsing (regular file, root-owned, not group/world-writable); a rejected fstab is skipped entirely and boot continues.
 
 Example:
 
@@ -217,7 +219,7 @@ If `/etc/hostname` exists, the first line is read and applied via `sethostname()
 | `/proc`, `/sys`, `/dev`, `/run`, `/tmp` | Pseudo-filesystems mounted automatically at boot |
 | `/sys/fs/cgroup` | Cgroup v2 root (mounted if not already present) |
 | `/sys/fs/cgroup/ninit/<name>` | Per-service leaf cgroups |
-| `/var/log/ninit.log` | Primary init log file |
+| `/var/log/ninit.log` | Primary init log file (global 1 MiB cap; rotated to `ninit.log.1`) |
 | `/run/initctl`, `/run/log.fifo` | Control and service log FIFOs |
 | `/bin/sh` | Command interpreter for service execution |
 | `/dev/kmsg`, `/dev/console` | Log output targets |

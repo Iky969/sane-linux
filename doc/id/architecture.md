@@ -325,7 +325,7 @@ Cgroup v2 merupakan lapisan isolasi dan pembatasan resource opsional. Ketiadaan 
 |---|---|
 | `/dev/kmsg` | `ninit: <pesan>` — masuk ring buffer kernel |
 | stderr (console) | `[YYYY-mm-dd HH:MM:SS] ninit: <pesan>` |
-| `/var/log/ninit.log` | format sama dengan console (dibuka setelah fstab) |
+| `/var/log/ninit.log` | format sama dengan console (dibuka setelah fstab). Cap global 1 MiB: dirotasi ke `ninit.log.1` (satu generasi disimpan), jadi banjir log layanan tidak bisa menumbuhkannya tanpa batas |
 | `/run/log.fifo` | output layanan; di-drain `drain_log_fifo()` dari loop utama **dan** dari loop grace `shutdown_all()`, dicetak sebagai `[service] <baris>` |
 
 `/run` di-mount `tmpfs`, jadi FIFO (`/run/initctl`, `/run/log.fifo`, mode `0600`)

@@ -41,6 +41,12 @@ Aturan umum:
 - File config yang tidak bisa dibuka (tidak ada/tak terbaca) →
   `Config gagal dibaca/di-parse!` + rescue shell; boot tidak dilanjutkan dengan
   nol layanan.
+- File konfigurasi divalidasi lewat **deskriptor yang sudah terbuka**
+  (`fstat(fd)`, bukan pencarian path kedua) sebelum parsing: wajib regular
+  file, milik root (uid 0; build uji membandingkan dengan effective uid), dan
+  tidak group/world-writable (`mode & 0022 == 0`). `/etc/init.conf` yang
+  ditolak masuk rescue shell; `/etc/fstab` yang ditolak dilewati dan boot
+  berlanjut.
 - Maksimum **64 layanan** (`MAX_SERVICES`); layanan ke-65 dan seterusnya dilaporkan dengan peringatan dan diabaikan.
 - Siklus dependensi → `FATAL: CYCLE DETECTED`, init masuk rescue shell.
 - Nama dependensi yang tidak ada di daftar layanan →
@@ -190,6 +196,9 @@ Mountpoint:
 - Hasil tiap baris dicatat: `fstab: mount <dev> -> <mnt> (<fstype>) [data: <opsi>] ok|gagal: <errno>`.
 - Path default `/etc/fstab`, dapat diubah saat build untuk pengujian:
   `make CFLAGS="-static -O2 -Wall -DFSTAB_PATH=\"/path/uji/fstab\""`.
+- File divalidasi lewat deskriptor yang sudah terbuka sebelum parsing
+  (regular file, milik root, tidak group/world-writable); fstab yang ditolak
+  dilewati seluruhnya dan boot berlanjut.
 
 ### Batasan yang diketahui
 
@@ -205,9 +214,9 @@ Mountpoint:
   pemisahan itu; nilai opsi fstab nyata praktis tidak pernah memuat
   karakter yang perlu di-escape. Escape pada *device* dan *mountpoint*
   (kasus nyata: path berisi spasi) didukung penuh.
-- `/etc/fstab` dan `/etc/init.conf` diasumsikan milik root dan tepercaya;
-  ninit tidak mempertahankan diri dari file konfigurasi yang sudah bisa
-  ditulis penyerang (penyerang itu sudah setara root).
+- `/etc/fstab` dan `/etc/init.conf` **wajib** milik root (uid 0), regular file,
+  dan tidak group/world-writable; validasi dilakukan lewat fd yang sudah
+  dibuka sehingga penggantian path di tengah jalan tidak bisa menyelinap.
 
 Contoh:
 
@@ -282,7 +291,7 @@ Bila `/etc/hostname` ada, baris pertamanya dipakai sebagai `sethostname()`.
 | `/proc`, `/sys`, `/dev`, `/run`, `/tmp` | filesystem pseudo yang dipasang otomatis |
 | `/sys/fs/cgroup` | cgroup v2 (di-mount bila belum ada) |
 | `/sys/fs/cgroup/ninit/<nama>` | cgroup per layanan |
-| `/var/log/ninit.log` | file log init |
+| `/var/log/ninit.log` | file log init (cap global 1 MiB; rotasi ke `ninit.log.1`) |
 | `/run/initctl`, `/run/log.fifo` | FIFO perintah dan log layanan |
 | `/bin/sh` | interpreter untuk setiap `<perintah>` layanan |
 | `/dev/kmsg`, `/dev/console` | tujuan log |

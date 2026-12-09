@@ -251,6 +251,12 @@ static void mount_fstab(void)
         init_log("fstab: %s does not exist, skipped", FSTAB_PATH);
         return;
     }
+    /* Same fd-based validation as /etc/init.conf: never trust a path that a
+       non-root account could have swapped or edited between open and read. */
+    if (validate_config_fd(fileno(f), FSTAB_PATH) < 0) {
+        fclose(f);
+        return;
+    }
 
     /* Mountpoints ALREADY successfully mounted by an earlier entry during
        this pass (finding PR3-C2): mount(2) silently stacks duplicate mounts,

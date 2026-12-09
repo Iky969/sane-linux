@@ -206,7 +206,7 @@ Status: **Fully Implemented**. Limits on `memory.max`, `memory.swap.max=0`, `cpu
 |---|---|
 | `/dev/kmsg` | `ninit: <message>` — routed into the Linux kernel ring buffer |
 | stderr (console) | `[YYYY-mm-dd HH:MM:SS] ninit: <message>` |
-| `/var/log/ninit.log` | Same format as console; opened after early fstab mounts |
+| `/var/log/ninit.log` | Same format as console; opened after early fstab mounts. Global 1 MiB cap: rotated to `ninit.log.1` (one generation kept), so service log floods cannot grow it without bound |
 | `/run/log.fifo` | Captures service stdout/stderr; drained by `drain_log_fifo()` and output as `[service] <line>` |
 
 `/run` is mounted as `tmpfs`, ensuring control FIFOs (`/run/initctl`, `/run/log.fifo`, mode `0600`) are created freshly on each boot cycle.
