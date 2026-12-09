@@ -2070,6 +2070,10 @@ run_cfg_reject() {
 
 start_root cfgstat-valid
 printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+# ninit runs as root under $SUDO: the valid fixture must be root-owned 0644
+# even when the suite itself is started by a non-root user.
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
 run_init
 if wait_for 'main loop ready'; then
 	ok "25a valid root-owned 0644 config accepted"
@@ -2105,7 +2109,10 @@ start_root fstabstat
 mkdir -p "$ROOT/mnt"
 printf 'tmpfs /mnt/x tmpfs size=1M 0 0\n' > "$ROOT/etc/fstab"
 chmod 0666 "$ROOT/etc/fstab"
+$SUDO chown 0:0 "$ROOT/etc/fstab"
 printf 'ok:once:true\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
 run_init
 if wait_for 'main loop ready'; then
 	ok "25f boot continues when only fstab is rejected"
@@ -2127,6 +2134,8 @@ start_root logrotate
 cp "$BUSYBOX" "$ROOT/bin/yes"
 cp "$BUSYBOX" "$ROOT/bin/head"
 printf 'flood:once:/bin/sh -c "yes yyyy | head -c 2500000"\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
 run_init
 wait_for 'flood .* exit status=0x0' || true
 i=0
@@ -2151,15 +2160,40 @@ if [ "$old" -gt 0 ]; then
 else
 	bad "26 rotation did not produce ninit.log.1"
 fi
-if [ "$cur" -le 2097152 ]; then
-	ok "26 current log stayed bounded after a 2.5 MB flood ($cur bytes)"
+if [ "$cur" -le 1048576 ] && [ "$old" -le 1048576 ]; then
+	ok "26 both log generations stayed within the 1 MiB cap (cur=$cur, old=$old)"
 else
-	bad "26 current log grew unbounded after a 2.5 MB flood ($cur bytes)"
+	bad "26 log generation exceeded the 1 MiB cap (cur=$cur, old=$old)"
 fi
 if grep -q 'yyyy' "$ROOT/var/log/ninit.log" 2>/dev/null || grep -q 'yyyy' "$ROOT/var/log/ninit.log.1" 2>/dev/null; then
 	ok "26 flooded service output was still logged"
 else
 	bad "26 flooded service output was lost"
+fi
+
+# --------------------------------------------------------------- scenario 26b
+# A persistently failing rotation must still bound the log. A directory at
+# ninit.log.1 makes rename() fail with EISDIR on every attempt: the in-place
+# truncate (or dropping the file sink) has to keep the file bounded anyway.
+printf '\n== 26b. failed rotation still bounds /var/log/ninit.log ==\n'
+start_root logrotatefail
+cp "$BUSYBOX" "$ROOT/bin/yes"
+cp "$BUSYBOX" "$ROOT/bin/head"
+mkdir -p "$ROOT/var/log/ninit.log.1"
+printf 'flood:once:/bin/sh -c "yes yyyy | head -c 2500000"\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
+run_init
+wait_for 'flood .* exit status=0x0' || true
+sleep 1
+init_pid=$(find_init_pid || true)
+INIT_PID="${init_pid:-}"
+stop_init
+cur=$(stat -c %s "$ROOT/var/log/ninit.log" 2>/dev/null || echo 0)
+if [ "$cur" -le 1048576 ]; then
+	ok "26b log stayed bounded when rotation kept failing ($cur bytes)"
+else
+	bad "26b log grew unbounded when rotation kept failing ($cur bytes)"
 fi
 
 # --------------------------------------------------------------- summary

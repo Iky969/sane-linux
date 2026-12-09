@@ -55,10 +55,22 @@ static void log_file_rotate(void)
            rotate recursively. */
         init_log("log file rotated: %s.1 kept, a new %s started",
                  LOG_FILE_PATH, LOG_FILE_PATH);
-    } else {
-        /* Keep the sink usable, but do not retry the rename on every line:
-           restart the counter so the next attempt happens a cap later. */
-        log_file_bytes = 0;
+    } else if (log_file_fd >= 0) {
+        /* The counter must keep describing the file. If the rename keeps
+           failing (e.g. a directory at ninit.log.1), resetting it would allow
+           another full cap of growth every cycle, forever. Truncate in place
+           instead; if even that fails, drop the file sink until the next boot
+           rather than let the log grow unbounded. */
+        if (ftruncate(log_file_fd, 0) == 0) {
+            log_file_bytes = 0;
+            init_log("log file truncated in place: rotation of %s failed",
+                     LOG_FILE_PATH);
+        } else {
+            close(log_file_fd);
+            log_file_fd = -1;
+            log_file_bytes = 0;
+            fprintf(stderr, "[ninit] log rotation keeps failing, file log disabled\n");
+        }
     }
     log_file_rotating = 0;
 }
