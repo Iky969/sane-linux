@@ -63,16 +63,29 @@ static const char *get_cgroup_base(void)
         strncmp(env, CGROUP_BASE_PREFIX, strlen(CGROUP_BASE_PREFIX)) == 0 &&
         strstr(env, "..") == NULL &&
         strlen(env) < sizeof(cgroup_base_buf)) {
-        strncpy(cgroup_base_buf, env, sizeof(cgroup_base_buf) - 1);
-        cgroup_base_buf[sizeof(cgroup_base_buf) - 1] = 0;
-        /* Strip trailing slashes */
-        size_t len = strlen(cgroup_base_buf);
-        while (len > 1 && cgroup_base_buf[len - 1] == '/')
-            cgroup_base_buf[--len] = 0;
-        cgroup_base_ptr = cgroup_base_buf;
-        init_log("cgroup: base path overridden: %s", cgroup_base_ptr);
-        return cgroup_base_ptr;
+        /* Refuse the hierarchy root itself ("/sys/fs/cgroup" or
+           "/sys/fs/cgroup/"): using it would enable controllers on the host
+           root and create/kill leaves next to real system cgroups. The
+           override must name a cgroup BELOW the mount point. */
+        const char *below = env + strlen(CGROUP_BASE_PREFIX);
+        while (*below == '/') below++;
+        if (*below != '\0') {
+            strncpy(cgroup_base_buf, env, sizeof(cgroup_base_buf) - 1);
+            cgroup_base_buf[sizeof(cgroup_base_buf) - 1] = 0;
+            /* Strip trailing slashes */
+            size_t len = strlen(cgroup_base_buf);
+            while (len > 1 && cgroup_base_buf[len - 1] == '/')
+                cgroup_base_buf[--len] = 0;
+            cgroup_base_ptr = cgroup_base_buf;
+            init_log("cgroup: base path overridden: %s", cgroup_base_ptr);
+            return cgroup_base_ptr;
+        }
     }
+    /* Never silently ignore an explicit isolation request: falling back to the
+       host default is exactly what the override exists to prevent. */
+    if (env)
+        init_log("cgroup: NINIT_CGROUP_BASE '%s' rejected, using %s",
+                 env, CGROUP_BASE_DEFAULT);
 #else
     /* Production build: the override is not compiled in. Say so out loud if the
        environment tries anyway, so a mis-built binary is obvious in the log
