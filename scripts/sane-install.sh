@@ -186,6 +186,13 @@ if [ -d /sys/block ] && [ ! -d "/sys/block/$TGT_BASE" ]; then
     die "Target '$TARGET' is not a whole-disk block device"
 fi
 
+# Guard: refuse stacked virtual devices (dm-crypt/LVM/RAID). Writing a GPT to a
+# mapper or md device destroys the data behind the mapping and yields an
+# unbootable system; the underlying physical disk must be targeted instead.
+if [ -d "/sys/block/$TGT_BASE/dm" ] || [ -d "/sys/block/$TGT_BASE/md" ]; then
+    die "Target '$TARGET' is a stacked virtual device (device-mapper/md); pass the underlying physical disk"
+fi
+
 # Guard: Fail-closed if target or any of its partitions have active device holders (e.g. dm/LVM/MD)
 for hdir in "/sys/block/$TGT_BASE/holders" "/sys/block/$TGT_BASE"/*/holders; do
     [ -d "$hdir" ] || continue
