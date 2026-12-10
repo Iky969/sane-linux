@@ -54,14 +54,6 @@ ROOTFS=${ROOTFS:-$DISTRO_DIR/rootfs}
 INITRAMFS=${INITRAMFS:-$DISTRO_DIR/initramfs.cpio.gz}
 PKG_INSTALL=$BUILD_DIR/busybox-install
 
-# Package payloads are build outputs and live in a release asset. The rootfs
-# needs the prebuilt doas/wpa_supplicant payloads when available; source builds
-# remain possible with SANE_PREBUILT_MODE=none. Skip this when the script is
-# sourced for its library functions (the test harness sets this flag).
-if [ "${BUILD_ROOTFS_LIB_ONLY:-0}" != "1" ]; then
-    sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
-fi
-
 BB_VERSION=${BB_VERSION:-1.36.1}
 BB_URL=${BB_URL:-https://busybox.net/downloads/busybox-$BB_VERSION.tar.bz2}
 # An unset checksum selects the pinned default; an explicitly empty one is
@@ -83,6 +75,17 @@ esac
 if ! printf '%s' "$BB_SHA256" | grep -qE '^[0-9a-fA-F]{64}$'; then
 	die "BB_SHA256 must be a 64-digit hex checksum (empty value is not allowed)"
 fi
+
+# Package payloads are build outputs and live in a release asset. The rootfs
+# needs the prebuilt doas/wpa_supplicant payloads when available; source builds
+# remain possible with SANE_PREBUILT_MODE=none. Skip this when the script is
+# sourced for its library functions (the test harness sets this flag), and
+# fetch only after the BB_* inputs above were validated: a bad checksum must
+# fail before any download is attempted.
+if [ "${BUILD_ROOTFS_LIB_ONLY:-0}" != "1" ]; then
+	sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
+fi
+
 BUSYBOX_MODE=${BUSYBOX_MODE:-auto}
 BUSYBOX_PREBUILT=${BUSYBOX_PREBUILT:-/bin/busybox}
 BUSYBOX_FORCE=${BUSYBOX_FORCE:-0}
