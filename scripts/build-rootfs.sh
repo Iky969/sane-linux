@@ -673,6 +673,7 @@ need readelf "binutils"
 need gzip
 need du "coreutils"
 need install "coreutils"
+need realpath "coreutils"
 if [ "$BUSYBOX_MODE" != prebuilt ]; then
 	command -v bzip2 >/dev/null 2>&1 || need bzip2 "for .tar.bz2 tarballs"
 fi
@@ -686,18 +687,30 @@ resolve_busybox
 # The rootfs is always rebuilt from scratch so its contents are deterministic,
 # except for the busybox build in build/ and the download cache.
 log "clearing the old rootfs"
-# R1: guard the destructive rm -rf: refuse system paths, the repo root
-# itself, and the builder's home. (A rootfs *under* the repo, e.g.
-# $REPO_ROOT/distro/rootfs, is the normal case and is allowed.)
-case "$ROOTFS" in
-	""|"/"|"/etc"|"/usr"|"/boot"|"/var"|"/home"|"$HOME"|"$REPO_ROOT")
-		die "refusing to clear unsafe ROOTFS path: ${ROOTFS:-<empty>}" ;;
-esac
 case "$ROOTFS" in
 	/*) ;;
 	*) die "ROOTFS must be an absolute path: $ROOTFS" ;;
 esac
-rm -rf "$ROOTFS"
+# R1: guard the destructive rm -rf: refuse system paths, the repo root
+# itself, and the builder's home. (A rootfs *under* the repo, e.g.
+# $REPO_ROOT/distro/rootfs, is the normal case and is allowed.)
+# Normalize first: a raw string blocklist is bypassed by '//', '/etc/../etc'
+# or '$HOME/..', and rm -rf still deletes the resolved path.
+ROOTFS=$(realpath -m -- "$ROOTFS") || die "cannot resolve ROOTFS: $ROOTFS"
+home_norm=$(realpath -m -- "${HOME:-/nonexistent}")
+repo_norm=$(realpath -m -- "$REPO_ROOT")
+case "$ROOTFS" in
+	""|"/"|"/etc"|"/usr"|"/boot"|"/var"|"/home"|"$home_norm"|"$repo_norm")
+		die "refusing to clear unsafe ROOTFS path: ${ROOTFS:-<empty>}" ;;
+esac
+# Deleting an ancestor of the home directory or the repository is just as
+# destructive as deleting the path itself.
+for protected in "$home_norm" "$repo_norm"; do
+	case "$protected" in
+		"$ROOTFS"|"$ROOTFS"/*) die "refusing to clear ROOTFS '$ROOTFS': it contains '$protected'" ;;
+	esac
+done
+rm -rf -- "$ROOTFS"
 make_dirs
 install_busybox
 install_wrappers
