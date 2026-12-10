@@ -448,7 +448,9 @@ cancelled() {
     exit 130
 }
 trap cleanup EXIT
-trap cancelled INT TERM
+# HUP matters too: a dropped SSH/telnet session must not leave the target
+# filesystems mounted.
+trap cancelled INT TERM HUP
 
 log "S.A.N.E Linux Offline Installer"
 info "Target Device : $TARGET"
@@ -460,7 +462,8 @@ info "Packages Dir  : $PACKAGES_DIR"
 if [ "$UNATTENDED" -ne 1 ]; then
     printf '\nWARNING: All existing data on %s will be permanently erased!\n' "$TARGET"
     printf 'Do you want to continue? [y/N]: '
-    read -r ans
+    # EOF (closed stdin) must abort, not exit silently through set -e.
+    read -r ans || ans=""
     case "$ans" in
         y|Y|yes|YES) ;;
         *) printf 'Installation aborted by user.\n'; exit 0 ;;
