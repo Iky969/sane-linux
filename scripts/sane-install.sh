@@ -14,7 +14,7 @@
 #   -t, --target <dev>       Target block device (e.g. /dev/vda, /dev/sda, /dev/loop0)
 #   -p, --packages-dir <dir> Directory containing .spm.tar.xz packages (auto-detected if omitted)
 #   -y, --yes, --unattended  Non-interactive mode (no confirmation prompt)
-#   --partuuid <uuid>        PARTUUID for root partition (default: 44444444-4444-4444-8888-888888888888)
+#   --partuuid <uuid>        PARTUUID for root partition (default: random UUID)
 #   --initramfs <path>       Pre-built initramfs.cpio.gz path (auto-assembled if omitted)
 #   --kernel <path>          Pre-built kernel bzImage path (auto-detected from packages/rootfs if omitted)
 #   --no-reboot              Do not reboot or poweroff when done (default)
@@ -89,7 +89,7 @@ Options:
   -t, --target <dev>       Target block device (e.g. /dev/vda, /dev/sda, /dev/loop0)
   -p, --packages-dir <dir> Directory containing .spm.tar.xz packages
   -y, --yes, --unattended  Non-interactive mode (proceed without confirmation)
-  --partuuid <uuid>        PARTUUID for root partition (default: 44444444-4444-4444-8888-888888888888)
+  --partuuid <uuid>        PARTUUID for root partition (default: random UUID)
   --initramfs <path>       Pre-built initramfs.cpio.gz path
   --kernel <path>          Pre-built kernel bzImage path
   --no-reboot              Do not reboot or poweroff when done (default)
