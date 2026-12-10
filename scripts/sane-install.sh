@@ -712,6 +712,7 @@ for notice_candidate in \
     /usr/share/doc/sane-linux \
     /usr/share/sane-install; do
     if [ -f "$notice_candidate/THIRD_PARTY_LICENSES.md" ] && \
+       [ -f "$notice_candidate/SOURCE-OFFER.md" ] && \
        [ -d "$notice_candidate/licenses" ]; then
         NOTICE_BASE=$notice_candidate
         break
@@ -1020,8 +1021,13 @@ LIMINE_SHARE=""
 for cand in \
     "$TARGET_ROOT/usr/share/limine" \
     /usr/share/limine \
-    "$REPO_ROOT/packages/limine-static/x/usr/share/limine"; do
-    if [ -f "$cand/limine-bios.sys" ]; then
+    "$REPO_ROOT/packages/limine-static/x/usr/share/limine" \
+    "$REPO_ROOT/distro/cache/limine" \
+    "$REPO_ROOT/distro/cache"; do
+    # Require both mandatory payloads, exactly like the preflight check: a
+    # directory with only limine-bios.sys would otherwise pass here and fail
+    # after the target disk has already been repartitioned.
+    if [ -f "$cand/limine-bios.sys" ] && [ -f "$cand/BOOTX64.EFI" ]; then
         LIMINE_SHARE="$cand"
         break
     fi
