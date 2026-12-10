@@ -73,6 +73,37 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# The size is passed to truncate(1) as "<n>M": reject anything that is not a
+# positive integer before any download or destructive step runs.
+case "$SIZE_MB" in
+    ''|*[!0-9]*) die "Invalid size '$SIZE_MB': expected a positive integer number of megabytes" ;;
+esac
+[ "$SIZE_MB" -gt 0 ] || die "Invalid size '$SIZE_MB': must be greater than zero"
+
+# Ensure output directory exists
+mkdir -p "$(dirname "$OUTPUT_FILE")"
+OUTPUT_FILE="$(cd "$(dirname "$OUTPUT_FILE")" && pwd -P)/$(basename "$OUTPUT_FILE")"
+
+# The output is deleted and re-created below: refuse anything that is not a
+# regular file so a typo cannot remove a device node or block on a FIFO.
+if [ -e "$OUTPUT_FILE" ] && [ ! -f "$OUTPUT_FILE" ]; then
+    die "Refusing to overwrite non-regular output path: $OUTPUT_FILE"
+fi
+
+# truncate(1) creates a sparse file, so a full disk would only be noticed
+# mid-build after the previous image was already deleted. Check the free space
+# up front, counting what the old image will free when it is replaced.
+avail_kb=$(df -Pk "$(dirname "$OUTPUT_FILE")" | awk 'NR==2 {print $4}')
+case "$avail_kb" in ''|*[!0-9]*) avail_kb=0 ;; esac
+reclaim_kb=0
+if [ -f "$OUTPUT_FILE" ]; then
+    reclaim_kb=$(du -k "$OUTPUT_FILE" | awk '{print $1}')
+    case "$reclaim_kb" in ''|*[!0-9]*) reclaim_kb=0 ;; esac
+fi
+if [ $((avail_kb + reclaim_kb)) -lt $((SIZE_MB * 1024)) ]; then
+    die "Not enough free space for a ${SIZE_MB}MB image in $(dirname "$OUTPUT_FILE") (need $((SIZE_MB * 1024)) KiB, have $((avail_kb + reclaim_kb)) KiB)"
+fi
+
 # Check root / sudo requirements
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -261,10 +292,6 @@ if [ ! -d "$PACKAGES_DIR" ] || [ -z "$(ls -A "$PACKAGES_DIR"/*.spm.tar.xz 2>/dev
     log "Packages not found in $PACKAGES_DIR. Building base packages..."
     bash "${REPO_ROOT}/packages/build-all.sh" "$PACKAGES_DIR"
 fi
-
-# Ensure output directory exists
-mkdir -p "$(dirname "$OUTPUT_FILE")"
-OUTPUT_FILE="$(cd "$(dirname "$OUTPUT_FILE")" && pwd -P)/$(basename "$OUTPUT_FILE")"
 
 log "Configuring image generation:"
 info "Output file  : $OUTPUT_FILE"
