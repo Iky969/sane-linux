@@ -1646,5 +1646,34 @@ check "passwd is mode 0644 under umask 0000" test "$(stat -c %a "$T_UMASK/etc/pa
 check "group is mode 0644 under umask 0000" test "$(stat -c %a "$T_UMASK/etc/group")" = 644
 rm -rf -- "$T_UMASK"
 
+printf '\n--- identity append with a missing final newline (M12) ---\n'
+# cat + printf merged the appended record into the last line when passwd,
+# group or shadow did not end with a newline, corrupting the identity files
+# while add-user still reported success.
+base
+for f in passwd group shadow; do
+	printf '%s' "$(cat "$T/etc/$f")" > "$T/etc/$f.new" && mv "$T/etc/$f.new" "$T/etc/$f"
+done
+check "setup: passwd has no final newline" \
+	sh -c "[ -n \"\$(tail -c 1 '$T/etc/passwd')\" ]"
+expect_ok "add-user succeeds on identity files without a final newline" \
+	sh "$ACCOUNTS" --root "$T" add-user newlineuser 1005 --skip-chown
+check "passwd keeps the root record intact after append" \
+	grep -qx 'root:x:0:0:root:/root:/bin/sh' "$T/etc/passwd"
+check "passwd appends the new account as its own record" \
+	grep -qx 'newlineuser:x:1005:1005:newlineuser:/home/newlineuser:/bin/sh' "$T/etc/passwd"
+check "passwd has no merged record" sh -c \
+	"awk -F: 'NF!=7{bad=1} END{exit bad}' '$T/etc/passwd'"
+check "group keeps the wheel record intact after append" \
+	grep -qx 'wheel:x:10:root,sane' "$T/etc/group"
+check "group appends the new group as its own record" \
+	grep -qx 'newlineuser:x:1005:' "$T/etc/group"
+check "shadow keeps the root record intact after append" \
+	grep -qx 'root:!:19700:0:99999:7:::' "$T/etc/shadow"
+check "shadow appends the new account as its own record" \
+	grep -qx 'newlineuser:!:19700:0:99999:7:::' "$T/etc/shadow"
+expect_ok "validate passes after newline-safe append" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
 printf '\nPhase A account tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

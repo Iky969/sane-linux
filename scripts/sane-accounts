@@ -299,6 +299,18 @@ write_atomic_text() {
 	TMP_1=''
 }
 
+append_lines() {
+	# append_lines FILE LINE... -- emit FILE followed by LINEs. awk terminates
+	# a final line that has no newline, so an appended record can never be
+	# merged into the last existing one (cat + printf would).
+	al_file=$1; shift
+	awk '{ print }' "$al_file" || return 1
+	while [ "$#" -gt 0 ]; do
+		printf '%s\n' "$1" || return 1
+		shift
+	done
+}
+
 ensure_base() {
 	ensure_etc
 	require_contained_rel "etc/passwd"
@@ -584,7 +596,7 @@ cmd_add_user() {
 		die "cannot set group temp mode"
 	fi
 	if [ "$created_group" -eq 1 ]; then
-		if ! { cat "$GROUP" && printf '%s:x:%s:\n' "$group" "$gid"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$GROUP"; then
+		if ! { append_lines "$GROUP" "$group:x:$gid:"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$GROUP"; then
 			rm -f -- "$TMP_1"; TMP_1=''; rmdir "$home" 2>/dev/null || true
 			die "failed to write group entry"
 		fi
@@ -601,15 +613,15 @@ cmd_add_user() {
 	TMP_1=''
 
 	TMP_1=$(mktemp "$ETC/.sane-accounts.XXXXXX") || { rollback_add; die "cannot create temp file"; }
-	if ! chmod 0644 "$TMP_1" || ! { cat "$PASSWD" && printf '%s:x:%s:%s:%s:/home/%s:/bin/sh\n' \
-		"$name" "$uid" "$gid" "$name" "$name"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$PASSWD"; then
+	if ! chmod 0644 "$TMP_1" || ! { append_lines "$PASSWD" \
+		"$name:x:$uid:$gid:$name:/home/$name:/bin/sh"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$PASSWD"; then
 		rm -f -- "$TMP_1"; TMP_1=''
 		rollback_add; die "failed to write passwd entry"
 	fi
 	TMP_1=''
 
 	TMP_1=$(mktemp "$ETC/.sane-accounts.XXXXXX") || { rollback_add; die "cannot create temp file"; }
-	if ! chmod 0600 "$TMP_1" || ! { cat "$SHADOW" && printf '%s:!:19700:0:99999:7:::\n' "$name"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$SHADOW"; then
+	if ! chmod 0600 "$TMP_1" || ! { append_lines "$SHADOW" "$name:!:19700:0:99999:7:::"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$SHADOW"; then
 		rm -f -- "$TMP_1"; TMP_1=''
 		rollback_add; die "failed to write shadow entry"
 	fi
