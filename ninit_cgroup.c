@@ -44,6 +44,23 @@ static void enable_cgroup_subtree(const char *path)
 
 #ifdef NINIT_TESTING
 static char cgroup_base_buf[256];   /* storage for the NINIT_CGROUP_BASE override */
+
+/* Reject "." and ".." components: the kernel normalizes them, so
+   "/sys/fs/cgroup/." would pass the prefix check and then act on the host
+   hierarchy root. */
+static int cgroup_path_components_safe(const char *path)
+{
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - start);
+        if (n == 1 && start[0] == '.') return 0;
+        if (n == 2 && start[0] == '.' && start[1] == '.') return 0;
+    }
+    return 1;
+}
 #endif
 static const char *cgroup_base_ptr = NULL;
 
@@ -61,7 +78,7 @@ static const char *get_cgroup_base(void)
     const char *env = getenv("NINIT_CGROUP_BASE");
     if (env && env[0] == '/' &&
         strncmp(env, CGROUP_BASE_PREFIX, strlen(CGROUP_BASE_PREFIX)) == 0 &&
-        strstr(env, "..") == NULL &&
+        cgroup_path_components_safe(env) &&
         strlen(env) < sizeof(cgroup_base_buf)) {
         /* Refuse the hierarchy root itself ("/sys/fs/cgroup" or
            "/sys/fs/cgroup/"): using it would enable controllers on the host
