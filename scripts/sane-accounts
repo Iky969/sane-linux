@@ -362,8 +362,18 @@ set_field() {
 	reject_symlink "$file"
 	dir=$(dirname "$file")
 	TMP_1=$(mktemp "$dir/.sane-accounts.XXXXXX") || die "cannot create temp file in $dir"
-	if ! chmod "$mode" "$TMP_1" || ! awk -v n="$name" -v f="$field" -v v="$value" \
-		'BEGIN{FS=OFS=":"} $1==n {$f=v} {print}' "$file" > "$TMP_1" || ! mv -fT -- "$TMP_1" "$file"; then
+	if ! chmod "$mode" "$TMP_1"; then
+		rm -f -- "$TMP_1"; TMP_1=''
+		die "cannot set mode on temp file in $dir"
+	fi
+	# Fail closed when NAME has no entry in FILE: silently rewriting nothing
+	# would report success for a password/lock change that never happened.
+	if ! awk -v n="$name" -v f="$field" -v v="$value" \
+		'BEGIN{FS=OFS=":"} $1==n {found=1; $f=v} {print} END{exit !found}' "$file" > "$TMP_1"; then
+		rm -f -- "$TMP_1"; TMP_1=''
+		die "no '$name' entry in $file"
+	fi
+	if ! mv -fT -- "$TMP_1" "$file"; then
 		rm -f -- "$TMP_1"; TMP_1=''
 		die "failed to rewrite $file"
 	fi

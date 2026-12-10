@@ -1675,5 +1675,19 @@ check "shadow appends the new account as its own record" \
 expect_ok "validate passes after newline-safe append" \
 	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
 
+printf '\n--- missing identity entry must fail closed (M12) ---\n'
+# set-password/lock/unlock used to rewrite nothing and still exit 0 when the
+# account existed in passwd but not in shadow.
+base
+expect_ok "missing-entry setup: add a user" \
+	sh "$ACCOUNTS" --root "$T" add-user ghost 1005 --skip-chown
+awk -F: '$1!="ghost"' "$T/etc/shadow" > "$T/etc/shadow.new" && mv "$T/etc/shadow.new" "$T/etc/shadow"
+expect_fail_msg "set-password fails when the shadow entry is missing" "no 'ghost' entry" \
+	set_pw ghost 'GhostPass123!'
+expect_fail_msg "lock fails when the shadow entry is missing" "no 'ghost' entry" \
+	sh "$ACCOUNTS" --root "$T" lock ghost
+check "failed set-password did not create a shadow entry" sh -c \
+	"! grep -q '^ghost:' '$T/etc/shadow'"
+
 printf '\nPhase A account tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
