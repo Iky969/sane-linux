@@ -4,6 +4,29 @@ All notable changes to the `sane-linux` init system (`ninit`) and distro build h
 
 The project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **ninit**: reject untrusted `/run/initctl` and `/run/log.fifo` targets (non-FIFO, foreign owner) instead of spinning on them; enforce mode `0600`.
+- **ninit**: reject cgroup service names containing `/` and test-only cgroup base overrides at the hierarchy root.
+- **ninit**: accept `MAX_LINE-1` content bytes terminated by LF, reject embedded CR instead of silently truncating, and reject `:memory_max=` values that overflow after unit scaling.
+- **ninit**: classify standard VFS mount tokens (`nosymfollow`, `mand`, `nolazytime`, ...) instead of forwarding them as filesystem data; never silently drop mounts from shutdown tracking.
+- **sane-install**: fail closed when the partition table cannot be refreshed; refuse stacked device-mapper/md targets; validate explicit payload paths and PARTUUID input; clean up on HUP/EOF.
+- **sane-reliability**: reject path traversal via snapshot tags; refuse snapshots with failed or partial manifests; verify nested `manifest.sha256` files; restore the setuid/special-entry check.
+- **spm**: strip `--root` only on a path boundary in `query`; reject service snippets that reference initctl by resolved name; quote rollback journal paths.
+- **sane-accounts**: fix identity-file handling without a final newline, fail-closed `set_field`, refuse orphan shadow entries, tighten `validate` password-field policy, restore console echo on exit/signal.
+- **builders**: normalize and guard `ROOTFS` before `rm -rf`; validate BusyBox version/checksum before downloads; honour `CACHE_DIR`; validate image size/output path; keep signal exit status; write the ESP initramfs through sudo.
+
+### Changed
+- Indonesian documentation resynced with the English sources and current log strings.
+- English documentation corrected against the code (unity-build layout, test-suite counts, QEMU lifecycle count).
+- CI workflows: enforce SHA-pinned actions, least-privilege permissions and real make targets; the BusyBox source build no longer silently falls back.
+- Packaging and licensing: verified temp-kernel cache fallback, symlink-safe clawrza `WORK` directory, pinned `sgdisk`/`mke2fs` payload hashes, extended GPL source offer.
+
+### Tests
+- Fuzz harness models the initctl/readline parsers, exercises the real `mount_fstab()`, replays mutations (`FUZZ_REPRO`) and ships a seed corpus.
+- Test harness hardened (non-skippable assertions, evidence-required absence checks, per-run scratch directories); `sane-ctl` transition polls widened for loaded hosts.
+
 ## [v1.2.0] - 2026-11-16
 
 ### Added
