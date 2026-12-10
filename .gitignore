@@ -2,6 +2,7 @@
 /ninit
 /ninit.exe
 /ninit-test
+/ninit-static-pie
 /ninit-ubsan
 *.d
 

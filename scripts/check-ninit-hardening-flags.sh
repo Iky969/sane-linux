@@ -23,6 +23,20 @@ for f in -static -fstack-protector-strong -Wformat=2 -D_FORTIFY_SOURCE=2 -Werror
 	esac
 done
 
+# The opt-in static-PIE mode is a separate flag set: it must replace -static
+# with -static-pie (and add -fPIE), never combine both link modes.
+SP_FLAGS=$(sh "$SRC" --static-pie)
+for f in -static-pie -fPIE -fstack-protector-strong -Wformat=2 -D_FORTIFY_SOURCE=2 -Werror; do
+	case " $SP_FLAGS " in
+		*" $f "*) ok "static-PIE flags contain $f" ;;
+		*) fail "static-PIE flags do not contain $f (got: $SP_FLAGS)" ;;
+	esac
+done
+case " $SP_FLAGS " in
+	*" -static "*) fail "static-PIE flags must not contain plain -static (got: $SP_FLAGS)" ;;
+esac
+grep -q '^static-pie:' "$MAKEFILE" || fail "Makefile has no static-pie target"
+
 grep -q 'ninit-cflags.sh' "$MAKEFILE" || fail "Makefile does not use the shared flag source"
 grep -q 'ninit-cflags.sh' "$PKG" || fail "packages/ninit/build.sh does not use the shared flag source"
 grep -q -- '--check' "$MAKEFILE" || fail "Makefile does not probe the toolchain before building"
@@ -43,8 +57,41 @@ for f in -static -fstack-protector-strong -Wformat=2 -D_FORTIFY_SOURCE=2 -Werror
 done
 ok "command-line NINIT_CFLAGS cannot override the canonical flags"
 
+# Same guarantee for the opt-in static-PIE target: the probe must describe the
+# binary that is actually built.
+dryrun=$(env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
+	make -C "$REPO_ROOT" -n -B static-pie STATIC_PIE_CFLAGS=-O2 2>/dev/null) ||
+	fail "make -n failed with a command-line STATIC_PIE_CFLAGS override"
+cc_line=$(printf '%s\n' "$dryrun" | grep -E -- '-o ninit-static-pie([[:space:]]|$)' | head -n 1)
+[ -n "$cc_line" ] || fail "could not find the static-PIE compile line in make -n output"
+for f in -static-pie -fPIE -fstack-protector-strong -Wformat=2 -D_FORTIFY_SOURCE=2 -Werror; do
+	case " $cc_line " in
+		*" $f "*) ;;
+		*) fail "STATIC_PIE_CFLAGS=-O2 on the command line dropped $f (got: $cc_line)" ;;
+	esac
+done
+ok "command-line STATIC_PIE_CFLAGS cannot override the static-PIE flags"
+
+# The static-pie target must compile with the static-PIE set (not plain
+# -static) and stay independent of a command-line NINIT_CFLAGS override.
+sp_dryrun=$(env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
+	make -C "$REPO_ROOT" -n -B static-pie NINIT_CFLAGS=-O2 2>/dev/null) ||
+	fail "make -n static-pie failed with a command-line NINIT_CFLAGS override"
+sp_cc_line=$(printf '%s\n' "$sp_dryrun" | grep -E -- '-o ninit-static-pie([[:space:]]|$)' | head -n 1)
+[ -n "$sp_cc_line" ] || fail "could not find the static-pie compile line in make -n output"
+case " $sp_cc_line " in
+	*" -static-pie "*) ok "static-pie compile line uses -static-pie" ;;
+	*) fail "static-pie compile line does not use -static-pie (got: $sp_cc_line)" ;;
+esac
+case " $sp_cc_line " in
+	*" -static "*) fail "static-pie compile line also uses plain -static (got: $sp_cc_line)" ;;
+esac
+
 sh "$SRC" --check "$CC" >/dev/null || fail "toolchain probe failed for $CC"
 ok "toolchain $CC accepts every mandatory flag"
+
+sh "$SRC" --check-static-pie "$CC" >/dev/null || fail "static-PIE toolchain probe failed for $CC"
+ok "toolchain $CC supports the hardened static-PIE flag set"
 
 # Behavioral probes: the shared flag set must really harden a compiled object.
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ninit-hardening.XXXXXX")

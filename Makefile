@@ -4,6 +4,9 @@
 #                   -static -O2 -Wall -Wextra -Werror -fstack-protector-strong
 #                   -Wformat=2 -D_FORTIFY_SOURCE=2)
 #   make ninit-test build the test binary (production flags + -DNINIT_TESTING)
+#   make static-pie build the opt-in static-PIE binary ./ninit-static-pie
+#                   (-static-pie -fPIE; the toolchain is probed and an
+#                   unsupported one fails with a clear message)
 #   make test       test PID 1 in temporary chroot with ./ninit-test: all 13
 #                   TEST_SCRIPTS suites (8 root-required + 5 unprivileged)
 #   make rootfs     build minimal distro rootfs + initramfs (static busybox,
@@ -42,6 +45,12 @@ override NINIT_CFLAGS := $(shell sh ./scripts/ninit-cflags.sh)
 override CFLAGS := $(NINIT_CFLAGS)
 BIN    ?= ninit
 TESTBIN ?= ninit-test
+STATIC_PIEBIN ?= ninit-static-pie
+# Recursive (=) so the flags are only produced when the target is used and the
+# default build never depends on the static-PIE mode. override for the same
+# reason as NINIT_CFLAGS: a command-line STATIC_PIE_CFLAGS= must not replace the
+# canonical set while the probe still validates it.
+override STATIC_PIE_CFLAGS = $(shell sh ./scripts/ninit-cflags.sh --static-pie)
 SRC    ?= ninit.c
 # Unity-phase modules are included by $(SRC); list them so edits to a module
 # still trigger a rebuild instead of leaving a stale binary behind.
@@ -64,6 +73,16 @@ $(TESTBIN): $(SRC) $(MODULES) scripts/ninit-cflags.sh Makefile
 	@sh ./scripts/ninit-cflags.sh --check $(CC) >/dev/null
 	$(CC) $(CFLAGS) -MMD -MP -MF $(basename $@).d -DNINIT_TESTING -o $@ $<
 
+# Opt-in static PIE build. The default `make` and `make ninit-test` keep the
+# plain -static flags. The probe runs first: a toolchain that cannot produce a
+# hardened static PIE fails with a clear message instead of silently linking
+# something else.
+static-pie: $(STATIC_PIEBIN)
+
+$(STATIC_PIEBIN): $(SRC) $(MODULES) scripts/ninit-cflags.sh Makefile
+	@sh ./scripts/ninit-cflags.sh --check-static-pie $(CC) >/dev/null
+	$(CC) $(STATIC_PIE_CFLAGS) -MMD -MP -MF $(basename $@).d -o $@ $<
+
 # Static UBSan build. Static linking is required: the chroot-based suites copy
 # this binary into a minimal rootfs that has no sanitizer runtime libraries.
 # ASan cannot be used here for that reason; see scripts/test-ubsan.sh.
@@ -73,7 +92,7 @@ ubsan: $(SRC) $(MODULES)
 		-fno-omit-frame-pointer -DNINIT_TESTING -MMD -MP \
 		-MF $(UBSANBIN).d -o $(UBSANBIN) $<
 
-DEPS := $(basename $(BIN)).d $(basename $(TESTBIN)).d $(basename $(UBSANBIN)).d
+DEPS := $(basename $(BIN)).d $(basename $(TESTBIN)).d $(basename $(UBSANBIN)).d $(basename $(STATIC_PIEBIN)).d
 -include $(DEPS)
 
 TEST_SCRIPTS := scripts/smoke-test.sh scripts/test-sigterm.sh scripts/test-config.sh \
@@ -124,7 +143,7 @@ fuzz test-fuzz:
 	exit $$rc
 
 clean:
-	rm -f $(BIN) $(TESTBIN) $(UBSANBIN) $(DEPS)
+	rm -f $(BIN) $(TESTBIN) $(UBSANBIN) $(STATIC_PIEBIN) $(DEPS)
 
 clean-distro:
 	rm -rf distro/rootfs distro/build distro/cache distro/packages distro/initramfs.cpio.gz \
@@ -205,4 +224,4 @@ test-lifecycle:
 test-installer installer-test: packages
 	sudo bash ./scripts/test-installer.sh
 
-.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan
+.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan static-pie

@@ -295,8 +295,22 @@ while IFS= read -r -d '' pfile; do
         rel_pfile="${pfile#"$SOURCE_DIR/x/"}"
         case "$rel_pfile" in
             bin/*|sbin/*|usr/bin/*|usr/sbin/*)
+                # A static PIE keeps DYNAMIC for self-relocation but has no
+                # interpreter and no DT_NEEDED. An ordinary dynamic executable
+                # still declares its shared libraries through DT_NEEDED, so
+                # only reject when that entry is present.
                 if readelf -lW "$pfile" 2>/dev/null | grep -E -q '[[:space:]]DYNAMIC[[:space:]]'; then
-                    die "Dynamically linked ELF (DYNAMIC) is forbidden in executable payload: $pfile"
+                    if ! dyn_out=$(readelf -dW "$pfile" 2>/dev/null); then
+                        die "readelf -d failed to inspect executable payload: $pfile"
+                    fi
+                    if printf '%s\n' "$dyn_out" | grep -F -q '(NEEDED)'; then
+                        die "Dynamically linked ELF (DT_NEEDED) is forbidden in executable payload: $pfile"
+                    fi
+                    # Only a static PIE may keep DYNAMIC: DF_1_PIE is the
+                    # marker, so a shared object is still rejected.
+                    if ! printf '%s\n' "$dyn_out" | grep -E -q '\(FLAGS_1\).*PIE'; then
+                        die "DYNAMIC ELF without DF_1_PIE (not a static PIE) in executable payload: $pfile"
+                    fi
                 fi
                 ;;
         esac
