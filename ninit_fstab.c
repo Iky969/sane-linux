@@ -373,8 +373,22 @@ static void mount_fstab(void)
                      databuf[0] ? databuf : "-");
             /* Never record "/" (or "///" normalizing to "/") in g_seen_mnt[],
                otherwise prepare_filesystems() would call umount2("/", MNT_DETACH). */
-            if (!same_mountpoint(mnt, "/") && g_seen_cnt < MAX_SEEN_MNT)
-                snprintf(g_seen_mnt[g_seen_cnt++], MAX_LINE, "%s", mnt);
+            if (!same_mountpoint(mnt, "/")) {
+                if (g_seen_cnt < MAX_SEEN_MNT) {
+                    snprintf(g_seen_mnt[g_seen_cnt++], MAX_LINE, "%s", mnt);
+                } else {
+                    /* Fixed capacity (ninit_core.c): never drop the entry
+                       silently, shutdown would skip unmounting it and the
+                       final remount of '/' read-only could fail EBUSY. */
+                    static int overflow_logged = 0;
+                    if (!overflow_logged) {
+                        overflow_logged = 1;
+                        init_log("fstab: mount tracking table full (%d entries): "
+                                 "%s and later mounts will NOT be unmounted at shutdown",
+                                 MAX_SEEN_MNT, mnt);
+                    }
+                }
+            }
         }
     }
     fclose(f);
