@@ -53,7 +53,13 @@ die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 note() { [ "$VERBOSE" -eq 1 ] && printf 'ok: %s\n' "$*"; return 0; }
 
 TMP_1='' TMP_2='' TMP_3='' TMP_4=''
+ECHO_OFF=0
 cleanup_temps() {
+	# A signal during a password read must not leave the terminal no-echo.
+	if [ "$ECHO_OFF" -eq 1 ]; then
+		stty echo 2>/dev/null || true
+		ECHO_OFF=0
+	fi
 	rm -f -- ${TMP_1:+"$TMP_1"} ${TMP_2:+"$TMP_2"} ${TMP_3:+"$TMP_3"} ${TMP_4:+"$TMP_4"} 2>/dev/null || true
 }
 trap cleanup_temps EXIT HUP INT TERM
@@ -715,7 +721,18 @@ cmd_set_password() {
 	name=$1
 	# Read one line from stdin: keeps the secret out of argv and shell history.
 	password=
+	# A password typed on a terminal must never be echoed. The documented
+	# use is a pipe, where the terminal does not echo it in the first place.
+	if [ -t 0 ]; then
+		stty -echo 2>/dev/null || die "cannot disable terminal echo; pipe the password on stdin instead"
+		ECHO_OFF=1
+	fi
 	IFS= read -r password || true
+	if [ "$ECHO_OFF" -eq 1 ]; then
+		stty echo 2>/dev/null || true
+		ECHO_OFF=0
+		printf '\n' >&2
+	fi
 	ensure_base
 	user_exists "$name" || die "no such account: $name"
 	[ -n "$password" ] || die "refusing to set an empty password"

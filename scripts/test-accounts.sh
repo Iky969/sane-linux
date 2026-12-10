@@ -536,6 +536,8 @@ done
 
 check "firstboot clears stale passwd temp files" sh -c \
 	"grep -q 'rm -f /etc/passwd+ /etc/shadow+' '$REPO_ROOT/scripts/sane-firstboot'"
+check "firstboot restores console echo on exit" sh -c \
+	"grep -q 'trap restore_echo EXIT HUP INT TERM' '$REPO_ROOT/scripts/sane-firstboot'"
 
 printf '\n--- first-free id allocation (X11) ---\n'
 # next_id must scan upward from 1000 for the first FREE id, not return
@@ -1744,6 +1746,26 @@ check "rebuild normalizes the active field to 'x'" \
 	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
 expect_ok "validate passes after the rebuild normalization" \
 	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
+# Interactive set-password must not echo the typed password. script(1) is
+# needed to give the CLI a pty; skip the check when it is unavailable.
+if command -v script >/dev/null 2>&1; then
+	base
+	expect_ok "echo setup: add a user" \
+		sh "$ACCOUNTS" --root "$T" add-user echouser 1005 --skip-chown
+	ptyout=$( { sleep 1; printf 'EchoTestPass1!\n'; } | \
+		script -qec "sh '$ACCOUNTS' --root '$T' set-password echouser" /dev/null 2>&1 )
+	ptyrc=$?
+	check "interactive set-password succeeds on a pty" test "$ptyrc" -eq 0
+	case "$ptyout" in
+		*EchoTestPass1!*) fail "interactive set-password does not echo the password" ;;
+		*) pass "interactive set-password does not echo the password" ;;
+	esac
+	check "interactive set-password still stores a hash" sh -c \
+		"grep -q '^echouser:[\$]6[\$]' '$T/etc/shadow'"
+else
+	printf 'skip - interactive set-password echo test (script(1) not available)\n'
+fi
 
 printf '\nPhase A account tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

@@ -27,6 +27,12 @@ fi
 # All prompts happen on the real console, not on a random service fd.
 exec </dev/console >/dev/console 2>&1
 
+# If a password read is interrupted (Ctrl-C) or the script exits early, the
+# console must not be left with echo disabled: the rescue shell would be
+# unusable.
+restore_echo() { stty echo 2>/dev/null || true; }
+trap restore_echo EXIT HUP INT TERM
+
 no_echo() {
 	stty -echo 2>/dev/null || true
 }
