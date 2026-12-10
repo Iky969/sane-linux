@@ -284,7 +284,9 @@ before any source mutation, so builder and installer enforce one policy.
 
 ### Forbidden Pattern Checks
 `spm` rejects any package containing a service snippet that contains:
-1. IPC control paths: `/run/initctl`
+1. IPC control endpoint: any reference to `initctl` -- the literal `/run/initctl`
+   as well as non-canonical spellings that resolve to it (`/run//initctl`,
+   `/run/./initctl`, `run/initctl`)
 2. Direct system state commands: `reboot`, `poweroff`, `halt`, `kill`, `signal`
 3. Shell metacharacters / redirects / pipes: `|`, `>`, `<`, `;`, `&`, '`', `$`
 
