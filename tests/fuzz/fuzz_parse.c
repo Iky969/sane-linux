@@ -1434,7 +1434,7 @@ static void mutate_file_input(const char *seed, size_t seed_len, unsigned int ba
             if (len < cap - 1) {
                 const char *t = mut_tokens[(r >> 16) % ntokens];
                 size_t tl = strlen(t);
-                if (pos + tl < cap - 1) {
+                if (pos + tl < cap - 1 && len + tl < cap - 1) {
                     memmove(buf + pos + tl, buf + pos, len - pos);
                     memcpy(buf + pos, t, tl);
                     len += tl;
