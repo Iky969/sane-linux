@@ -572,16 +572,18 @@ static void run_readline(const char *data, size_t n, size_t size, const char *ct
         int got = read_line_checked(f, buf, size, &overlong, &has_nul);
         if (!got) break;
 
+        /* The LF terminator is consumed but never stored; every other byte is
+           line content (including CR, which the caller may strip as CRLF). */
         size_t end = pos;
         while (end < n && data[end] != '\n') end++;
         int has_nl = end < n;
-        size_t slice = (end - pos) + (has_nl ? 1 : 0);
-        int expect_over = size < 2 ? 1 : slice > size - 1;
-        int expect_nul = memchr(data + pos, 0, slice) != NULL;
+        size_t content = end - pos;
+        int expect_over = size < 2 ? 1 : content > size - 1;
+        int expect_nul = memchr(data + pos, 0, content) != NULL;
 
         CHECK(overlong == expect_over,
-              "%s: overlong=%d, model expects %d (slice %zu, size %zu)",
-              ctx, overlong, expect_over, slice, size);
+              "%s: overlong=%d, model expects %d (content %zu, size %zu)",
+              ctx, overlong, expect_over, content, size);
         CHECK(has_nul == expect_nul,
               "%s: has_nul=%d, model expects %d", ctx, has_nul, expect_nul);
         if (size >= 2) {
@@ -591,13 +593,13 @@ static void run_readline(const char *data, size_t n, size_t size, const char *ct
                 CHECK(buf[size - 1] == '\0',
                       "%s: overlong line is not NUL-terminated", ctx);
             } else {
-                CHECK(memcmp(buf, data + pos, slice) == 0,
+                CHECK(memcmp(buf, data + pos, content) == 0,
                       "%s: stored line differs from input at offset %zu", ctx, pos);
-                CHECK(buf[slice] == '\0',
-                      "%s: line is not NUL-terminated after %zu bytes", ctx, slice);
+                CHECK(buf[content] == '\0',
+                      "%s: line is not NUL-terminated after %zu bytes", ctx, content);
             }
         }
-        pos += slice;
+        pos = end + (has_nl ? 1 : 0);
     }
     CHECK(pos == n, "%s: consumed %zu of %zu bytes", ctx, pos, n);
     fclose(f);
@@ -841,14 +843,17 @@ static void build_long_service(char *out, size_t cap, size_t total)
 static void verify_readline(void)
 {
     static const struct { const char *data; size_t len; size_t size; } cases[] = {
-        { "12345", 5, 8 },          /* short line, no newline            */
-        { "123456\n", 7, 8 },       /* exactly size-1 bytes incl. '\n'    */
-        { "1234567\n", 8, 8 },      /* exactly size bytes -> overlong    */
-        { "1234567", 7, 8 },        /* exactly size-1, no newline        */
-        { "12345678", 8, 8 },       /* size bytes, no newline            */
-        { "a\0b\nc\n", 6, 8 },      /* embedded NUL                      */
-        { "abcdefg\0xy\n", 11, 8 }, /* NUL in the drained tail           */
-        { "", 0, 2 },              /* empty input                       */
+        { "12345", 5, 8 },          /* short line, no newline                    */
+        { "123456\n", 7, 8 },       /* below the limit, LF not stored            */
+        { "1234567\n", 8, 8 },      /* exactly size-1 content + LF -> accepted   */
+        { "1234567", 7, 8 },        /* exactly size-1 content at EOF -> accepted */
+        { "12345678\n", 9, 8 },     /* size content + LF -> overlong             */
+        { "12345678", 8, 8 },       /* size content at EOF -> overlong           */
+        { "123456\r\n", 9, 8 },     /* CR counts as content: 8 -> overlong       */
+        { "123456\r\n", 8, 8 },     /* CRLF: 7 content bytes incl. CR accepted   */
+        { "a\0b\nc\n", 6, 8 },      /* embedded NUL                             */
+        { "abcdefg\0xy\n", 11, 8 }, /* NUL in the drained tail                  */
+        { "", 0, 2 },              /* empty input                              */
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
@@ -1048,18 +1053,19 @@ static void verify_config_contracts(void)
         reset_services();
     }
 
-    /* Exact read_line_checked boundary for init.conf. */
+    /* Exact read_line_checked boundary for init.conf: MAX_LINE-1 content
+       bytes are accepted, one more is rejected. */
     {
         char line[MAX_LINE * 2];
-        build_long_service(line, sizeof(line), MAX_LINE - 2);
+        build_long_service(line, sizeof(line), MAX_LINE - 1);
         size_t len = strlen(line);
-        CHECK(len == MAX_LINE - 2, "verify: builder length %zu", len);
+        CHECK(len == MAX_LINE - 1, "verify: builder length %zu", len);
         line[len++] = '\n';
         CHECK(parse_text(line, len) == 1,
               "verify: %zu-byte service line rejected", len);
         reset_services();
 
-        build_long_service(line, sizeof(line), MAX_LINE - 1);
+        build_long_service(line, sizeof(line), MAX_LINE);
         len = strlen(line);
         line[len++] = '\n';
         CHECK(parse_text(line, len) == 0,
