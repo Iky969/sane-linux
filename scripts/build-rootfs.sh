@@ -68,6 +68,12 @@ BB_URL=${BB_URL:-https://busybox.net/downloads/busybox-$BB_VERSION.tar.bz2}
 # invalid and must not fall back to that default.
 BB_SHA256=${BB_SHA256-b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314}
 die()  { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+# BB_VERSION is embedded in $BUILD_DIR/busybox-$BB_VERSION (removed with
+# rm -rf) and in the tarball/cache paths: a '/' or '..' escapes those dirs.
+case $BB_VERSION in
+	''|*/*|*..*)
+		die "BB_VERSION must be a plain version string without '/' or '..': '$BB_VERSION'" ;;
+esac
 # R1: BusyBox must come over https and its checksum is mandatory; an empty
 # BB_SHA256 used to silently skip verification.
 case "$BB_URL" in
