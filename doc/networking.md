@@ -156,12 +156,12 @@ restoration during reconnect without a duplicate `cmd_dns` hook.
 
 ## Testing
 
-`scripts/test-network.sh` (60 assertions) stubs `ip`, `udhcpc`, `curl`, and
+`scripts/test-network.sh` (101 assertions) stubs `ip`, `udhcpc`, `curl`, and
 `wpa_supplicant` through `PATH` and redirects all writable paths into a temp
 root, so no host network or host `/etc` is touched. It is wired into
 `make test`, `make test-network`, and CI.
 
-`scripts/test-network-fault.sh` (137 assertions) uses the same temporary-root
+`scripts/test-network-fault.sh` (153 assertions) uses the same temporary-root
 approach for fault injection, cleanup-after-write-failure, DHCP retry/backoff,
 bounded and delayed lease post-checks, nameserver validation (valid IPv4/IPv6
 accepted; hostnames, malformed and empty values rejected; writer output passes

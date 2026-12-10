@@ -23,13 +23,14 @@ Minimal Linux Distribution with ninit Init System
 *[English](README.md) | [Bahasa Indonesia](README.id.md)*
 
 **S.A.N.E** is a minimal Linux distribution built from scratch in this repository.
-At its core is `ninit`, a compact init system (PID 1) written in a single C file
-with zero dependencies beyond libc: it parses service configurations, spawns
-and supervises services, moves processes into cgroup v2 leaves, mounts
-filesystems declared in `/etc/fstab`, and orchestrates clean system shutdown.
+At its core is `ninit`, a compact init system (PID 1) written in C as a unity
+build (`ninit.c` plus the `ninit_*.c` modules) with zero dependencies beyond
+libc: it parses service configurations, spawns and supervises services, moves
+processes into cgroup v2 leaves, mounts filesystems declared in `/etc/fstab`,
+and orchestrates clean system shutdown.
 
 This repository contains the complete S.A.N.E Linux distribution:
-- **`ninit`**: A compact, static init system (PID 1) in [`ninit.c`](ninit.c) (±3100 lines) with cgroup v2 resource limits, fail-closed privilege drop (`:user=`/`:group=`), line-by-line `/run/initctl` IPC, stop grace escalation, and supervised emergency shell.
+- **`ninit`**: A compact, static init system (PID 1) in [`ninit.c`](ninit.c) and its `ninit_*.c` modules (~4200 lines) with cgroup v2 resource limits, fail-closed privilege drop (`:user=`/`:group=`), line-by-line `/run/initctl` IPC, stop grace escalation, and supervised emergency shell.
 - **`spm`**: S.A.N.E Package Manager ([`scripts/spm`](scripts/spm)), a POSIX `/bin/sh` package manager featuring atomic staging via `rename(2)` / anti-`ETXTBSY`, SHA-256 integrity verification against the checksum manifest bundled in the same archive (corruption detection, **not** signature verification — see [SECURITY.md](SECURITY.md)), power-cut journal recovery, and reverse dependency tracking.
 - **Distro & Image Builder**: Automated rootfs builder (`scripts/build-rootfs.sh`), GPT disk image generator (`scripts/make-image.sh`), and offline live installer (`scripts/sane-install.sh`) supporting dual Limine BIOS and UEFI GPT boots.
 
@@ -109,7 +110,7 @@ Unprivileged (5):
 - **[`scripts/test-network-fault.sh`](scripts/test-network-fault.sh)** — Network fault injection and recovery paths for the reconnect/TLS stack.
 - **[`scripts/test-reliability.sh`](scripts/test-reliability.sh)** — Phase C: snapshots, verified rollback, staged upgrades, crash-window recovery, backup and restore.
 
-Separately, **[`scripts/test-integration.sh`](scripts/test-integration.sh)** performs the cross-layer `fstab` ↔ kernel ↔ services check in one real QEMU boot (`make integration`), and `make test-lifecycle` drives the **9** QEMU lifecycle scenarios (`scripts/qemu_lifecycle.py`).
+Separately, **[`scripts/test-integration.sh`](scripts/test-integration.sh)** performs the cross-layer `fstab` ↔ kernel ↔ services check in one real QEMU boot (`make integration`), and `make test-lifecycle` drives the **10** QEMU lifecycle scenarios (`scripts/qemu_lifecycle.py`).
 
 Detailed outputs and test explanations are available in [doc/build-and-test.md](doc/build-and-test.md).
 
@@ -129,11 +130,11 @@ See [doc/distro-builder.md](doc/distro-builder.md) for architectural details, si
 
 ### Boot and Lifecycle Testing
 
-`make test-lifecycle` boots a persistent disk image in QEMU and drives the console through **9** lifecycle scenarios covering account setup, crash recovery, and fail-closed rescue: first boot with no default credentials, interrupted setup, reboot before setup completes, a rejected password followed by a successful retry, normal login, repeated reboots without repeating setup, recovery after a corrupted account configuration, reliability recovery across reboot, and `:on_fail=rescue` transitioning to PID 1's rescue shell.
+`make test-lifecycle` boots a persistent disk image in QEMU and drives the console through **10** lifecycle scenarios covering account setup, crash recovery, and fail-closed rescue: first boot with no default credentials, interrupted setup, reboot before setup completes, a rejected password followed by a successful retry, normal login, repeated reboots without repeating setup, recovery after a corrupted account configuration, reliability recovery across reboot, `:on_fail=rescue` transitioning to PID 1's rescue shell, and a first-boot console that never supplies input timing out into rescue instead of hanging.
 
 ```bash
 make image            # required once: builds distro/sane.img
-make test-lifecycle   # 9 QEMU scenarios; fails loudly under CI=true without prerequisites/image, skips (77) locally
+make test-lifecycle   # 10 QEMU scenarios; fails loudly under CI=true without prerequisites/image, skips (77) locally
 LIFECYCLE_LOGDIR=/tmp/my-logs make test-lifecycle
 ```
 
@@ -196,7 +197,7 @@ Full details (grammar, option tables, signals, and the 64-service limit) are doc
 ## Repository Structure
 
 ```
-ninit.c                       Complete init system (single C file)
+ninit.c + ninit_*.c           Init system sources (unity build: ninit.c includes the modules)
 Makefile                      make / make test / make lint / make clean
 scripts/smoke-test.sh         Automated PID 1 test in isolated chroot + unshare
 scripts/test-sigterm.sh       Verifies SIGTERM delivery to services (not SIGKILL)
@@ -212,7 +213,7 @@ scripts/test-network.sh       Tests Phase B networking (sane-net, DNS/DHCP, TLS)
 scripts/test-network-fault.sh Tests Phase B network fault injection & recovery
 scripts/test-reliability.sh   Tests Phase C snapshots, rollback, staged upgrades & recovery
 scripts/test-integration.sh   Cross-layer fstab <-> kernel <-> services test via real QEMU boot
-scripts/test-boot-lifecycle.sh Runs 9 QEMU lifecycle scenarios (via scripts/qemu_lifecycle.py)
+scripts/test-boot-lifecycle.sh Runs 10 QEMU lifecycle scenarios (via scripts/qemu_lifecycle.py)
 scripts/build-rootfs.sh       Assembles minimal distro rootfs (static BusyBox + ninit)
 scripts/run-qemu.sh           Boots rootfs in QEMU: serial console & milestone verification
 scripts/lint-log-patterns.py  Linter for log strings, assertions, and legacy markers
