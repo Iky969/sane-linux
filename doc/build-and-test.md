@@ -83,28 +83,30 @@ Boot recovery is fail-closed and accessible: `reliability:once`, `recovery:once`
 
 Measured at branch head with `export PATH=/usr/sbin:/sbin:$PATH`. Privileged
 suites use `sudo -n -E` and the strict `ninit-test` binary; the two package
-suites run from a fresh scratch copy because `test-build-package.sh` rebuilds
+suites run from an isolated checkout because `test-build-package.sh` rebuilds
 BusyBox inputs (never run it in the shared checkout).
 
 | Suite | Invocation | Measured result |
 |---|---|---|
 | Zombie reap (500) | `sudo -E BIN=./ninit-test sh scripts/test-zombie-reap-500.sh` | 11 `[ OK ]`, 0 `[FAIL]` (`zombies_at_1s=0`, `I2 PASS`) |
 | PID 1 smoke test | `sudo -E BIN=./ninit-test sh scripts/smoke-test.sh` | 7 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| SIGTERM propagation | `sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| Config / initctl | `sudo -E BIN=./ninit-test sh scripts/test-config.sh` | 219 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| SIGTERM propagation | `sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh` | 22 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Config / initctl | `sudo -E BIN=./ninit-test sh scripts/test-config.sh` | 262 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | QEMU report harness | `sh scripts/test-qemu-report.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Spawn failure paths | `sudo -E BIN=./ninit-test sh scripts/test-spawn-failure.sh` | 37 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Cgroup v2 limits | `sudo -E BIN=./ninit-test sh scripts/test-cgroup-limits.sh` | 91 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Respawn cleanup | `sudo -E BIN=./ninit-test sh scripts/test-respawn-cleanup.sh` | 15 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| Accounts (unprivileged) | `sh scripts/test-accounts.sh` | 299 passed, 0 failed *(prior baseline)* |
-| Accounts (root) | `sudo -n -E sh scripts/test-accounts.sh` | 301 passed, 0 failed *(prior baseline)* |
-| Reliability | `sh scripts/test-reliability.sh` | 772 passed, 0 failed *(prior baseline)* |
-| SPM | `bash scripts/test-spm.sh` | 36 passed, 0 failed *(prior baseline)* |
-| Build package | `bash scripts/test-build-package.sh` (scratch) | 13 passed, 0 failed *(prior baseline)* |
-| Build rootfs | `sh scripts/test-build-rootfs.sh` (scratch) | 25 passed, 0 failed *(prior baseline)* |
-| Networking | `sh scripts/test-network.sh` | 60 passed, 0 failed *(prior baseline)* |
-| Network faults | `sh scripts/test-network-fault.sh` | 137 passed, 0 failed *(prior baseline)* |
+| State machine | `sudo -E BIN=./ninit-test sh scripts/test-state-machine.sh` | 47 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Accounts (unprivileged) | `sh scripts/test-accounts.sh` | 438 passed, 0 failed |
+| Accounts (root) | `sudo -n -E sh scripts/test-accounts.sh` | 440 passed, 0 failed |
+| Reliability | `sh scripts/test-reliability.sh` | 815 passed, 0 failed |
+| SPM | `bash scripts/test-spm.sh` | 48 passed, 0 failed |
+| Build package | `bash scripts/test-build-package.sh` (isolated checkout) | 17 passed, 0 failed |
+| Build rootfs | `sh scripts/test-build-rootfs.sh` (isolated checkout) | 52 passed, 0 failed |
+| Networking | `sh scripts/test-network.sh` | 101 passed, 0 failed |
+| Network faults | `sh scripts/test-network-fault.sh` | 153 passed, 0 failed |
 
-CI runs the full 13-suite `make test` battery (running `test-accounts.sh` under `sudo -E` so root ownership checks execute). Rows marked *(prior baseline)* reflect pre-branch integration measurements.
+CI runs the full 13-suite `make test` battery (running `test-accounts.sh` under `sudo -E` so root ownership checks execute).
 
 ### 1. PID 1 Smoke Test (`scripts/smoke-test.sh`)
 
