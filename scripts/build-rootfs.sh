@@ -140,9 +140,12 @@ build_busybox_source() {
 
 	download "$BB_URL" "$tarball" || return 1
 	if [ -n "$BB_SHA256" ]; then
-		actual=$(sha256sum "$tarball" | cut -d' ' -f1)
-		[ "$actual" = "$BB_SHA256" ] || die "busybox checksum mismatch:
-  expected $BB_SHA256
+		# The validation above accepts A-F, but sha256sum always prints
+		# lowercase: compare normalized values.
+		expected_bb_sha=$(printf '%s' "$BB_SHA256" | tr 'A-F' 'a-f')
+		actual=$(sha256sum "$tarball" | cut -d' ' -f1 | tr 'A-F' 'a-f')
+		[ "$actual" = "$expected_bb_sha" ] || die "busybox checksum mismatch:
+  expected $expected_bb_sha
   got      $actual"
 		info "tarball checksum matches (sha256)"
 	else
