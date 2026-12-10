@@ -3,45 +3,74 @@
 #
 # Driver : tests/fuzz/fuzz_parse.c (includes ninit.c with main() renamed)
 # Targets (real code):
-#   - parse_config()        : /etc/init.conf parser (mode "config")
-#   - parse_mount_flags()   : /etc/fstab option classifier (mode "fstab")
-#   - initctl_parse_stream() : /run/initctl streaming line reader (mode "initctl")
-#   - deterministic LCG mutations through all three (mode "mutate")
+#   - parse_config()         : /etc/init.conf parser          (mode "config")
+#   - mount_fstab()          : /etc/fstab parser              (mode "fstab")
+#   - initctl_parse_next()   : /run/initctl line parser       (mode "initctl")
+#   - read_line_checked()    : shared config line reader      (mode "readline")
+#   - deterministic token and corpus mutations through all of them
+#                              ("mutate" / "mutate-file")
 #
-# mount_fstab() itself is NOT executed: it performs real mount(2)/mkdir(2)
-# syscalls on the host, which is unsafe for a fuzzer. Its pure parsing half
-# (parse_mount_flags) is fuzzed instead; the syscall glue is covered by the
-# chroot/unshare suites (test-cgroup-limits.sh, test-integration.sh).
+# mount_fstab() runs for real in the driver, but mount(2)/mkdir(2)/chmod(2)
+# are recording stubs there, so no host filesystem is touched. The syscall
+# glue is additionally covered by the chroot/unshare suites (test-cgroup-
+# limits.sh, test-integration.sh).
 #
 # Every generated input (0/1/1000 lines, raw hex bytes, no trailing newline,
-# empty/".." names, cyclic :requires=, stacked tags, odd fstab options,
-# multi-line initctl) must leave the driver exit code 0 with zero sanitizer
-# report. Exit 0 = PASS, 1 = FAIL, 77 = SKIP (sanitizer unsupported).
+# empty/".." names, cyclic :requires=, stacked tags, odd fstab options and
+# mountpoints, multi-line initctl, overlong lines, embedded NULs) must leave
+# the driver exit code 0 with zero sanitizer report. Exit 0 = PASS, 1 = FAIL,
+# 77 = SKIP (sanitizer unsupported).
 #
 # Usage:
 #   make fuzz              # or: sh ./scripts/fuzz-parsers.sh
 #
 # Environment:
 #   CC=gcc                 compiler (must support -fsanitize=address,undefined)
-#   MUT_SEED=12345         LCG seed for the mutation loop
-#   MUT_ITERS=2000         mutation iterations
+#   MUT_SEED=12345         LCG seed for the mutation loops
+#   MUT_ITERS=2000         token-mutation iterations
+#   MUT_START=0            first token-mutation iteration (for replay)
+#   CORPUS_ITERS=64        byte-mutation iterations per corpus seed
+#   CORPUS_DIR=...         seed corpus (default tests/fuzz/corpus)
+#   FUZZ_REPRO=...         where the driver saves the current mutation input
+#
+# Longer runs stay reproducible: raise MUT_ITERS/CORPUS_ITERS (optionally set
+# MUT_SEED) and a failure prints the exact seed/iteration to replay.
 
 set -eu
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DRIVER="$REPO_ROOT/tests/fuzz/fuzz_parse.c"
+CORPUS_DIR=${CORPUS_DIR:-$REPO_ROOT/tests/fuzz/corpus}
 CC=${CC:-gcc}
 MUT_SEED=${MUT_SEED:-12345}
 MUT_ITERS=${MUT_ITERS:-2000}
+MUT_START=${MUT_START:-0}
+CORPUS_ITERS=${CORPUS_ITERS:-64}
 
 [ -f "$DRIVER" ] || { echo "FAIL: fuzz driver not found at $DRIVER"; exit 1; }
 
-WORK=$(mktemp -d /tmp/ninit-fuzz.XXXXXX)
+# ninit refuses group/world-writable config files, so keep the ambient umask
+# from silently turning every generated input into an unparsed refused file.
+umask 022
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/ninit-fuzz.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT INT TERM
+
+OUT="$WORK/case.out"
+export FUZZ_REPRO="$WORK/repro"
 
 PASS=0; FAIL=0
 pass() { printf 'PASS: %s\n' "$1"; PASS=$((PASS + 1)); }
 fail() { printf 'FAIL: %s: %s\n' "$1" "$2"; FAIL=$((FAIL + 1)); }
+
+dump_repro() {
+    [ -f "$FUZZ_REPRO" ] || return 0
+    printf '    repro saved in %s\n' "$FUZZ_REPRO"
+    if [ -f "$FUZZ_REPRO.meta" ]; then
+        sed 's/^/    /' "$FUZZ_REPRO.meta"
+    fi
+    od -An -tx1 -v "$FUZZ_REPRO" | head -8 | sed 's/^/    hex:/'
+}
 
 # ---------------------------------------------------------------------------
 # 1. Build the driver with AddressSanitizer + UndefinedBehaviorSanitizer.
@@ -66,27 +95,51 @@ export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
 # ---------------------------------------------------------------------------
 # 2. Case runner: exit code 0 AND zero sanitizer report required
 # ---------------------------------------------------------------------------
+check_result() {
+    _cr_name=$1
+    _cr_rc=$2
+    _cr_out=$3
+    if [ "$_cr_rc" -ne 0 ]; then
+        fail "$_cr_name" "driver exit code $_cr_rc"
+        head -20 "$_cr_out" | sed 's/^/    | /'
+        dump_repro
+        return
+    fi
+    if grep -qE "AddressSanitizer|LeakSanitizer|runtime error:|SUMMARY: .*Sanitizer" "$_cr_out"; then
+        fail "$_cr_name" "sanitizer report detected"
+        grep -E "AddressSanitizer|LeakSanitizer|runtime error:|SUMMARY" "$_cr_out" |
+            head -10 | sed 's/^/    | /'
+        dump_repro
+        return
+    fi
+    pass "$_cr_name"
+}
+
 run_case() {
-    _mode=$1; _name=$2; _file=$3
-    _rc=0
-    _out=$("$WORK/fuzz_parse" "$_mode" "$_file" 2>&1) || _rc=$?
-    if [ "$_rc" -ne 0 ]; then
-        fail "$_name" "driver exit code $_rc"
-        printf '%s\n' "$_out" | sed 's/^/    | /' | head -20
-        return
-    fi
-    if printf '%s\n' "$_out" | grep -qE "AddressSanitizer|LeakSanitizer|runtime error:|SUMMARY: .*Sanitizer"; then
-        fail "$_name" "sanitizer report detected"
-        printf '%s\n' "$_out" | grep -E "AddressSanitizer|LeakSanitizer|runtime error:|SUMMARY" | head -10 | sed 's/^/    | /'
-        return
-    fi
-    pass "$_name"
+    _rc_mode=$1
+    _rc_name=$2
+    _rc_file=$3
+    _rc_rc=0
+    rm -f "$FUZZ_REPRO" "$FUZZ_REPRO.meta"
+    "$WORK/fuzz_parse" "$_rc_mode" "$_rc_file" >"$OUT" 2>&1 || _rc_rc=$?
+    check_result "$_rc_name" "$_rc_rc" "$OUT"
+}
+
+run_mutate() {
+    _rm_name=$1
+    shift
+    _rm_rc=0
+    rm -f "$FUZZ_REPRO" "$FUZZ_REPRO.meta"
+    "$WORK/fuzz_parse" "$@" >"$OUT" 2>&1 || _rm_rc=$?
+    check_result "$_rm_name" "$_rm_rc" "$OUT"
 }
 
 # ---------------------------------------------------------------------------
 # 3. Generated inputs
 # ---------------------------------------------------------------------------
 printf '== fuzz-parsers: ASan+UBSan parser harness ==\n'
+printf '   seed=%s token-iters=%s start=%s corpus-iters=%s\n' \
+    "$MUT_SEED" "$MUT_ITERS" "$MUT_START" "$CORPUS_ITERS"
 
 # ---- init.conf (parse_config) ----
 : > "$WORK/c_empty"
@@ -132,8 +185,8 @@ run_case config "config: unknown :key= & repeated option consistency" "$WORK/c_u
 run_case config "config: (uid_t)-1 / 4294967295 rejection" "$WORK/c_uidmax"
 run_case config "config: embedded NUL in overlong line" "$WORK/c_nul_long"
 
-# ---- /etc/fstab options (parse_mount_flags) ----
-printf '' > "$WORK/f_empty"
+# ---- /etc/fstab (mount_fstab with stubbed syscalls) ----
+: > "$WORK/f_empty"
 printf 'rw,ro,noatime,user,bind,noauto,x-foo\n' > "$WORK/f_mixed"
 printf 'defaults\n' > "$WORK/f_defaults"
 printf '!!!,@@@,###,with space,tab\there,=,,,\n' > "$WORK/f_garbage"
@@ -141,6 +194,9 @@ head -c 4096 /dev/zero | tr '\0' 'x' > "$WORK/f_long"; printf '\n' >> "$WORK/f_l
 printf 'remount,bind,rbind,user,exec,suid,dev,nouser,auto,_netdev,nofail\n' > "$WORK/f_flags"
 printf '\x00\x01\xff\n' > "$WORK/f_hex"
 printf '/mnt//spa\\040ce///\n' > "$WORK/f_slashes"
+printf 'proc /proc proc defaults 0 0\ntmpfs /mnt/x tmpfs size=1M\n' > "$WORK/f_lines"
+printf '/dev/x /mnt//spa\\040ce tmpfs defaults\n/dev/y /mnt/spa\\040ce tmpfs defaults\n' > "$WORK/f_dup"
+printf 'tmpfs /tmpfs noauto\ntmpfs /bind bind\ntmpfs /\n' > "$WORK/f_skip"
 
 run_case fstab "fstab: empty options" "$WORK/f_empty"
 run_case fstab "fstab: mixed flags + userspace + data" "$WORK/f_mixed"
@@ -150,8 +206,11 @@ run_case fstab "fstab: over-long option string" "$WORK/f_long"
 run_case fstab "fstab: bind/rbind/remount/user implications" "$WORK/f_flags"
 run_case fstab "fstab: raw hex bytes" "$WORK/f_hex"
 run_case fstab "fstab: double slashes & octal escape" "$WORK/f_slashes"
+run_case fstab "fstab: real entries" "$WORK/f_lines"
+run_case fstab "fstab: duplicate mountpoint via octal escape" "$WORK/f_dup"
+run_case fstab "fstab: noauto/bind skip and root guard" "$WORK/f_skip"
 
-# ---- /run/initctl (initctl_parse_stream) ----
+# ---- /run/initctl (initctl_parse_next) ----
 : > "$WORK/i_empty"
 printf 'poweroff\nreboot\n' > "$WORK/i_multi"
 printf '\n\npoweroff\n\nreboot\n\n' > "$WORK/i_blank"
@@ -179,20 +238,46 @@ run_case initctl "initctl: exact 1024-byte command line" "$WORK/i_exact1024"
 run_case initctl "initctl: buffered prefix + overflow line" "$WORK/i_prefix_overflow"
 run_case initctl "initctl: >16 commands in single read" "$WORK/i_25cmds"
 
+# ---- read_line_checked (shared config/fstab line reader) ----
+: > "$WORK/r_empty"
+printf 'abc' > "$WORK/r_nonewline"
+printf 'a\nb\n' > "$WORK/r_lines"
+{ head -c 1022 /dev/zero | tr '\0' 'a'; printf '\n'; } > "$WORK/r_exact1023"
+{ head -c 1023 /dev/zero | tr '\0' 'a'; printf '\n'; } > "$WORK/r_over1024"
+printf 'a\0b\nc\0\nd' > "$WORK/r_nul"
+
+run_case readline "readline: empty file" "$WORK/r_empty"
+run_case readline "readline: no trailing newline" "$WORK/r_nonewline"
+run_case readline "readline: two lines" "$WORK/r_lines"
+run_case readline "readline: exactly MAX_LINE-1 bytes incl. newline" "$WORK/r_exact1023"
+run_case readline "readline: MAX_LINE bytes incl. newline" "$WORK/r_over1024"
+run_case readline "readline: embedded NUL bytes" "$WORK/r_nul"
+
 run_case verify "verify: deterministic parser contracts (P1-1/P1-2/P2)" "dummy"
 
-# ---- deterministic mutation loop (all three parsers) ----
-_mut_rc=0
-_mut_out=$("$WORK/fuzz_parse" mutate "$MUT_SEED" "$MUT_ITERS" 2>&1) || _mut_rc=$?
-if [ "$_mut_rc" -ne 0 ]; then
-    fail "mutations" "driver exit code $_mut_rc"
-    printf '%s\n' "$_mut_out" | sed 's/^/    | /' | head -20
-elif printf '%s\n' "$_mut_out" | grep -qE "AddressSanitizer|LeakSanitizer|runtime error:|SUMMARY: .*Sanitizer"; then
-    fail "mutations" "sanitizer report detected"
-    printf '%s\n' "$_mut_out" | grep -E "AddressSanitizer|LeakSanitizer|runtime error:|SUMMARY" | head -10 | sed 's/^/    | /'
-else
-    pass "mutations: $MUT_ITERS deterministic iterations (seed $MUT_SEED)"
-fi
+# ---- deterministic token mutation loop (all parsers) ----
+run_mutate "mutations: $MUT_ITERS deterministic iterations (seed $MUT_SEED start $MUT_START)" \
+    mutate "$MUT_SEED" "$MUT_ITERS" "$MUT_START"
+
+# ---- deterministic seed corpus + byte-level corpus mutations ----
+run_corpus() {
+    _rp_mode=$1
+    [ -d "$CORPUS_DIR/$_rp_mode" ] || return 0
+    for _rp_seed in "$CORPUS_DIR/$_rp_mode"/*; do
+        [ -f "$_rp_seed" ] || continue
+        _rp_name=${_rp_seed##*/}
+        _rp_copy="$WORK/corpus-$_rp_mode-$_rp_name"
+        cp "$_rp_seed" "$_rp_copy"
+        chmod 0644 "$_rp_copy"
+        run_case "$_rp_mode" "corpus $_rp_mode: $_rp_name" "$_rp_copy"
+        run_mutate "corpus mutation: $_rp_mode/$_rp_name" \
+            mutate-file "$_rp_seed" "$MUT_SEED" "$CORPUS_ITERS"
+    done
+}
+run_corpus config
+run_corpus fstab
+run_corpus initctl
+run_corpus readline
 
 # ---------------------------------------------------------------------------
 # 4. Report

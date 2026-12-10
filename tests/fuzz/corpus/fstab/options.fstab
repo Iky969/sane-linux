@@ -1,0 +1,2 @@
+dev /mnt/all tmpfs ro,rw,noatime,relatime,strictatime,nodev,nosuid,noexec,exec,user,owner,group,noauto,_netdev,x-systemd.automount,comment=hi,size=1M,uid=0,bind,rbind,remount 0 0
+dev2 /mnt/flags tmpfs defaults,rw,async,atime,diratime,suid,dev,sync,dirsync,nodiratime,lazytime 0 0
