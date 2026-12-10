@@ -461,10 +461,10 @@ install_networking() {
 	[ -n "$kver" ] || kver="6.6.134-0-virt"
 
 	local mod_src=""
-	if [ -d "$REPO_ROOT/distro/cache/storage-modules/modules/$kver" ]; then
-		mod_src="$REPO_ROOT/distro/cache/storage-modules/modules/$kver"
-	elif [ -d "$REPO_ROOT/distro/cache/storage-modules" ]; then
-		mod_src="$REPO_ROOT/distro/cache/storage-modules"
+	if [ -d "$CACHE_DIR/storage-modules/modules/$kver" ]; then
+		mod_src="$CACHE_DIR/storage-modules/modules/$kver"
+	elif [ -d "$CACHE_DIR/storage-modules" ]; then
+		mod_src="$CACHE_DIR/storage-modules"
 	elif [ -d "$REPO_ROOT/packages/kernel/x/lib/modules" ]; then
 		mod_src="$REPO_ROOT/packages/kernel/x/lib/modules"
 	fi
