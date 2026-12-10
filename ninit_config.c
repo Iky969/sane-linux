@@ -84,12 +84,20 @@ static int validate_memory_max(const char *s)
     size_t len = strlen(s);
     size_t num_len = len;
     char last = s[len - 1];
+    unsigned long long unit = 1;
 
-    if (last == 'k' || last == 'K' ||
-        last == 'm' || last == 'M' ||
-        last == 'g' || last == 'G') {
+    if (last == 'k' || last == 'K') {
         if (len < 2) return 0;
         num_len = len - 1;
+        unit = 1024ULL;
+    } else if (last == 'm' || last == 'M') {
+        if (len < 2) return 0;
+        num_len = len - 1;
+        unit = 1024ULL * 1024;
+    } else if (last == 'g' || last == 'G') {
+        if (len < 2) return 0;
+        num_len = len - 1;
+        unit = 1024ULL * 1024 * 1024;
     }
 
     for (size_t i = 0; i < num_len; i++) {
@@ -99,6 +107,11 @@ static int validate_memory_max(const char *s)
     errno = 0;
     unsigned long long val = strtoull(s, NULL, 10);
     if (errno == ERANGE || val == 0) return 0;
+    /* The unit is applied by the kernel (memparse shifts left) without an
+       overflow check, so a value that fits in u64 but overflows after
+       scaling would wrap silently: e.g. 2^54 K == 2^64 -> 0, i.e.
+       memory.max=0, OOM-killing every process in the leaf. Reject instead. */
+    if (val > ~0ULL / unit) return 0;
 
     return 1;
 }
