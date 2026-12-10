@@ -111,7 +111,7 @@ ok()  { printf '  [ OK ]   %s\n' "$1"; }
 bad() { printf '  [FAIL] %s\n' "$1"; fail_count=$((fail_count + 1)); }
 # check_in <label> <file> <pattern> — same argument order as the repo harness.
 check_in()  { if grep -q "$3" "$2"; then ok "$1"; else bad "$1"; fi; }
-absent_in() { if grep -q "$3" "$2"; then bad "$1"; else ok "$1"; fi; }
+absent_in() { if [ ! -s "$2" ]; then bad "$1 (no evidence: '$2' missing or empty)"; elif grep -q "$3" "$2"; then bad "$1"; else ok "$1"; fi; }
 
 new_root() {
 	d=$(mktemp -d /tmp/ninit-verify.XXXXXX)
