@@ -463,8 +463,30 @@ log "Step 1/6: Partitioning $TARGET with GUID Partition Table (GPT)..."
 # Root Partition (ext4, 8300, remainder of disk)
 "$SGDISK_BIN" -n 2:0:0 -t 2:8300 -c 2:sane_root -u "2:$PARTUUID" "$TARGET" >/dev/null
 
-# Re-read partition table and wait for device nodes
-blockdev --rereadpt "$TARGET" 2>/dev/null || partprobe "$TARGET" 2>/dev/null || true
+# Re-read partition table and wait for device nodes. Formatting with a stale
+# kernel view would write the filesystems to the previous partition layout, so
+# a failed refresh is fatal instead of being ignored.
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 2>/dev/null || true
+fi
+_try=0
+_reread_ok=0
+while [ "$_try" -lt 5 ]; do
+    if blockdev --rereadpt "$TARGET" 2>/dev/null; then
+        _reread_ok=1
+        break
+    fi
+    if command -v partprobe >/dev/null 2>&1 && partprobe "$TARGET" 2>/dev/null; then
+        _reread_ok=1
+        break
+    fi
+    sleep 0.2
+    _try=$((_try + 1))
+done
+[ "$_reread_ok" -eq 1 ] || die "Failed to re-read the partition table on $TARGET after repartitioning"
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 2>/dev/null || true
+fi
 COUNT=0
 while [ $COUNT -lt 50 ]; do
     if [ -b "$PART1" ] && [ -b "$PART2" ]; then
