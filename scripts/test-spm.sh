@@ -4087,6 +4087,58 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Regression: query must strip --root only on a real path boundary and must
+# treat a root containing glob characters literally (SC2295).
+# -----------------------------------------------------------------------------
+test_query_root_prefix_normalization() {
+    local tdir="$TEST_TMP/query_root_prefix"
+    local root="$tdir/root"
+    local root2="$tdir/root2"
+    local glob_root="$tdir/x*"
+    local pkg="$tdir/pkg-query-1.0.0-1-x86_64.spm.tar.xz"
+    mkdir -p "$root" "$root2" "$glob_root"
+
+    python_pkg_helper create_valid "$pkg" "pkg-query" "1.0.0" "false" \
+        "Query root normalization" "usr/bin/query-tool:echo query"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Query-root" "install into plain root failed"; return; }
+    "$SPM_BIN" init --root "$glob_root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$glob_root" >/dev/null 2>&1 \
+        || { test_fail "Query-root" "install into glob root failed"; return; }
+
+    # A sibling root that merely shares the string prefix must not be stripped.
+    local out rc=0
+    out="$("$SPM_BIN" query "$root2/usr/bin/query-tool" --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Query-root" "query for a path outside --root unexpectedly succeeded: $out"
+        return
+    fi
+    case "$out" in
+        *"/2/usr/bin/query-tool"*)
+            test_fail "Query-root" "sibling root prefix was stripped as if inside --root: $out"
+            return
+            ;;
+        *"$root2/usr/bin/query-tool"*) ;;
+        *)
+            test_fail "Query-root" "error did not report the full queried path: $out"
+            return
+            ;;
+    esac
+
+    # A root containing '*' must be matched literally, not as a glob.
+    rc=0
+    out="$("$SPM_BIN" query "$glob_root/usr/bin/query-tool" --root "$glob_root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -q "pkg-query"; then
+        test_fail "Query-root" "query under a glob-character root failed (rc=$rc): $out"
+        return
+    fi
+
+    test_pass "Query-root: --root stripped only on a path boundary and matched literally"
+}
+
+# -----------------------------------------------------------------------------
 # Regression: the /run/initctl ban must not be bypassed by non-canonical
 # spellings such as /run//initctl, /run/./initctl or run/initctl.
 # -----------------------------------------------------------------------------
@@ -4244,6 +4296,7 @@ main() {
     test_journal_sigkill_and_signal_safety
     test_mv_ft_and_leaf_conflict
     test_cross_seam_compat_and_deps
+    test_query_root_prefix_normalization
     test_snippet_ipc_path_bypass
     test_rollback_glob_root_restore
 

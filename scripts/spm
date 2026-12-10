@@ -1306,11 +1306,13 @@ cmd_query() {
     [ $# -ge 1 ] || die "Missing file path for 'query' subcommand"
     local query_path="$1"
 
-    # Normalize queried path
+    # Normalize queried path: strip the target root only on a real path
+    # boundary (not a mere string prefix), quoting it so a root containing
+    # glob characters is matched literally.
     if [ -n "$TARGET_ROOT" ]; then
         case "$query_path" in
-            "$TARGET_ROOT"*)
-                query_path="${query_path#$TARGET_ROOT}"
+            "$TARGET_ROOT"/*)
+                query_path="${query_path#"$TARGET_ROOT"}"
                 ;;
         esac
     fi
