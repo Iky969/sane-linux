@@ -16,6 +16,26 @@ make            # -> ./ninit (hardening flags from scripts/ninit-cflags.sh)
 - On distributions without a fortify-capable static libc (e.g. Alpine's `musl-gcc`): the hardening probe fails clearly instead of silently dropping `-D_FORTIFY_SOURCE`; use a glibc toolchain for ninit.
 - `make clean` removes `./ninit`. Build artifacts are ignored by `.gitignore`.
 
+## Static PIE (experimental, opt-in)
+
+`make static-pie` builds `./ninit-static-pie` with `-static-pie -fPIE`. The
+default `make` and `make ninit-test` are unchanged and keep plain `-static`.
+
+- The target probes the toolchain first (`scripts/ninit-cflags.sh
+  --check-static-pie`). An unsupported toolchain fails with a clear message; it
+  never falls back silently to `-static`.
+- A static PIE has a `DYNAMIC` segment (self-relocation) and `DF_1_PIE`, but
+  no `PT_INTERP` and no `DT_NEEDED` entry. `packages/ninit/build.sh` and
+  `scripts/build-package.sh` accept exactly that shape and still reject an
+  ordinary dynamic ELF (`INTERP` or `NEEDED`).
+- Compatibility actually tested with gcc 14.2 / glibc 2.41: the target builds,
+  `readelf` shows `DYNAMIC` + `FLAGS_1: PIE` with no `INTERP`/`NEEDED`, and a
+  QEMU boot of the distro rootfs with `/sbin/init` = `ninit-static-pie` passes
+  every console check (`main loop ready` in about 4 s under TCG). `musl-gcc`
+  1.2.5 links a static PIE, but the hardening probe rejects it because musl
+  accepts `-D_FORTIFY_SOURCE=2` without implementing it (same policy as the
+  default build).
+
 ## Building the Distro Rootfs
 
 Root build leaves the rootfs root-owned so doas stays 4755 and identity files stay root-owned; only the initramfs.cpio.gz and vmlinuz* output artifacts are handed back to SUDO_USER. Non-root builds finish with an explicit ownership warning (rootfs files stay builder-owned, setuid doas is not effective) and are not deployable until rebuilt as root; clean-distro management of distro/ may need sudo.

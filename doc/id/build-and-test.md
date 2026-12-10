@@ -16,6 +16,27 @@ make            # -> ./ninit  (flag hardening dari scripts/ninit-cflags.sh)
 - Pada distro tanpa libc statis yang mendukung fortify (mis. `musl-gcc` di Alpine): probe hardening gagal dengan jelas alih-alih diam-diam membuang `-D_FORTIFY_SOURCE`; gunakan toolchain glibc untuk ninit.
 - `make clean` menghapus `./ninit`. Biner hasil build diabaikan `.gitignore`.
 
+## Static PIE (eksperimental, opt-in)
+
+`make static-pie` membangun `./ninit-static-pie` dengan `-static-pie -fPIE`.
+`make` dan `make ninit-test` default tidak berubah dan tetap memakai `-static`
+biasa.
+
+- Target mem-probe toolchain terlebih dahulu (`scripts/ninit-cflags.sh
+  --check-static-pie`). Toolchain yang tidak mendukung gagal dengan pesan
+  jelas; tidak pernah diam-diam kembali ke `-static`.
+- Static PIE memiliki segmen `DYNAMIC` (relokasi mandiri) dan `DF_1_PIE`,
+  tetapi tidak memiliki `PT_INTERP` maupun entri `DT_NEEDED`.
+  `packages/ninit/build.sh` dan `scripts/build-package.sh` menerima tepat
+  bentuk itu dan tetap menolak ELF dinamis biasa (`INTERP` atau `NEEDED`).
+- Kompatibilitas yang benar-benar diuji dengan gcc 14.2 / glibc 2.41: target
+  berhasil dibangun, `readelf` menunjukkan `DYNAMIC` + `FLAGS_1: PIE` tanpa
+  `INTERP`/`NEEDED`, dan boot QEMU rootfs distro dengan `/sbin/init` =
+  `ninit-static-pie` lolos semua pemeriksaan konsol (`main loop ready` sekitar
+  4 detik di TCG). `musl-gcc` 1.2.5 berhasil menautkan static PIE, tetapi probe
+  hardening menolaknya karena musl menerima `-D_FORTIFY_SOURCE=2` tanpa
+  mengimplementasikannya (kebijakan yang sama dengan build default).
+
 ## Uji otomatis
 
 ```bash

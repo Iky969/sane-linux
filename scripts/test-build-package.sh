@@ -688,6 +688,78 @@ EOF
     test_pass "BusyBox static ELF verification, applet symlinks, and dynamic binary rejection (fail-closed)"
 }
 
+# -----------------------------------------------------------------------------
+# Test 12: ninit ELF verification accepts static-PIE, rejects ordinary dynamic
+# -----------------------------------------------------------------------------
+test_ninit_static_pie_elf() {
+    local tdir="$TEST_TMP/ninit_elf_test"
+    local odir="$tdir/out"
+    mkdir -p "$tdir" "$odir"
+
+    if [ ! -x "$REPO_ROOT/packages/ninit/build.sh" ]; then
+        test_fail "ninit ELF verification" "packages/ninit/build.sh not found or not executable"
+        return
+    fi
+
+    setup_scratch_repo "$tdir/repo" "ninit"
+    local ninit_script="$tdir/repo/packages/ninit/build.sh"
+
+    printf 'int main(void) { return 0; }\n' > "$tdir/probe.c"
+
+    # Case A: ordinary dynamic executable (PT_INTERP) must stay rejected.
+    gcc "$tdir/probe.c" -o "$tdir/dynamic"
+    cp "$tdir/dynamic" "$tdir/repo/ninit"
+    if "$ninit_script" "$odir" >/dev/null 2>&1; then
+        test_fail "ninit ELF verification" "ninit builder accepted an ordinary dynamic binary"
+        return
+    fi
+
+    # Case B: a shared object with DT_NEEDED but no PT_INTERP. The INTERP
+    # check passes, so only the NEEDED check can reject it: this proves the
+    # static-PIE allowance does not also accept a dynamic binary.
+    cat > "$tdir/needed.c" <<'EOF'
+#include <stdio.h>
+int main(void) { puts("needed"); return 0; }
+EOF
+    gcc -shared -fPIC "$tdir/needed.c" -o "$tdir/shared-needed.so"
+    cp "$tdir/shared-needed.so" "$tdir/repo/ninit"
+    if "$ninit_script" "$odir" >/dev/null 2>&1; then
+        test_fail "ninit ELF verification" "ninit builder accepted a DYNAMIC binary with DT_NEEDED"
+        return
+    fi
+
+    # Case C: a shared object without DT_NEEDED is still not a static PIE
+    # (no DF_1_PIE flag), so it must be rejected as well.
+    gcc -shared -fPIC "$tdir/probe.c" -o "$tdir/shared.so"
+    cp "$tdir/shared.so" "$tdir/repo/ninit"
+    if "$ninit_script" "$odir" >/dev/null 2>&1; then
+        test_fail "ninit ELF verification" "ninit builder accepted a non-PIE DYNAMIC binary"
+        return
+    fi
+
+    # Case D: a plain static executable is still accepted.
+    gcc -static "$tdir/probe.c" -o "$tdir/static"
+    cp "$tdir/static" "$tdir/repo/ninit"
+    if ! "$ninit_script" "$odir" >/dev/null 2>&1; then
+        test_fail "ninit ELF verification" "ninit builder rejected a plain static binary"
+        return
+    fi
+
+    # Case E: static PIE (DYNAMIC segment, DF_1_PIE, no INTERP, no NEEDED)
+    # must be accepted instead of being mistaken for an ordinary dynamic binary.
+    if gcc -static-pie -fPIE "$tdir/probe.c" -o "$tdir/static-pie" 2>/dev/null; then
+        cp "$tdir/static-pie" "$tdir/repo/ninit"
+        if ! "$ninit_script" "$odir" >/dev/null 2>&1; then
+            test_fail "ninit ELF verification" "ninit builder rejected a static-PIE binary"
+            return
+        fi
+    else
+        printf '[SKIP] static-PIE fixture (toolchain does not support -static-pie)\n'
+    fi
+
+    test_pass "ninit ELF verification: static-PIE accepted, dynamic/NEEDED/non-PIE rejected"
+}
+
 test_disk_tools_static_elf() {
     local tdir="$TEST_TMP/disk_tools_elf_test"
     local odir="$tdir/out"
@@ -1069,6 +1141,7 @@ main() {
     test_gzip_compression
     test_recipe_build
     test_busybox_static_elf
+    test_ninit_static_pie_elf
     test_disk_tools_static_elf
     test_shared_validator_agreement
     test_0600_and_xz_determinism

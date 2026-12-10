@@ -28,28 +28,50 @@ chmod 0755 "$PKG_DIR/x/sbin/poweroff" "$PKG_DIR/x/sbin/reboot" "$PKG_DIR/x/sbin/
 [ -f "$PKG_DIR/x/usr/bin/sane-net" ] && chmod 0755 "$PKG_DIR/x/usr/bin/sane-net"
 chmod 0644 "$PKG_DIR/x/usr/share/ninit/services/getty.service"
 
-# Verify static ELF without INTERP or DYNAMIC
+# Verify the init ELF is static or static-PIE.
+# - PT_INTERP is always rejected: an ordinary dynamic executable needs it.
+# - PT_DYNAMIC is accepted only for a static PIE: DF_1_PIE set and no
+#   DT_NEEDED entries. A dynamic binary stripped of its interpreter still
+#   declares its shared libraries through DT_NEEDED, and a plain shared
+#   object has no DF_1_PIE, so both stay rejected.
+init_bin="$PKG_DIR/x/sbin/init"
 command -v readelf >/dev/null 2>&1 || {
     printf 'ERROR: readelf is required for static ELF verification\n' >&2
     exit 1
 }
-readelf -h "$PKG_DIR/x/sbin/init" >/dev/null 2>&1 || {
-    printf 'ERROR: %s is not a valid ELF binary\n' "$PKG_DIR/x/sbin/init" >&2
+readelf -h "$init_bin" >/dev/null 2>&1 || {
+    printf 'ERROR: %s is not a valid ELF binary\n' "$init_bin" >&2
     exit 1
 }
 # Capture program headers once and check readelf's exit status explicitly: a
 # failed inspection must not read as "no INTERP/DYNAMIC found" (fail closed).
-if ! init_phdr=$(readelf -lW "$PKG_DIR/x/sbin/init" 2>/dev/null); then
-    printf 'ERROR: readelf failed to inspect %s\n' "$PKG_DIR/x/sbin/init" >&2
+if ! init_phdr=$(readelf -lW "$init_bin" 2>/dev/null); then
+    printf 'ERROR: readelf failed to inspect %s\n' "$init_bin" >&2
     exit 1
 fi
 if printf '%s\n' "$init_phdr" | grep -E -q '(^|[[:space:]])INTERP([[:space:]]|$)|PT_INTERP'; then
-    printf 'ERROR: %s contains dynamic INTERP segment (must be statically linked)\n' "$PKG_DIR/x/sbin/init" >&2
+    printf 'ERROR: %s contains dynamic INTERP segment (must be statically linked)\n' "$init_bin" >&2
     exit 1
 fi
 if printf '%s\n' "$init_phdr" | grep -E -q '[[:space:]]DYNAMIC[[:space:]]'; then
-    printf 'ERROR: %s contains DYNAMIC segment (must be statically linked)\n' "$PKG_DIR/x/sbin/init" >&2
-    exit 1
+    # Static PIE keeps DYNAMIC for self-relocation. Inspect the dynamic
+    # section and fail closed if readelf cannot: a DT_NEEDED entry means an
+    # ordinary dynamic dependency, not a static PIE.
+    if ! init_dyn=$(readelf -dW "$init_bin" 2>/dev/null); then
+        printf 'ERROR: readelf -d failed to inspect %s\n' "$init_bin" >&2
+        exit 1
+    fi
+    if printf '%s\n' "$init_dyn" | grep -F -q '(NEEDED)'; then
+        printf 'ERROR: %s has DT_NEEDED entries (dynamic dependencies; must be static or static-PIE)\n' "$init_bin" >&2
+        exit 1
+    fi
+    # DF_1_PIE is the marker that separates a static PIE from another ET_DYN
+    # payload (e.g. a shared object). glibc and musl static-PIE both set it.
+    if ! printf '%s\n' "$init_dyn" | grep -E -q '\(FLAGS_1\).*PIE'; then
+        printf 'ERROR: %s has a DYNAMIC segment but no DF_1_PIE (not a static PIE)\n' "$init_bin" >&2
+        exit 1
+    fi
+    printf '==> %s is a static-PIE ELF (DYNAMIC without INTERP/NEEDED)\n' "$init_bin"
 fi
 
 "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR" --base
