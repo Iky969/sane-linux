@@ -397,9 +397,17 @@ write_manifest() {
 	# names with a leading backslash, which valid_rel_path rejects -- such
 	# a manifest could never verify, so refuse the snapshot here (fail
 	# closed, staging removed) instead of writing a permanently dead one.
+	# Only the snapshot's own root manifest is excluded: a nested file that
+	# happens to be named manifest.sha256 is captured and restored like any
+	# other file. A failing find/sort/sha256sum (unreadable file, disk full)
+	# must abort the snapshot: a truncated manifest still passes sha256sum -c
+	# for the entries it kept, so installing it would silently lose state.
 	dir=$1
-	(cd "$dir" && find . -type f ! -name manifest.sha256 -print0 | \
-		LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$dir/manifest.sha256"
+	if ! (cd "$dir" && find . -type f ! -path ./manifest.sha256 -print0 | \
+		LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$dir/manifest.sha256"; then
+		rm -rf -- "$dir"
+		die "cannot write manifest"
+	fi
 	while IFS= read -r wm_line; do
 		[ -n "$wm_line" ] || continue
 		case "$wm_line" in
@@ -512,6 +520,12 @@ do_snapshot() {
 
 check_snapshot() {
 	tag=$1
+	# Every producer validates tags (do_snapshot), but verify/rollback take a
+	# tag straight from the command line and recover from the journal: an
+	# unvalidated tag such as '../x' would select an arbitrary directory as
+	# the restore source. Enforce the same grammar here, at the single point
+	# every snapshot consumer goes through.
+	valid_tag "$tag" || die "invalid snapshot tag: $tag"
 	dir="$SNAPS/$tag"
 	[ -d "$dir" ] || die "no such snapshot: $tag"
 	validate_manifest "$dir"
@@ -1090,7 +1104,13 @@ cmd_restore() {
 	[ -d "$rt_snaps" ] || die "archive has no reliability snapshots"
 	# Post-extract tree verification after lock* strip: reject any non-regular/
 	# non-dir/non-symlink entries, setuid/setgid bits, or hardlinked regular files.
-	rt_bad_tree=$(find "$rt_tmp" \( ! -type d ! -type f ! -type l \) -o -perm /6000 -o \( -type f -links +1 \) -print)
+	# The whole alternative is parenthesized before -print: find applies -print
+	# only to the expression term it is attached to, so without the outer
+	# grouping the setuid and special-entry checks would never print (the
+	# default -print is suppressed by the explicit one).
+	rt_bad_tree=$(find "$rt_tmp" \
+		\( \( ! -type d ! -type f ! -type l \) -o -perm /6000 -o \( -type f -links +1 \) \) \
+		-print)
 	[ -z "$rt_bad_tree" ] || die "unsafe extracted entry in archive"
 	# Reject absolute targets and symlink chains that leave the staging root
 	# before anything is installed.
@@ -1112,7 +1132,7 @@ cmd_restore() {
 		validate_manifest "$rt_dir" || die "invalid archive manifest"
 		(cd "$rt_dir" && sha256sum -c manifest.sha256 >/dev/null 2>&1) || \
 			die "archive manifest verification failed"
-		(cd "$rt_dir" && find . -type f ! -name manifest.sha256 -print0 | \
+		(cd "$rt_dir" && find . -type f ! -path ./manifest.sha256 -print0 | \
 			LC_ALL=C sort -z | tr '\0' '\n' | sed 's|^\./||') > "$rt_tmp/actual.files"
 		sed -n 's/^[^ ]*  //p' "$rt_dir/manifest.sha256" | sed 's|^\./||' | \
 			LC_ALL=C sort > "$rt_tmp/listed.files"

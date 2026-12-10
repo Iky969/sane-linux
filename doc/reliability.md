@@ -77,8 +77,11 @@ fail-closed with a clear error, removes its staging directory, and leaves
 existing state untouched. Legal-but-unusual names (for example spaces) still
 roundtrip through snapshot, verify and rollback.
 
-`verify TAG` re-checks every manifest entry before a snapshot is used. A
-corrupt or incomplete snapshot is never applied — `rollback`, `upgrade` and
+`verify TAG` re-checks every manifest entry before a snapshot is used. The
+tag must satisfy the snapshot tag grammar above: `verify`, `rollback` and
+journal-driven recovery all reject an invalid tag (for example `../x`)
+instead of treating an arbitrary directory as a snapshot. A corrupt or
+incomplete snapshot is never applied — `rollback`, `upgrade` and
 upgrade recovery through `recover` all call this check first (fail-closed).
 Manifest paths are validated
 before hashing or applying: absolute paths and any `..` component are rejected.
