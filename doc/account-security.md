@@ -125,6 +125,9 @@ test roots.
 Rules enforced by `add-user`:
 
 - Names match `^[a-z_][a-z0-9_-]*$`; `root` is reserved.
+- A name that still has a shadow entry (an orphan left by a partial
+  delete) is refused instead of appending a second one; run `recover` to
+  repair the identity files first.
 - UID is numeric, in `1000..65534`, and unique. Without an explicit UID, the
   smallest free id in `1000..65534` is allocated (first-free scan: gaps below
   the maximum are reused, and a high-uid import such as `nobody` at 65534
@@ -154,13 +157,19 @@ repairs the identity files **per file, merging instead of rewriting**:
 - `doas.conf`: content that passes the policy scan (no `nopass` grant and an
   effective `permit ... :wheel` rule, both bounded by the first `cmd`/`as`
   token) is **preserved**; only the mode (`0600`) and owner (`root:root` when
-  run as root) are repaired. Missing or policy-violating content is replaced
-  with the baseline `permit persist :wheel`.
+  run as root) are repaired. Syntactically valid content with no `nopass` and
+  no `deny` rule but no effective unrestricted `:wheel` grant is kept as-is
+  and the baseline `permit persist :wheel` rule is appended (so a restricted
+  custom rule is not lost). Missing, syntactically invalid or policy-violating
+  content is replaced with the baseline `permit persist :wheel`.
 - `passwd` / `group`: structurally sound files are **merged** — every
   non-baseline line and membership is preserved, and the baseline entries
   (`root`, `sane`; groups `root`, `wheel`, `sane`) are ensured: fixed in
   place when present, appended when missing, and `wheel` always contains
-  `root` and `sane`. Structural corruption (non-numeric uid/gid, duplicate
+  `root` and `sane`. A non-baseline `passwd` line whose password field is
+  neither the `x` shadow placeholder nor a lock marker (`*`, `!...`) has that
+  field normalized to `x`: `/etc/passwd` is world-readable and `/etc/shadow`
+  is the only password store. Structural corruption (non-numeric uid/gid, duplicate
   ids, a second uid 0, or a non-baseline line occupying a baseline id)
   rebuilds that file from the baseline template and re-appends the
   non-baseline lines that are themselves valid and conflict-free (numeric
