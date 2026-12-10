@@ -55,7 +55,7 @@ scripts/test-network.sh       Tests Phase B networking (sane-net, DNS/DHCP, TLS)
 scripts/test-network-fault.sh Tests Phase B network fault injection & recovery
 scripts/test-reliability.sh   Tests Phase C snapshots, rollback, staged upgrades & recovery
 scripts/test-integration.sh   Cross-layer fstab <-> kernel <-> services test via real QEMU boot
-scripts/test-boot-lifecycle.sh Runs QEMU lifecycle scenarios 1-9 (via scripts/qemu_lifecycle.py)
+scripts/test-boot-lifecycle.sh Runs QEMU lifecycle scenarios 1-10 (via scripts/qemu_lifecycle.py)
 scripts/build-rootfs.sh       Assembles minimal distro rootfs (static BusyBox + ninit)
 scripts/run-qemu.sh           Boots rootfs in QEMU: serial console & milestone verification
 scripts/build-package.sh      Deterministic package builder CLI for .spm.tar.xz containers
