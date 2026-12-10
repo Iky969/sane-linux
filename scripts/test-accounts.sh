@@ -1709,5 +1709,41 @@ expect_ok "add-user succeeds after recover" \
 check "re-added alice has exactly one locked shadow entry" sh -c \
 	"[ \$(grep -c '^alice:' '$T/etc/shadow') -eq 1 ] && grep -q '^alice:!:19700:' '$T/etc/shadow'"
 
+printf '\n--- active passwd password fields (M12) ---\n'
+# /etc/passwd is 0644: a hash there is exposed and bypasses the shadow
+# checks, and an empty field can mean passwordless login. validate must
+# reject both and recover must normalize them to 'x'.
+base
+printf 'evil::1005:1005:evil:/home/evil:/bin/sh\n' >> "$T/etc/passwd"
+expect_fail_msg "validate rejects an empty passwd password field" "active password field" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+expect_ok "recover normalizes the empty passwd field" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "empty passwd field is normalized to 'x'" \
+	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
+expect_ok "validate passes after empty-field normalization" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
+base
+printf 'evil:$6$abc$xyz:1005:1005:evil:/home/evil:/bin/sh\n' >> "$T/etc/passwd"
+expect_fail_msg "validate rejects a crypt hash in passwd" "active password field" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+expect_ok "recover normalizes the passwd hash" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "passwd hash is replaced by 'x'" \
+	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
+expect_ok "validate passes after hash normalization" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
+# The rebuild path (structural corruption) must not reintroduce the field.
+base
+printf 'evil::1005:1005:evil:/home/evil:/bin/sh\ngarbage\n' >> "$T/etc/passwd"
+expect_ok "recover rebuilds passwd with an active field present" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "rebuild normalizes the active field to 'x'" \
+	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
+expect_ok "validate passes after the rebuild normalization" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
 printf '\nPhase A account tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
