@@ -1,0 +1,7 @@
+# typical boot table
+proc       /proc      proc     defaults                    0 0
+sysfs      /sys       sysfs    defaults                    0 0
+devtmpfs   /dev       devtmpfs mode=0755,nosuid             0 0
+tmpfs      /tmp       tmpfs    size=64m,mode=1777           0 0
+tmpfs      /data      tmpfs    defaults,size=32m,uid=1000  0 0
+/dev/sda1  /          ext4     noatime,errors=remount-ro    0 1
