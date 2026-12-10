@@ -4087,6 +4087,72 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Regression: rollback backup restore must quote the journal path when
+# stripping it (SC2295); a --root containing a bracket expression used to
+# leave the restored file at a bogus nested path.
+# -----------------------------------------------------------------------------
+test_rollback_glob_root_restore() {
+    local tdir="$TEST_TMP/rollback_glob_root"
+    local root="$tdir/ro[xy]ot"
+    local bin="$tdir/bin"
+    mkdir -p "$root" "$bin"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Rollback-glob" "init failed"; return; }
+
+    python_pkg_helper create_valid "$tdir/v1.spm.tar.xz" "glob-test" "1.0.0" "false" \
+        "Glob root v1" "usr/bin/tool:v1-content"
+    "$SPM_BIN" install "$tdir/v1.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Rollback-glob" "initial install failed"; return; }
+
+    python_pkg_helper create_valid "$tdir/v2.spm.tar.xz" "glob-test" "2.0.0" "false" \
+        "Glob root v2" "usr/bin/tool:v2-content"
+
+    local real_mv
+    real_mv="$(command -v mv)"
+    cat > "$bin/mv" <<'SHIM'
+#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+    "$SPM_ROOT"/var/lib/spm/staging/*) target=0 ;;
+    "$SPM_ROOT"/*) target=1 ;;
+    *) target=0 ;;
+esac
+marker="${SPM_FAIL_MARKER:-}"
+if [ "$target" = 1 ] && [ -n "$marker" ] && [ ! -f "$marker.done" ]; then
+    touch "$marker.done"
+    echo "injected mv failure" >&2
+    exit 1
+fi
+exec "$SPM_REAL_MV" "$@"
+SHIM
+    chmod +x "$bin/mv"
+
+    if PATH="$bin:$PATH" SPM_ROOT="$root" SPM_REAL_MV="$real_mv" \
+        SPM_FAIL_MARKER="$tdir/fail" \
+        "$SPM_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" >/dev/null 2>&1; then
+        test_fail "Rollback-glob" "upgrade unexpectedly succeeded after injected mv failure"
+        return
+    fi
+    if [ ! -f "$tdir/fail.done" ]; then
+        test_fail "Rollback-glob" "fault injection never fired; test would be vacuous"
+        return
+    fi
+
+    local content
+    content="$(cat "$root/usr/bin/tool" 2>/dev/null || true)"
+    if [ "$content" != "v1-content" ]; then
+        test_fail "Rollback-glob" "rollback did not restore the backed-up file: '$content'"
+        return
+    fi
+    if [ -e "$root$root" ]; then
+        test_fail "Rollback-glob" "rollback recreated the backup under a nested path: $root$root"
+        return
+    fi
+    test_pass "Rollback-glob: journal path stripped literally during rollback restore"
+}
+
+# -----------------------------------------------------------------------------
 # Main Runner
 # -----------------------------------------------------------------------------
 main() {
@@ -4144,6 +4210,7 @@ main() {
     test_journal_sigkill_and_signal_safety
     test_mv_ft_and_leaf_conflict
     test_cross_seam_compat_and_deps
+    test_rollback_glob_root_restore
 
     printf '\n==================================================\n'
     printf 'SPM Test Suite Summary: %d passed, %d failed\n' "$PASSED_COUNT" "$FAILED_COUNT"

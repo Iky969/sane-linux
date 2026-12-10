@@ -188,7 +188,7 @@ do_rollback() {
         else
             while IFS= read -r bfile || [ -n "$bfile" ]; do
                 [ -n "$bfile" ] || continue
-                local brel="${bfile#$rbackup/}"
+                local brel="${bfile#"$rbackup"/}"
                 local rdst="${TARGET_ROOT}/$brel"
                 if ! mkdir -p "$(dirname "$rdst")" 2>/dev/null || \
                    ! mv -fT "$bfile" "$rdst" 2>/dev/null; then
