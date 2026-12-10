@@ -35,4 +35,24 @@ an ELF without `PT_INTERP`.
 
 S.A.N.E Linux does not modify dosfstools. `sgdisk` and `mke2fs` come from
 gptfdisk and e2fsprogs respectively; those remain GPL-2.0 components covered by
-`THIRD_PARTY_LICENSES.md`.
+`THIRD_PARTY_LICENSES.md` and `SOURCE-OFFER.md`.
+
+## sgdisk and mke2fs
+
+The package also ships two GPL-2.0-only static ELF binaries:
+
+- `packages/disk-tools/x/usr/sbin/sgdisk`
+  - Reported version: `GPT fdisk (sgdisk) 1.0.10`
+  - SHA-256: `b7975ae54a2e0df97f9ca9e9310bf35618bb77e5535d968afe9072c76201ecb1`
+- `packages/disk-tools/x/usr/sbin/mke2fs`
+  - Reported version: `mke2fs 1.47.1 (20-May-2024)`, `EXT2FS Library version 1.47.1`
+  - SHA-256: `7256c63115d8de8215924b81e6c7da445337954d5666d6c88c41288abdb6f6ed`
+
+Both record `GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0` in `.comment`, the same
+Ubuntu toolchain recorded for `mkfs.fat`. Their upstream projects are GPT
+fdisk <https://sourceforge.net/projects/gptfdisk/> and e2fsprogs
+<https://e2fsprogs.sourceforge.net/>.
+
+Complete corresponding source for these GPL-2.0 binaries is available under
+the written offer in `SOURCE-OFFER.md`; the versions and digests above
+identify the shipped payloads.
