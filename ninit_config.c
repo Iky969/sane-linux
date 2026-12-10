@@ -7,13 +7,17 @@
  */
 
 /* Read a line from f into buf (capacity size), detecting BOTH overlong lines
-   (> size - 1 bytes) AND embedded NUL bytes (audit P2 #8).
+   (more than size - 1 content bytes) AND embedded NUL bytes (audit P2 #8).
    Previously fgets() + strlen() missed lines > MAX_LINE-1 when an embedded
    '\0' stopped strlen() early, allowing the tail fragment to be parsed as a
    separate phantom entry.
+   The LF terminator is not content: it is consumed but never stored, so a
+   line of exactly size - 1 characters is accepted whether it ends with LF,
+   CRLF or EOF (previously a 1023-character LF line was rejected while the
+   same line at EOF was accepted).
    Returns 1 if a line was read (0 at EOF). Sets *overlong = 1 if the line
-   exceeded size - 1 bytes (draining the remainder up to '\n'/EOF), and
-   *has_nul = 1 if any NUL byte was encountered. */
+   exceeded size - 1 content bytes (draining the remainder up to '\n'/EOF),
+   and *has_nul = 1 if any NUL byte was encountered. */
 static int read_line_checked(FILE *f, char *buf, size_t size,
                              int *overlong, int *has_nul)
 {
@@ -26,9 +30,9 @@ static int read_line_checked(FILE *f, char *buf, size_t size,
     int is_over = 0;
     while ((c = fgetc(f)) != EOF) {
         if (c == '\0' && has_nul) *has_nul = 1;
+        if (c == '\n') break;   /* terminator: consumed, never stored */
         if (i < size - 1) {
             buf[i++] = (char)c;
-            if (c == '\n') break;
         } else {
             is_over = 1;
             while (c != EOF && c != '\n') {
