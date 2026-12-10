@@ -485,10 +485,21 @@ static int parse_config(const char *path)
             init_log("Parse err: embedded NUL byte in line, entry rejected");
             continue;
         }
-        line[strcspn(line, "\r\n")] = 0;
+        /* read_line_checked() consumed the LF terminator, so at most one
+           trailing CR (CRLF line ending) remains. Strip only that: truncating
+           at the first CR anywhere would silently drop the rest of a
+           malformed line (a CR-only file would register just its first
+           service per line and lose the others without a diagnostic). */
+        size_t linelen = strlen(line);
+        if (linelen > 0 && line[linelen - 1] == '\r')
+            line[--linelen] = '\0';
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == 0) continue;
+        if (strchr(line, '\r')) {
+            init_log("Parse err: embedded CR in line, entry rejected");
+            continue;
+        }
 
         if (num_services >= MAX_SERVICES) {
             init_log("Warning: limit of %d services reached, '%s' ignored", MAX_SERVICES, p);
