@@ -47,8 +47,10 @@ BIN    ?= ninit
 TESTBIN ?= ninit-test
 STATIC_PIEBIN ?= ninit-static-pie
 # Recursive (=) so the flags are only produced when the target is used and the
-# default build never depends on the static-PIE mode.
-STATIC_PIE_CFLAGS = $(shell sh ./scripts/ninit-cflags.sh --static-pie)
+# default build never depends on the static-PIE mode. override for the same
+# reason as NINIT_CFLAGS: a command-line STATIC_PIE_CFLAGS= must not replace the
+# canonical set while the probe still validates it.
+override STATIC_PIE_CFLAGS = $(shell sh ./scripts/ninit-cflags.sh --static-pie)
 SRC    ?= ninit.c
 # Unity-phase modules are included by $(SRC); list them so edits to a module
 # still trigger a rebuild instead of leaving a stale binary behind.

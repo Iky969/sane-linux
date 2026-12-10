@@ -29,12 +29,14 @@ default `make` and `make ninit-test` are unchanged and keep plain `-static`.
   `scripts/build-package.sh` accept exactly that shape and still reject an
   ordinary dynamic ELF (`INTERP` or `NEEDED`).
 - Compatibility actually tested with gcc 14.2 / glibc 2.41: the target builds,
-  `readelf` shows `DYNAMIC` + `FLAGS_1: PIE` with no `INTERP`/`NEEDED`, and a
-  QEMU boot of the distro rootfs with `/sbin/init` = `ninit-static-pie` passes
-  every console check (`main loop ready` in about 4 s under TCG). `musl-gcc`
-  1.2.5 links a static PIE, but the hardening probe rejects it because musl
-  accepts `-D_FORTIFY_SOURCE=2` without implementing it (same policy as the
-  default build).
+  `readelf` shows `DYNAMIC` + `FLAGS_1: PIE` with no `INTERP`/`NEEDED`. A QEMU
+  boot of the distro rootfs with a minimal `init.conf` and `/sbin/init` =
+  `ninit-static-pie` passes every console check (`main loop ready` in about 4 s
+  under TCG); with the stock `init.conf` both the static and the static-PIE
+  build only reach `main loop ready` and the `console` check waits on
+  `firstboot` input. `musl-gcc` 1.2.5 links a static PIE, but the hardening
+  probe rejects it because musl accepts `-D_FORTIFY_SOURCE=2` without
+  implementing it (same policy as the default build).
 
 ## Building the Distro Rootfs
 

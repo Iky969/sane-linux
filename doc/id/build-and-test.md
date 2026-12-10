@@ -31,11 +31,14 @@ biasa.
   bentuk itu dan tetap menolak ELF dinamis biasa (`INTERP` atau `NEEDED`).
 - Kompatibilitas yang benar-benar diuji dengan gcc 14.2 / glibc 2.41: target
   berhasil dibangun, `readelf` menunjukkan `DYNAMIC` + `FLAGS_1: PIE` tanpa
-  `INTERP`/`NEEDED`, dan boot QEMU rootfs distro dengan `/sbin/init` =
-  `ninit-static-pie` lolos semua pemeriksaan konsol (`main loop ready` sekitar
-  4 detik di TCG). `musl-gcc` 1.2.5 berhasil menautkan static PIE, tetapi probe
-  hardening menolaknya karena musl menerima `-D_FORTIFY_SOURCE=2` tanpa
-  mengimplementasikannya (kebijakan yang sama dengan build default).
+  `INTERP`/`NEEDED`. Boot QEMU rootfs distro dengan `init.conf` minimal dan
+  `/sbin/init` = `ninit-static-pie` lolos semua pemeriksaan konsol
+  (`main loop ready` sekitar 4 detik di TCG); dengan `init.conf` stok, baik
+  build statis maupun static-PIE hanya mencapai `main loop ready` dan
+  pemeriksaan `console` menunggu input `firstboot`. `musl-gcc` 1.2.5 berhasil
+  menautkan static PIE, tetapi probe hardening menolaknya karena musl menerima
+  `-D_FORTIFY_SOURCE=2` tanpa mengimplementasikannya (kebijakan yang sama
+  dengan build default).
 
 ## Uji otomatis
 

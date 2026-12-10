@@ -706,6 +706,35 @@ test_ninit_static_pie_elf() {
 
     printf 'int main(void) { return 0; }\n' > "$tdir/probe.c"
 
+    # Run a fixture through BOTH validators and require the intended check to
+    # be the one that rejects it. The recipe performs its own ELF checks before
+    # calling the packager, so a fixture that only the packager rejects proves
+    # the packager's checks independently.
+    expect_reject() { # $1 = label, $2 = expected message fragment, $3 = fixture
+        local label=$1 expect=$2 fixture=$3 out
+        cp "$fixture" "$tdir/repo/ninit"
+        if out=$("$ninit_script" "$odir" 2>&1); then
+            test_fail "ninit ELF verification" "$label: recipe accepted the fixture"
+            return 1
+        fi
+        if ! printf '%s\n' "$out" | grep -q "$expect"; then
+            test_fail "ninit ELF verification" "$label: recipe rejected for the wrong reason: $out"
+            return 1
+        fi
+        mkdir -p "$tdir/repo/packages/ninit/x/sbin" "$odir/direct"
+        cp "$fixture" "$tdir/repo/packages/ninit/x/sbin/init"
+        if out=$("$tdir/repo/scripts/build-package.sh" --source "$tdir/repo/packages/ninit" \
+                     --output "$odir/direct" --base 2>&1); then
+            test_fail "ninit ELF verification" "$label: raw packager accepted the fixture"
+            return 1
+        fi
+        if ! printf '%s\n' "$out" | grep -q "$expect"; then
+            test_fail "ninit ELF verification" "$label: raw packager rejected for the wrong reason: $out"
+            return 1
+        fi
+        return 0
+    }
+
     # Case A: ordinary dynamic executable (PT_INTERP) must stay rejected.
     gcc "$tdir/probe.c" -o "$tdir/dynamic"
     cp "$tdir/dynamic" "$tdir/repo/ninit"
@@ -714,28 +743,30 @@ test_ninit_static_pie_elf() {
         return
     fi
 
-    # Case B: a shared object with DT_NEEDED but no PT_INTERP. The INTERP
-    # check passes, so only the NEEDED check can reject it: this proves the
-    # static-PIE allowance does not also accept a dynamic binary.
+    # Case B: a PIE with DT_NEEDED but no PT_INTERP. The INTERP check passes
+    # and DF_1_PIE is set, so only the NEEDED checks can reject it.
     cat > "$tdir/needed.c" <<'EOF'
 #include <stdio.h>
 int main(void) { puts("needed"); return 0; }
 EOF
-    gcc -shared -fPIC "$tdir/needed.c" -o "$tdir/shared-needed.so"
-    cp "$tdir/shared-needed.so" "$tdir/repo/ninit"
-    if "$ninit_script" "$odir" >/dev/null 2>&1; then
-        test_fail "ninit ELF verification" "ninit builder accepted a DYNAMIC binary with DT_NEEDED"
+    gcc -pie -fPIE "$tdir/needed.c" -Wl,--no-dynamic-linker -o "$tdir/pie-needed"
+    if readelf -lW "$tdir/pie-needed" | grep -q 'INTERP' ||
+        ! readelf -dW "$tdir/pie-needed" | grep -F -q '(NEEDED)' ||
+        ! readelf -dW "$tdir/pie-needed" | grep -E -q '\(FLAGS_1\).*PIE'; then
+        test_fail "ninit ELF verification" "case B fixture is not the intended shape (no INTERP, NEEDED, DF_1_PIE)"
         return
     fi
+    expect_reject "case B NEEDED" "DT_NEEDED" "$tdir/pie-needed" || return
 
-    # Case C: a shared object without DT_NEEDED is still not a static PIE
-    # (no DF_1_PIE flag), so it must be rejected as well.
-    gcc -shared -fPIC "$tdir/probe.c" -o "$tdir/shared.so"
-    cp "$tdir/shared.so" "$tdir/repo/ninit"
-    if "$ninit_script" "$odir" >/dev/null 2>&1; then
-        test_fail "ninit ELF verification" "ninit builder accepted a non-PIE DYNAMIC binary"
+    # Case C: a shared object with no DT_NEEDED and no DF_1_PIE. Only the
+    # "DYNAMIC without DF_1_PIE" check can reject it.
+    gcc -shared -fPIC -nostdlib "$tdir/probe.c" -o "$tdir/shared.so"
+    if readelf -dW "$tdir/shared.so" | grep -F -q '(NEEDED)' ||
+        readelf -dW "$tdir/shared.so" | grep -E -q '\(FLAGS_1\).*PIE'; then
+        test_fail "ninit ELF verification" "case C fixture is not the intended shape (no NEEDED, no DF_1_PIE)"
         return
     fi
+    expect_reject "case C no DF_1_PIE" "DF_1_PIE" "$tdir/shared.so" || return
 
     # Case D: a plain static executable is still accepted.
     gcc -static "$tdir/probe.c" -o "$tdir/static"
