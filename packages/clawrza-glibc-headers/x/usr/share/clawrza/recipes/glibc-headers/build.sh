@@ -25,8 +25,13 @@ DESTDIR=$(cd "$DESTDIR" && pwd -P)
     echo "ERROR: stage kernel headers into $DESTDIR/usr/include first" >&2; exit 1; }
 
 WORK=${WORK:-/tmp/clawrza-glibc-headers-build}
+# This recipe deletes and recreates trees below WORK, so never follow a
+# pre-planted symlink or write into another user's directory.
+[ ! -L "$WORK" ] || { echo "ERROR: refusing symlinked WORK directory: $WORK" >&2; exit 1; }
 mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd -P)
+[ "$(stat -c '%u' "$WORK")" = "$(id -u)" ] || {
+    echo "ERROR: WORK directory is not owned by the current user: $WORK" >&2; exit 1; }
 TARBALL=glibc-${VERSION}.tar.xz
 
 cd "$WORK"

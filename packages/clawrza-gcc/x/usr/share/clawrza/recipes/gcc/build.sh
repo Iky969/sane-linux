@@ -21,8 +21,13 @@ DESTDIR=${1:-${DESTDIR:?set DESTDIR}}
 mkdir -p "$DESTDIR"
 DESTDIR=$(cd "$DESTDIR" && pwd -P)
 WORK=${WORK:-/tmp/clawrza-gcc-build}
+# This recipe deletes and recreates trees below WORK, so never follow a
+# pre-planted symlink or write into another user's directory.
+[ ! -L "$WORK" ] || { echo "ERROR: refusing symlinked WORK directory: $WORK" >&2; exit 1; }
 mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd -P)
+[ "$(stat -c '%u' "$WORK")" = "$(id -u)" ] || {
+    echo "ERROR: WORK directory is not owned by the current user: $WORK" >&2; exit 1; }
 TARBALL=gcc-${VERSION}.tar.xz
 
 cd "$WORK"
