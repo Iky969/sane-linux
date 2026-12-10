@@ -1689,5 +1689,25 @@ expect_fail_msg "lock fails when the shadow entry is missing" "no 'ghost' entry"
 check "failed set-password did not create a shadow entry" sh -c \
 	"! grep -q '^ghost:' '$T/etc/shadow'"
 
+printf '\n--- add-user must not inherit an orphan shadow entry (M12) ---\n'
+# Re-adding a name whose passwd line disappeared (partial del-user, manual
+# edit) used to append a second shadow entry. The first match wins at login,
+# so the new "locked" account kept the old password.
+base
+expect_ok "orphan setup: create alice" \
+	sh "$ACCOUNTS" --root "$T" add-user alice 1005 --skip-chown
+expect_ok "orphan setup: give alice a password" set_pw alice 'AliceOldPass1!'
+awk -F: '$1!="alice"' "$T/etc/passwd" > "$T/etc/passwd.new" && mv "$T/etc/passwd.new" "$T/etc/passwd"
+expect_fail_msg "add-user refuses a stale shadow entry" "stale shadow entry" \
+	sh "$ACCOUNTS" --root "$T" add-user alice 1005 --skip-chown
+expect_ok "recover clears the stale shadow entry" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "stale shadow entry is gone after recover" sh -c \
+	"! grep -q '^alice:' '$T/etc/shadow'"
+expect_ok "add-user succeeds after recover" \
+	sh "$ACCOUNTS" --root "$T" add-user alice 1005 --skip-chown
+check "re-added alice has exactly one locked shadow entry" sh -c \
+	"[ \$(grep -c '^alice:' '$T/etc/shadow') -eq 1 ] && grep -q '^alice:!:19700:' '$T/etc/shadow'"
+
 printf '\nPhase A account tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

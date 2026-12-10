@@ -510,6 +510,12 @@ cmd_add_user() {
 	[ "$name" = "root" ] && die "refusing to add the reserved 'root' account"
 	ensure_base
 	user_exists "$name" && die "account already exists: $name"
+	# A stale shadow entry (e.g. from a partially failed del-user) would
+	# otherwise sit before the new record: the first match wins at login, so
+	# the supposedly locked new account would keep the old password.
+	if awk -F: -v n="$name" '$1==n {found=1} END{exit !found}' "$SHADOW"; then
+		die "stale shadow entry for '$name'; run 'recover' to repair the identity files"
+	fi
 
 	if [ -z "$uid" ]; then
 		uid=$(next_id "$PASSWD")
