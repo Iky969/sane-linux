@@ -105,6 +105,12 @@ EOF
     esac
 done
 
+# Explicit payload paths must exist: silently falling back to auto-detection
+# would ignore what the operator asked for (and can install a mismatched
+# kernel/initramfs pair).
+[ -z "$KERNEL_ARG" ] || [ -f "$KERNEL_ARG" ] || die "Kernel image not found: $KERNEL_ARG"
+[ -z "$INITRAMFS_ARG" ] || [ -f "$INITRAMFS_ARG" ] || die "Initramfs not found: $INITRAMFS_ARG"
+
 # Generate unique PARTUUID if not supplied
 if [ -n "$PARTUUID_ARG" ]; then
     PARTUUID="$PARTUUID_ARG"
@@ -121,6 +127,11 @@ fi
 # Validate PARTUUID (S5): it is written unquoted into fstab and the kernel
 # command line, so anything but a lowercase UUID must be rejected here.
 PARTUUID=$(printf '%s' "$PARTUUID" | tr 'A-Z' 'a-z')
+# grep matches per line, so an embedded newline could smuggle a second line
+# past the anchored regex below. Reject anything outside the UUID alphabet.
+case "$PARTUUID" in
+    *[!0-9a-f-]*) die "invalid PARTUUID format: $PARTUUID" ;;
+esac
 if ! printf '%s' "$PARTUUID" | grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
     die "invalid PARTUUID format: $PARTUUID"
 fi
