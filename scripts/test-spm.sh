@@ -4087,6 +4087,40 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Regression: the /run/initctl ban must not be bypassed by non-canonical
+# spellings such as /run//initctl, /run/./initctl or run/initctl.
+# -----------------------------------------------------------------------------
+test_snippet_ipc_path_bypass() {
+    local tdir="$TEST_TMP/snippet_ipc"
+    local root="$tdir/root"
+    local bad="$tdir/bad.spm.tar.xz"
+    local ok="$tdir/ok.spm.tar.xz"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+
+    python_pkg_helper create_forbidden_service "$bad" "pkg-ipc-bad" "evil" \
+        "evil:once:/bin/dd if=/usr/share/evil/payload of=/run//initctl"
+    local rc=0 out
+    out="$("$SPM_BIN" install "$bad" --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Snippet-IPC" "snippet referencing /run//initctl was accepted: $out"
+        return
+    fi
+    if [ -e "$root/usr/share/ninit/services/evil.service" ]; then
+        test_fail "Snippet-IPC" "rejected snippet left a file on disk"
+        return
+    fi
+
+    # A harmless snippet must still be accepted (no over-rejection).
+    python_pkg_helper create_forbidden_service "$ok" "pkg-ipc-ok" "ok" \
+        "ok:once:/usr/bin/ok-tool"
+    "$SPM_BIN" install "$ok" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Snippet-IPC" "valid snippet was rejected"; return; }
+
+    test_pass "Snippet-IPC: initctl references rejected in non-canonical spellings"
+}
+
+# -----------------------------------------------------------------------------
 # Regression: rollback backup restore must quote the journal path when
 # stripping it (SC2295); a --root containing a bracket expression used to
 # leave the restored file at a bogus nested path.
@@ -4210,6 +4244,7 @@ main() {
     test_journal_sigkill_and_signal_safety
     test_mv_ft_and_leaf_conflict
     test_cross_seam_compat_and_deps
+    test_snippet_ipc_path_bypass
     test_rollback_glob_root_restore
 
     printf '\n==================================================\n'

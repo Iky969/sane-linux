@@ -1058,6 +1058,15 @@ validate_service_snippets() {
             die "Invalid service snippet syntax in $sname: must match '<name>:(once|respawn):<cmd> [<args>...]'"
         fi
 
+        # The IPC control endpoint must never be referenced. The literal-path
+        # keyword check below cannot see non-canonical spellings such as
+        # /run//initctl, /run/./initctl or run/initctl, so ban the name itself.
+        case "$content" in
+            *initctl*)
+                die "Forbidden IPC path reference 'initctl' detected in service snippet: $sname"
+                ;;
+        esac
+
         # Check forbidden dangerous keywords
         for forbidden in "/run/initctl" "reboot" "poweroff" "halt" "kill" "signal"; do
             if printf '%s\n' "$content" | grep -qw "$forbidden"; then
