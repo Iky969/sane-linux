@@ -66,7 +66,7 @@ The disk image is formatted with a standard GUID Partition Table (GPT) to suppor
   - `initramfs.cpio.gz`: Early userspace archive containing BusyBox applets and `/init`.
 
 ### 2.3 Partition 2: Persistent Root Filesystem
-- **Filesystem**: ext4 (`mkfs.ext4 -L sane_root -O ^metadata_csum_seed`).
+- **Filesystem**: ext4 (`mkfs.ext4 -F -L sane_root`).
 - **Contents**:
   - Installed base packages deployed deterministically via `spm install --root <target>`:
     - `busybox`: Core utilities and shell symlinks in `/bin` and `/usr/bin`.
@@ -75,9 +75,9 @@ The disk image is formatted with a standard GUID Partition Table (GPT) to suppor
     - `kernel`: Kernel packaging and module hierarchy.
     - `sane-hello`: Demonstration one-shot service utility.
   - Configuration files:
-    - `/etc/fstab`: Filesystem mount definitions (`/dev/vda2 / ext4 rw,relatime 0 1`, `/dev/vda1 /boot vfat defaults 0 2`).
+    - `/etc/fstab`: Documentation-only table. The root filesystem is mounted by the initramfs through `root=PARTUUID=...`, so there is deliberately no active `/` entry (ninit mounts pseudo-filesystems itself and detaches recorded entries on shutdown).
     - `/etc/hostname`: Host identity (`S.A.N.E`).
-    - `/etc/init.conf`: Service definitions (`console:respawn:/bin/sh`, `sane-hello:once:/usr/bin/sane-hello`).
+    - `/etc/init.conf`: Service definitions for `reliability`, `recovery`, `firstboot`, `network`, `tty1` and `console` (the same definitions are written by `scripts/make-image.sh` and `scripts/sane-install.sh`).
 
 ### 2.4 Partition 3: BIOS Boot Partition (`bios_boot`)
 - **Partition Type**: BIOS Boot Partition (`ef02`, GUID `21686148-6449-6E6F-744E-656564454649`).
@@ -93,25 +93,25 @@ The disk image is formatted with a standard GUID Partition Table (GPT) to suppor
 
 S.A.N.E adopts Limine as its standard bootloader due to its minimalist design, zero external runtime dependencies, native Linux boot protocol compliance, and dual BIOS/UEFI support.
 
-### 3.1 Limine Configuration (`/boot/limine.cfg`)
+### 3.1 Limine Configuration (`/boot/limine.conf`)
 
 ```ini
-TIMEOUT: 1
-VERBOSE: no
+timeout: 0
+serial: yes
 
 /S.A.N.E Linux
-    PROTOCOL: linux
-    KERNEL_PATH: boot():/bzImage
-    MODULE_PATH: boot():/initramfs.cpio.gz
-    CMDLINE: console=ttyS0 console=tty0 root=/dev/vda2 rootfstype=ext4 rw quiet panic=-1
+    protocol: linux
+    kernel_path: boot():/bzImage
+    module_path: boot():/initramfs.cpio.gz
+    cmdline: console=tty0 console=ttyS0 root=PARTUUID=<partition-uuid> rootfstype=ext4 rw quiet panic=-1
 ```
 
-- **`PROTOCOL: linux`**: Launches the kernel using the standard 64-bit Linux boot protocol.
-- **`KERNEL_PATH: boot():/bzImage`**: References the kernel binary on the boot partition (`boot():`).
-- **`MODULE_PATH: boot():/initramfs.cpio.gz`**: Loads the initramfs into RAM alongside the kernel.
-- **`CMDLINE` parameters**:
-  - `console=ttyS0 console=tty0`: Multiplexes kernel and init output to the first serial port (ttyS0) for headless logging and the virtual VGA console.
-  - `root=/dev/vda2`: Specifies the root filesystem block device (virtio-blk partition 2).
+- **`protocol: linux`**: Launches the kernel using the standard 64-bit Linux boot protocol.
+- **`kernel_path: boot():/bzImage`**: References the kernel binary on the boot partition (`boot():`).
+- **`module_path: boot():/initramfs.cpio.gz`**: Loads the initramfs into RAM alongside the kernel.
+- **`cmdline` parameters**:
+  - `console=tty0 console=ttyS0`: Multiplexes kernel and init output to the virtual VGA console and the first serial port (ttyS0) for headless logging.
+  - `root=PARTUUID=<partition-uuid>`: Selects the root filesystem by GPT partition UUID instead of a kernel-assigned device name. `scripts/make-image.sh` uses a fixed default (`44444444-4444-4444-8888-888888888888`), while `scripts/sane-install.sh` generates a random UUID unless `--partuuid` is given.
   - `rootfstype=ext4`: Explicit filesystem type to avoid heuristic autodetection latency.
   - `rw`: Mounts root read-write upon switch.
   - `panic=-1`: Instructs the kernel to halt/power down immediately on panic without reboot delay.
@@ -138,16 +138,24 @@ The minimal initramfs `/init` executes as PID 1 immediately after kernel decompr
 
 ```sh
 #!/bin/sh
+# /init -- S.A.N.E minimal initramfs entrypoint
 set -eu
 
-# 1. Mount essential early pseudo-filesystems
+# 1. Mount essential early pseudo-filesystems (fail closed to a shell)
 mkdir -p /proc /sys /dev /run /newroot
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+mount -t proc proc /proc || { echo "ERROR: failed to mount /proc"; exec /bin/sh; }
+mount -t sysfs sysfs /sys || { echo "ERROR: failed to mount /sys"; exec /bin/sh; }
+mount -t devtmpfs devtmpfs /dev || { echo "ERROR: failed to mount /dev"; exec /bin/sh; }
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || { echo "ERROR: failed to mount /run"; exec /bin/sh; }
 
-# 2. Parse command line for root device
+# 2. Load the storage/filesystem modules shipped in /lib/modules
+for mod in crc32c_generic crc32c-intel libcrc32c crc16 mbcache jbd2 ext4 virtio_blk nls_cp437 nls_iso8859-1 nls_utf8 fat vfat; do
+    if [ -f "/lib/modules/${mod}.ko" ]; then
+        insmod "/lib/modules/${mod}.ko" 2>/dev/null || true
+    fi
+done
+
+# 3. Parse the kernel command line for root=
 ROOT_DEV="/dev/vda2"
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
@@ -155,30 +163,30 @@ for arg in $(cat /proc/cmdline); do
     esac
 done
 
-# 3. Wait for block device with timeout
-COUNT=0
-while [ ! -b "$ROOT_DEV" ] && [ $COUNT -lt 50 ]; do
-    sleep 0.1
-    COUNT=$((COUNT + 1))
-done
-
-[ -b "$ROOT_DEV" ] || {
+# 4. Resolve PARTUUID=/UUID=/LABEL= or a plain device path while waiting for
+#    the device (up to ~5s). The full resolver reads /sys/class/block/*/uevent,
+#    falls back to inspecting the GPT entries on each disk with dd+hexdump,
+#    and finally uses findfs; it is shared with scripts/sane-install.sh.
+RESOLVED_DEV=""
+# ... (resolution loop; see scripts/make-image.sh) ...
+[ -n "$RESOLVED_DEV" ] && [ -b "$RESOLVED_DEV" ] || {
     echo "ERROR: Root device $ROOT_DEV not found after timeout!"
     exec /bin/sh
 }
+ROOT_DEV="$RESOLVED_DEV"
 
-# 4. Mount target root filesystem
-mount -t ext4 -o rw "$ROOT_DEV" /newroot
+# 5. Mount target root filesystem
+mount -t ext4 -o rw "$ROOT_DEV" /newroot || { echo "ERROR: failed to mount root device $ROOT_DEV"; exec /bin/sh; }
 
-# 5. Move pseudo-filesystems into newroot
-mount --move /run /newroot/run
-mount --move /dev /newroot/dev
-mount --move /sys /newroot/sys
-mount --move /proc /newroot/proc
+# 6. Move pseudo-filesystems into newroot so ninit keeps /run, /dev, /sys, /proc
+mount --move /run /newroot/run || { echo "ERROR: failed to move /run"; exec /bin/sh; }
+mount --move /dev /newroot/dev || { echo "ERROR: failed to move /dev"; exec /bin/sh; }
+mount --move /sys /newroot/sys || { echo "ERROR: failed to move /sys"; exec /bin/sh; }
+mount --move /proc /newroot/proc || { echo "ERROR: failed to move /proc"; exec /bin/sh; }
 
-# 6. Execute switch_root handoff to ninit
+# 7. Execute switch_root handoff to ninit
 echo "switch_root: pivoting to $ROOT_DEV"
-exec switch_root /newroot /sbin/init "$@"
+exec switch_root /newroot /sbin/init || { echo "ERROR: switch_root failed"; exec /bin/sh; }
 ```
 
 ### 4.2 State Preservation & `try_mount()` Idempotency

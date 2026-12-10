@@ -14,7 +14,7 @@
 #   -t, --target <dev>       Target block device (e.g. /dev/vda, /dev/sda, /dev/loop0)
 #   -p, --packages-dir <dir> Directory containing .spm.tar.xz packages (auto-detected if omitted)
 #   -y, --yes, --unattended  Non-interactive mode (no confirmation prompt)
-#   --partuuid <uuid>        PARTUUID for root partition (default: 44444444-4444-4444-8888-888888888888)
+#   --partuuid <uuid>        PARTUUID for root partition (default: random UUID)
 #   --initramfs <path>       Pre-built initramfs.cpio.gz path (auto-assembled if omitted)
 #   --kernel <path>          Pre-built kernel bzImage path (auto-detected from packages/rootfs if omitted)
 #   --no-reboot              Do not reboot or poweroff when done (default)
@@ -89,7 +89,7 @@ Options:
   -t, --target <dev>       Target block device (e.g. /dev/vda, /dev/sda, /dev/loop0)
   -p, --packages-dir <dir> Directory containing .spm.tar.xz packages
   -y, --yes, --unattended  Non-interactive mode (proceed without confirmation)
-  --partuuid <uuid>        PARTUUID for root partition (default: 44444444-4444-4444-8888-888888888888)
+  --partuuid <uuid>        PARTUUID for root partition (default: random UUID)
   --initramfs <path>       Pre-built initramfs.cpio.gz path
   --kernel <path>          Pre-built kernel bzImage path
   --no-reboot              Do not reboot or poweroff when done (default)
@@ -104,6 +104,12 @@ EOF
             ;;
     esac
 done
+
+# Explicit payload paths must exist: silently falling back to auto-detection
+# would ignore what the operator asked for (and can install a mismatched
+# kernel/initramfs pair).
+[ -z "$KERNEL_ARG" ] || [ -f "$KERNEL_ARG" ] || die "Kernel image not found: $KERNEL_ARG"
+[ -z "$INITRAMFS_ARG" ] || [ -f "$INITRAMFS_ARG" ] || die "Initramfs not found: $INITRAMFS_ARG"
 
 # Generate unique PARTUUID if not supplied
 if [ -n "$PARTUUID_ARG" ]; then
@@ -121,6 +127,11 @@ fi
 # Validate PARTUUID (S5): it is written unquoted into fstab and the kernel
 # command line, so anything but a lowercase UUID must be rejected here.
 PARTUUID=$(printf '%s' "$PARTUUID" | tr 'A-Z' 'a-z')
+# grep matches per line, so an embedded newline could smuggle a second line
+# past the anchored regex below. Reject anything outside the UUID alphabet.
+case "$PARTUUID" in
+    *[!0-9a-f-]*) die "invalid PARTUUID format: $PARTUUID" ;;
+esac
 if ! printf '%s' "$PARTUUID" | grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
     die "invalid PARTUUID format: $PARTUUID"
 fi
@@ -184,6 +195,13 @@ if [ -f "/sys/class/block/$TGT_BASE/partition" ]; then
 fi
 if [ -d /sys/block ] && [ ! -d "/sys/block/$TGT_BASE" ]; then
     die "Target '$TARGET' is not a whole-disk block device"
+fi
+
+# Guard: refuse stacked virtual devices (dm-crypt/LVM/RAID). Writing a GPT to a
+# mapper or md device destroys the data behind the mapping and yields an
+# unbootable system; the underlying physical disk must be targeted instead.
+if [ -d "/sys/block/$TGT_BASE/dm" ] || [ -d "/sys/block/$TGT_BASE/md" ]; then
+    die "Target '$TARGET' is a stacked virtual device (device-mapper/md); pass the underlying physical disk"
 fi
 
 # Guard: Fail-closed if target or any of its partitions have active device holders (e.g. dm/LVM/MD)
@@ -430,7 +448,9 @@ cancelled() {
     exit 130
 }
 trap cleanup EXIT
-trap cancelled INT TERM
+# HUP matters too: a dropped SSH/telnet session must not leave the target
+# filesystems mounted.
+trap cancelled INT TERM HUP
 
 log "S.A.N.E Linux Offline Installer"
 info "Target Device : $TARGET"
@@ -442,7 +462,8 @@ info "Packages Dir  : $PACKAGES_DIR"
 if [ "$UNATTENDED" -ne 1 ]; then
     printf '\nWARNING: All existing data on %s will be permanently erased!\n' "$TARGET"
     printf 'Do you want to continue? [y/N]: '
-    read -r ans
+    # EOF (closed stdin) must abort, not exit silently through set -e.
+    read -r ans || ans=""
     case "$ans" in
         y|Y|yes|YES) ;;
         *) printf 'Installation aborted by user.\n'; exit 0 ;;
@@ -463,8 +484,30 @@ log "Step 1/6: Partitioning $TARGET with GUID Partition Table (GPT)..."
 # Root Partition (ext4, 8300, remainder of disk)
 "$SGDISK_BIN" -n 2:0:0 -t 2:8300 -c 2:sane_root -u "2:$PARTUUID" "$TARGET" >/dev/null
 
-# Re-read partition table and wait for device nodes
-blockdev --rereadpt "$TARGET" 2>/dev/null || partprobe "$TARGET" 2>/dev/null || true
+# Re-read partition table and wait for device nodes. Formatting with a stale
+# kernel view would write the filesystems to the previous partition layout, so
+# a failed refresh is fatal instead of being ignored.
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 2>/dev/null || true
+fi
+_try=0
+_reread_ok=0
+while [ "$_try" -lt 5 ]; do
+    if blockdev --rereadpt "$TARGET" 2>/dev/null; then
+        _reread_ok=1
+        break
+    fi
+    if command -v partprobe >/dev/null 2>&1 && partprobe "$TARGET" 2>/dev/null; then
+        _reread_ok=1
+        break
+    fi
+    sleep 0.2
+    _try=$((_try + 1))
+done
+[ "$_reread_ok" -eq 1 ] || die "Failed to re-read the partition table on $TARGET after repartitioning"
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 2>/dev/null || true
+fi
 COUNT=0
 while [ $COUNT -lt 50 ]; do
     if [ -b "$PART1" ] && [ -b "$PART2" ]; then
@@ -669,6 +712,7 @@ for notice_candidate in \
     /usr/share/doc/sane-linux \
     /usr/share/sane-install; do
     if [ -f "$notice_candidate/THIRD_PARTY_LICENSES.md" ] && \
+       [ -f "$notice_candidate/SOURCE-OFFER.md" ] && \
        [ -d "$notice_candidate/licenses" ]; then
         NOTICE_BASE=$notice_candidate
         break
@@ -977,8 +1021,13 @@ LIMINE_SHARE=""
 for cand in \
     "$TARGET_ROOT/usr/share/limine" \
     /usr/share/limine \
-    "$REPO_ROOT/packages/limine-static/x/usr/share/limine"; do
-    if [ -f "$cand/limine-bios.sys" ]; then
+    "$REPO_ROOT/packages/limine-static/x/usr/share/limine" \
+    "$REPO_ROOT/distro/cache/limine" \
+    "$REPO_ROOT/distro/cache"; do
+    # Require both mandatory payloads, exactly like the preflight check: a
+    # directory with only limine-bios.sys would otherwise pass here and fail
+    # after the target disk has already been repartitioned.
+    if [ -f "$cand/limine-bios.sys" ] && [ -f "$cand/BOOTX64.EFI" ]; then
         LIMINE_SHARE="$cand"
         break
     fi
