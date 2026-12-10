@@ -49,18 +49,22 @@ On traditional MBR-partitioned disks, bootloaders embed stage 2 code in the unpa
 
 In S.A.N.E Linux images, Partition 3 occupies sectors 34 to 2047 (1007 KiB). `limine bios-install` identifies this partition and embeds the Limine BIOS stage 2 payload directly into its raw sectors. When booted on legacy BIOS systems, the stage 1 loader in the protective MBR loads stage 2 from Partition 3, which then initializes disk access, reads the FAT32 ESP partition (`boot():`), and executes the boot configuration in `limine.cfg`.
 
-### Limine Bootloader Configuration (`/boot/limine.cfg`)
+### Limine Bootloader Configuration (`/boot/limine.conf`)
+
+`scripts/make-image.sh` writes the same configuration to `/boot/limine.conf`, to the legacy `/boot/limine.cfg` name, and to both names under `/boot/EFI/BOOT/` for the UEFI payloads:
 
 ```ini
-TIMEOUT: 3
-VERBOSE: no
+timeout: 0
+serial: yes
 
 /S.A.N.E Linux
-    PROTOCOL: linux
-    KERNEL_PATH: boot():/bzImage
-    MODULE_PATH: boot():/initramfs.cpio.gz
-    CMDLINE: console=ttyS0 console=tty0 root=PARTUUID=44444444-4444-4444-8888-888888888888 rootfstype=ext4 rw quiet
+    protocol: linux
+    kernel_path: boot():/bzImage
+    module_path: boot():/initramfs.cpio.gz
+    cmdline: console=tty0 console=ttyS0 root=PARTUUID=44444444-4444-4444-8888-888888888888 rootfstype=ext4 rw quiet panic=-1
 ```
+
+The `PARTUUID=` value is configurable (`PARTUUID` environment variable) and is written to the rootfs GPT entry as well, so the kernel command line, the partition table and the initramfs discovery logic always agree.
 
 - **BIOS Boot**: Stage 1 installed to MBR/GPT protective header and Stage 2 embedded in Partition 3 (`bios_boot`) via `limine bios-install` or `limine-deploy`.
 - **UEFI Boot**: Standard `\EFI\BOOT\BOOTX64.EFI` and `\EFI\BOOT\BOOTIA32.EFI` located on the FAT32 ESP partition (Partition 1).
@@ -83,58 +87,47 @@ The initramfs `/init` script is a minimal, fail-closed POSIX shell script built 
 # /init -- S.A.N.E minimal initramfs entrypoint
 set -eu
 
-# 1. Mount essential early pseudo-filesystems
+# 1. Mount essential early pseudo-filesystems (fail closed to a shell)
 mkdir -p /proc /sys /dev /run /newroot
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mount -t tmpfs tmpfs /run
+mount -t proc proc /proc || { echo "ERROR: failed to mount /proc"; exec /bin/sh; }
+mount -t sysfs sysfs /sys || { echo "ERROR: failed to mount /sys"; exec /bin/sh; }
+mount -t devtmpfs devtmpfs /dev || { echo "ERROR: failed to mount /dev"; exec /bin/sh; }
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || { echo "ERROR: failed to mount /run"; exec /bin/sh; }
 
-# 2. Parse command line for root device
-ROOT_DEV=""
+# 2. Load the storage/filesystem modules shipped in /lib/modules
+for mod in crc32c_generic crc32c-intel libcrc32c crc16 mbcache jbd2 ext4 \
+           virtio_blk nls_cp437 nls_iso8859-1 nls_utf8 fat vfat; do
+    if [ -f "/lib/modules/${mod}.ko" ]; then
+        insmod "/lib/modules/${mod}.ko" 2>/dev/null || true
+    fi
+done
+
+# 3. Parse the kernel command line (default /dev/vda2)
+ROOT_DEV="/dev/vda2"
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         root=*) ROOT_DEV="${arg#root=}" ;;
     esac
 done
 
-[ -n "$ROOT_DEV" ] || {
-    echo "ERROR: No root= parameter specified on kernel command line!"
-    exec /bin/sh
-}
+# 4. Resolve root= to a block device, retrying for up to 5 seconds. Supported
+#    forms: direct device path, PARTUUID= (matched against sysfs uevents and,
+#    as a fallback, the raw GPT entry array), LABEL= and UUID= (findfs).
+#    On success the loop sets ROOT_DEV="$RESOLVED_DEV"; otherwise it drops to
+#    an emergency shell.
 
-# 3. Resolve UUID or device path (settling devtmpfs)
-if echo "$ROOT_DEV" | grep -q "^PARTUUID="; then
-    RESOLVED_DEV=$(blkid -t "$ROOT_DEV" -o device || true)
-elif echo "$ROOT_DEV" | grep -q "^UUID="; then
-    RESOLVED_DEV=$(blkid -t "$ROOT_DEV" -o device || true)
-else
-    RESOLVED_DEV="$ROOT_DEV"
-fi
+# 5. Mount the persistent root read-write
+mount -t ext4 -o rw "$ROOT_DEV" /newroot || { echo "ERROR: failed to mount root device $ROOT_DEV"; exec /bin/sh; }
 
-# Wait for block device (up to 5 seconds)
-COUNT=0
-while [ ! -b "$RESOLVED_DEV" ] && [ $COUNT -lt 50 ]; do
-    sleep 0.1
-    COUNT=$((COUNT + 1))
-done
-
-[ -b "$RESOLVED_DEV" ] || {
-    echo "ERROR: Root device $RESOLVED_DEV not found after timeout!"
-    exec /bin/sh
-}
-
-# 4. Mount target root filesystem
-mount -t ext4 -o ro "$RESOLVED_DEV" /newroot
-
-# 5. Move pseudo-filesystems into newroot to preserve state across handoff
+# 6. Move pseudo-filesystems into the new root to preserve state across handoff
 mount --move /run /newroot/run
 mount --move /dev /newroot/dev
 mount --move /sys /newroot/sys
 mount --move /proc /newroot/proc
 
-# 6. Clean switch_root handoff to ninit
-exec switch_root /newroot /sbin/init "$@"
+# 7. Clean switch_root handoff to ninit
+echo "switch_root: pivoting to $ROOT_DEV"
+exec switch_root /newroot /sbin/init
 ```
 
 ---
