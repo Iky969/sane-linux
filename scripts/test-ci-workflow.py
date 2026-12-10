@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression checks for the CI build gate and cgroup snapshots."""
+"""Regression checks for the CI build gate, workflow hygiene and cgroup snapshots."""
 from __future__ import annotations
 
 import os
@@ -13,6 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
+WORKFLOW_DIR = ROOT / ".github/workflows"
 
 
 def copy_ninit_modules(tmp: Path) -> None:
@@ -68,6 +69,38 @@ def run_workflow_shell(script: str, cwd: Path, env: dict[str, str] | None = None
         env=env,
         capture_output=True,
     )
+
+
+def workflow_files() -> list[Path]:
+    return sorted(WORKFLOW_DIR.glob("*.yml"))
+
+
+def run_blocks(text: str) -> list[str]:
+    """Return the script body of every `run:` step in a workflow file."""
+    lines = text.splitlines()
+    blocks: list[str] = []
+    i = 0
+    while i < len(lines):
+        match = re.match(r"^(\s*)run:\s*(.*)$", lines[i])
+        if not match:
+            i += 1
+            continue
+        indent = len(match.group(1))
+        inline = match.group(2).strip()
+        if inline and not inline.startswith(("|", ">")):
+            blocks.append(inline)
+            i += 1
+            continue
+        body: list[str] = []
+        i += 1
+        while i < len(lines):
+            line = lines[i]
+            if line.strip() and len(line) - len(line.lstrip(" ")) <= indent:
+                break
+            body.append(line)
+            i += 1
+        blocks.append("\n".join(body))
+    return blocks
 
 
 def test_static_gate() -> str | None:
@@ -282,6 +315,69 @@ def test_static_analysis_gates() -> str | None:
     return None
 
 
+ACTION_USE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)", re.M)
+MAKE_TARGET = re.compile(
+    r"(?:^\s*|[;&|]\s*|\bsudo\s+)make(?:\s+-{1,2}[\w=-]+)*\s+([A-Za-z][\w-]*)", re.M
+)
+SCRIPT_REF = re.compile(r"(?<![\w./-])(?:\./)?(scripts/[A-Za-z0-9_.-]+)")
+
+
+def test_actions_are_pinned_and_consistent() -> str | None:
+    pins: dict[str, tuple[str, str]] = {}
+    for workflow in workflow_files():
+        for action in ACTION_USE.findall(workflow.read_text()):
+            if action.startswith("./"):
+                continue
+            name, _, revision = action.partition("@")
+            if not re.fullmatch(r"[0-9a-f]{40}", revision):
+                return f"{workflow.name}: {name} is not pinned to a 40-hex commit SHA: {action}"
+            if name in pins and pins[name][0] != revision:
+                other_revision, other_file = pins[name]
+                return (f"{workflow.name}: {name}@{revision} disagrees with "
+                        f"{other_file} pin {other_revision}")
+            pins.setdefault(name, (revision, workflow.name))
+    return None
+
+
+def test_workflows_use_least_privilege_permissions() -> str | None:
+    for workflow in workflow_files():
+        header = workflow.read_text().partition("\njobs:\n")[0]
+        if not re.search(r"^permissions:", header, re.M):
+            return f"{workflow.name} has no top-level permissions block"
+        block = re.search(r"^permissions:\s*\n((?:[ \t]+.*\n?)*)", header, re.M)
+        if block is None:
+            return f"{workflow.name} has an unsupported top-level permissions form"
+        for line in block.group(1).splitlines():
+            match = re.match(r"\s*([\w-]+):\s*(\S+)", line)
+            if match and match.group(2) not in ("read", "none"):
+                return (f"{workflow.name}: top-level permission "
+                        f"{match.group(1)}: {match.group(2)} is broader than read")
+    return None
+
+
+def test_workflow_commands_reference_existing_make_targets_and_scripts() -> str | None:
+    makefile = (ROOT / "Makefile").read_text()
+    # Targets may be spelled through variables ($(TESTBIN): ...), so expand the
+    # simple assignments before collecting the target names.
+    values = dict(re.findall(r"^(\w+)\s*[?:]?=\s*([^\s$][^\n]*)$", makefile, re.M))
+    expanded = makefile
+    for name, value in values.items():
+        expanded = expanded.replace(f"$({name})", value.strip())
+    targets = set(re.findall(r"^([A-Za-z0-9][\w-]*):", expanded, re.M))
+    for workflow in workflow_files():
+        for block in run_blocks(workflow.read_text()):
+            for line in block.splitlines():
+                if line.lstrip().startswith("#"):
+                    continue
+                for target in MAKE_TARGET.findall(line):
+                    if target not in targets:
+                        return f"{workflow.name}: make target {target!r} is not defined in Makefile"
+                for script in SCRIPT_REF.findall(line):
+                    if not (ROOT / script).is_file():
+                        return f"{workflow.name}: referenced script {script!r} does not exist"
+    return None
+
+
 def main() -> int:
     tests = [
         ("static gate rejects missing artifact and accepts a static build", test_static_gate),
@@ -293,10 +389,16 @@ def main() -> int:
         ("documentation index and IPC list are current", test_docs_sync),
         ("community and dependabot files exist", test_community_files),
         ("static analysis and UBSan gates are configured", test_static_analysis_gates),
+        ("workflow actions are SHA-pinned and pinned consistently", test_actions_are_pinned_and_consistent),
+        ("workflows declare least-privilege top-level permissions", test_workflows_use_least_privilege_permissions),
+        ("workflow commands reference existing make targets and scripts", test_workflow_commands_reference_existing_make_targets_and_scripts),
     ]
     failures = 0
     for name, test in tests:
-        detail = test()
+        try:
+            detail = test()
+        except Exception as exc:  # one broken check must not hide the rest
+            detail = f"raised {type(exc).__name__}: {exc}"
         if detail is None:
             print(f"PASS: {name}")
         else:
