@@ -307,7 +307,13 @@ cleanup() {
     fi
     exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Exit explicitly from signal handlers so the EXIT trap performs the cleanup
+# with the signal status. A trap on INT/TERM directly would run cleanup with
+# the status of whatever command happened to be running (often 0) and could
+# report an interrupted build as successful.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Step 1: Create raw image file
 log "Step 1/8: Allocating ${SIZE_MB}MB disk image..."
