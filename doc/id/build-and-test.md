@@ -40,10 +40,15 @@ biasa.
   `-D_FORTIFY_SOURCE=2` tanpa mengimplementasikannya (kebijakan yang sama
   dengan build default).
 
+## Membangun rootfs distro
+
+Build sebagai root meninggalkan rootfs milik root agar `doas` tetap `4755` dan file identitas tetap milik root; hanya artefak keluaran `initramfs.cpio.gz` dan `vmlinuz*` yang dikembalikan ke `SUDO_USER`. Build non-root selesai dengan peringatan kepemilikan eksplisit (file rootfs tetap milik builder, setuid `doas` tidak efektif) dan belum bisa dipakai sampai dibangun ulang sebagai root; pengelolaan `distro/` lewat `clean-distro` mungkin memerlukan sudo.
+
 ## Uji otomatis
 
 ```bash
 make lint                                     # lint pola/format + ShellCheck pada 13 skrip produksi
+make lint-shell                               # gate ShellCheck saja (fail-closed pada warning apa pun)
 make test                                     # 13 suite TEST_SCRIPTS: 8 butuh root/sudo + 5 tanpa root
 sudo -E BIN=./ninit-test sh ./scripts/smoke-test.sh          # 1) smoke test PID 1 (root)
 sudo -E BIN=./ninit-test sh ./scripts/test-sigterm.sh        # 2) SIGTERM sampai ke layanan (root)
@@ -63,6 +68,55 @@ make integration                                             # integrasi lintas 
 make test-lifecycle                                          # 9 skenario lifecycle QEMU (scripts/qemu_lifecycle.py)
 ```
 
+Detail gate ShellCheck: `make lint-shell` menjalankan
+`shellcheck -S warning -e SC3043,SC3013` terhadap tepat 13 skrip shell produksi
+(`build-package.sh`, `build-rootfs.sh`, `make-image.sh`, `provision-accounts.sh`,
+`run-qemu.sh`, `sane-account-recovery`, `sane-accounts`, `sane-firstboot`,
+`sane-install.sh`, `sane-reliability`, `spm`,
+`packages/ninit/x/usr/bin/sane-net`, `packages/ninit/x/usr/bin/sane-ctl`).
+Helper test, smoke, fuzz, dan file Python sengaja dikecualikan. `SC3043`
+(`local`) dan `SC3013` (`-ef`) adalah pengecualian terdokumentasi: tidak
+terdefinisi di POSIX ketat tetapi didukung semua shell target (dash, ash,
+BusyBox sh). Severity info/style tidak digate; warning apa pun menggagalkan
+build.
+
+Recovery boot bersifat fail-closed dan tetap dapat diakses: `reliability:once`,
+`recovery:once`, dan `firstboot:once` membawa `:on_fail=rescue`, sehingga exit
+nonzero (atau kegagalan spawn/timeout) menghentikan layanan boot hilir
+(`firstboot` dan `getty` tidak start pada filesystem yang belum diperbaiki)
+**dan** menyerahkan kendali ke rescue shell tersupervisi PID 1 bersama
+kegagalan config/dependensi.
+
+### Jumlah suite terukur (pass terakhir)
+
+Diukur pada head branch dengan `export PATH=/usr/sbin:/sbin:$PATH`. Suite
+privileged memakai `sudo -n -E` dan biner `ninit-test` ketat; dua suite paket
+dijalankan dari salinan scratch baru karena `test-build-package.sh` membangun
+ulang input BusyBox (jangan pernah menjalankannya di checkout bersama).
+
+| Suite | Invokasi | Hasil terukur |
+|---|---|---|
+| Zombie reap (500) | `sudo -E BIN=./ninit-test sh scripts/test-zombie-reap-500.sh` | 11 `[ OK ]`, 0 `[FAIL]` (`zombies_at_1s=0`, `I2 PASS`) |
+| Smoke test PID 1 | `sudo -E BIN=./ninit-test sh scripts/smoke-test.sh` | 7 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Propagasi SIGTERM | `sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Config / initctl | `sudo -E BIN=./ninit-test sh scripts/test-config.sh` | 219 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Harness laporan QEMU | `sh scripts/test-qemu-report.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Batas cgroup v2 | `sudo -E BIN=./ninit-test sh scripts/test-cgroup-limits.sh` | 91 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Pembersihan respawn | `sudo -E BIN=./ninit-test sh scripts/test-respawn-cleanup.sh` | 15 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Akun (tanpa root) | `sh scripts/test-accounts.sh` | 299 lulus, 0 gagal *(baseline sebelumnya)* |
+| Akun (root) | `sudo -n -E sh scripts/test-accounts.sh` | 301 lulus, 0 gagal *(baseline sebelumnya)* |
+| Reliability | `sh scripts/test-reliability.sh` | 772 lulus, 0 gagal *(baseline sebelumnya)* |
+| SPM | `bash scripts/test-spm.sh` | 36 lulus, 0 gagal *(baseline sebelumnya)* |
+| Build package | `bash scripts/test-build-package.sh` (scratch) | 13 lulus, 0 gagal *(baseline sebelumnya)* |
+| Build rootfs | `sh scripts/test-build-rootfs.sh` (scratch) | 25 lulus, 0 gagal *(baseline sebelumnya)* |
+| Jaringan | `sh scripts/test-network.sh` | 60 lulus, 0 gagal *(baseline sebelumnya)* |
+| Fault jaringan | `sh scripts/test-network-fault.sh` | 137 lulus, 0 gagal *(baseline sebelumnya)* |
+
+CI menjalankan seluruh baterai 13 suite `make test` (menjalankan
+`test-accounts.sh` di bawah `sudo -E` agar pemeriksaan kepemilikan root ikut
+dieksekusi). Baris bertanda *(baseline sebelumnya)* mencerminkan pengukuran
+integrasi sebelum branch ini.
+
 ### 1. Smoke test PID 1 (`scripts/smoke-test.sh`)
 
 Cara kerja:
@@ -77,7 +131,7 @@ Cara kerja:
        sh -c 'mount -t proc proc <root>/proc && exec chroot <root> /ninit'
    ```
 
-3. Menunggu sampai ninit benar-benar jalan (banner + `main loop siap`).
+3. Menunggu sampai ninit benar-benar jalan (banner + `main loop ready`).
 4. Mengirim `SIGTERM` ke PID 1 namespace lewat `kill` dari host, mengukur latensi.
 5. Memeriksa log dan keluar dengan status non-zero bila ada yang gagal.
 
@@ -86,7 +140,7 @@ Pemeriksaan yang dijalankan:
 | Pemeriksaan | Arti |
 |---|---|
 | banner `ninit start (PID 1)` | init benar-benar start sebagai PID 1 |
-| `main loop siap` | parsing konfigurasi + spawn awal berhasil, event loop jalan |
+| `main loop ready` | parsing konfigurasi + spawn awal berhasil, event loop jalan |
 | `started shell` | layanan dari `init.conf` dijalankan |
 | `graceful shutdown` | `SIGTERM` diproses dan jalur shutdown dieksekusi |
 | tidak ada respawn setelah shutdown | regresi "respawn saat shutdown" tidak kembali |
@@ -108,8 +162,8 @@ Script menyiapkan rootfs dengan satu layanan uji yang menutup diri lewat trap
 
 ```sh
 #!/bin/sh
-trap 'echo "Menerima SIGTERM, bye!"; exit 0' TERM
-echo "sigterm-service: jalan, menunggu SIGTERM (pid $$)"
+trap 'echo "Received SIGTERM, bye!"; exit 0' TERM
+echo "sigterm-service: waiting for SIGTERM (pid $$)"
 while true; do sleep 1; done
 ```
 
@@ -118,9 +172,9 @@ mengukur waktu dari `SIGTERM` sampai baris `exit status` muncul di log.
 
 | Pemeriksaan | Arti |
 |---|---|
-| `jalan, menunggu SIGTERM` | layanan uji benar-benar start |
+| `waiting for SIGTERM` | layanan uji benar-benar start |
 | bit `SIGTERM` (`0x4000`) tidak ada di `SigBlk` proses layanan | mask warisan PID 1 sudah dibersihkan di anak |
-| `Menerima SIGTERM, bye!` | trap milik layanan jalan → sinyal benar-benar diantarkan |
+| `Received SIGTERM, bye!` | trap milik layanan jalan → sinyal benar-benar diantarkan |
 | `exit status=0x0` dan tidak ada `0x9` | layanan keluar sendiri, bukan dibunuh paksa `SIGKILL` |
 | ack < 4000 ms (jendela grace 5000 ms) | shutdown tidak bergantung pada fallback `SIGKILL` |
 
@@ -130,11 +184,11 @@ penanda `[ -- ]`; pemeriksaan lain tetap menentukan hasil. Contoh log yang lulus
 
 ```
   | [2026-01-01 00:00:00] ninit: started sigterm-test (pid 3)
-  | [2026-01-01 00:00:00] [service] sigterm-service: jalan, menunggu SIGTERM (pid 3)
-  | [2026-01-01 00:00:00] ninit: main loop siap
+  | [2026-01-01 00:00:00] [service] sigterm-service: waiting for SIGTERM (pid 3)
+  | [2026-01-01 00:00:00] ninit: main loop ready
   | [2026-01-01 00:00:05] ninit: graceful shutdown (cmd=1126301404)
   | [2026-01-01 00:00:06] ninit: sigterm-test (pid 3) exit status=0x0
-  | [2026-01-01 00:00:06] [service] Menerima SIGTERM, bye!
+  | [2026-01-01 00:00:06] [service] Received SIGTERM, bye!
 ```
 
 ### 3. Uji konfigurasi & IPC (`scripts/test-config.sh`)
@@ -207,7 +261,7 @@ Kenapa ada: catatan PR #1 ("Temuan berikutnya") — `run-qemu.sh` mode otomatis
 bisa melaporkan LULUS padahal layanan console mati. Baris `started console`
 ditulis `spawn_service()` saat *fork*, bukan setelah `exec` berhasil, sehingga
 `console:respawn:/bin/does-not-exist` menghasilkan `started console` berulang
-(diselingi `exit status=0x7f00` dan `respawn ditunda`) sementara tiga pemeriksaan
+(diselingi `exit status=0x7f00` dan `respawn delayed`) sementara tiga pemeriksaan
 lama tetap cocok semua.
 
 Cara kerja: `scripts/run-qemu.sh` dijalankan dengan `REPORT_ONLY=1` terhadap
@@ -218,18 +272,18 @@ sehingga kegagalan tidak boleh datang dari pemeriksaan yang salah sasaran:
 | Skenario | Fixture | Hasil diharapkan |
 |---|---|---|
 | 1 | boot sehat (tiap baris ninit dobel: `/dev/kmsg` + stderr) | LULUS; `console start tepat satu PID` membuktikan deduplikasi baris |
-| 2 | console mati + respawn loop (pembuktian regresi PR #1) | GAGAL oleh 3 pemeriksaan liveness baru (PID unik, `exit status`, `respawn ditunda`) — sementara pemeriksaan lama tetap `[ OK ]`, bukti lama harness akan LULUS |
+| 2 | console mati + respawn loop (pembuktian regresi PR #1) | GAGAL oleh 3 pemeriksaan liveness baru (PID unik, `exit status`, `respawn delayed`) — sementara pemeriksaan lama tetap `[ OK ]`, bukti lama harness akan LULUS |
 | 3 | console keluar sekali, satu PID | GAGAL oleh pemeriksaan `exit status` saja |
 | 4 | kernel panic | GAGAL oleh `absent Kernel panic` |
 | 5 | `started console` tidak pernah muncul | GAGAL; hitungan PID unik = 0 |
-| 6 | `main loop siap` tidak pernah muncul | GAGAL; `ready_ms` kosong |
-| 7 | console sehat, service respawn LAIN (`web`) tertunda | LULUS; `web: respawn ditunda` tidak menyeret harness (check ter-scope ke console) |
+| 6 | `main loop ready` tidak pernah muncul | GAGAL; `ready_ms` kosong |
+| 7 | console sehat, layanan respawn LAIN (`web`) tertunda | LULUS; `web: respawn delayed` tidak menyeret harness (check ter-scope ke console) |
 
 Pemeriksaan liveness yang dijaga (ada di `report()` `scripts/run-qemu.sh`):
 jumlah PID unik pada `started console (pid N)` harus tepat satu; baris
-`console (pid N) exit status` dan `console: respawn ditunda` tidak boleh muncul.
-Pemeriksaan respawn **di-scope ke console** (bukan `respawn ditunda` generik):
-service respawn lain yang menunda jendela respawn adalah perilaku normal pada
+`console (pid N) exit status` dan `console: respawn delayed` tidak boleh muncul.
+Pemeriksaan respawn **di-scope ke console** (bukan `respawn delayed` generik):
+layanan respawn lain yang menunda jendela respawn adalah perilaku normal pada
 `init.conf` multi-layanan — pola global akan memberi GAGAL palsu (catatan
 review PR #6).
 
@@ -259,7 +313,7 @@ Cara kerja (butuh root; `sudo make test`):
 |---|---|---|
 | 1 | `boot:once` keluar 3 + `app:respawn:requires=boot` | `app` dibatalkan dan `started app` TIDAK pernah muncul |
 | 2 | `ping:once` (pemicu SIGCHLD) + `slow:once` tidur 4 s + `app:respawn:requires=slow` | baris `SLOW-DONE` mendahului `APP-START` di `/var/order` |
-| 3 | `boot:once` + `app:respawn:requires=boot`, `fork()` dipaksa EAGAIN | `boot` berakhir `FAILED` setelah maks. 3 percobaan, `app` dibatalkan, `main loop siap` tetap tercetak |
+| 3 | `boot:once` + `app:respawn:requires=boot`, `fork()` dipaksa EAGAIN | `boot` berakhir `FAILED` setelah maks. 3 percobaan, `app` dibatalkan, `main loop ready` tetap tercetak |
 
 Skenario 2 butuh layanan `ping`: tanpa peristiwa SIGCHLD, event loop lama
 memblokir di `ppoll()` tanpa timeout sampai `slow` selesai, sehingga jalur
@@ -292,9 +346,9 @@ Cara kerja (butuh root; `sudo make test`):
 | 2 | `pids_test:once:/bin/fork_test:pids_max=5` | Proses induk melakukan fork anak loop; setelah 5 proses dalam cgroup tercapai, fork berikutnya deterministik ditolak dengan `EAGAIN` (`EAGAIN_CONFIRMED count=4`); leaf cgroup dibersihkan setelah selesai. |
 | 3 | `leak:respawn:/bin/sh /bin/leak.sh` | Pemimpin layanan keluar setelah membuat proses anak background (`sleep 300 &`); `cgroup_kill_service` menyapu bersih seluruh proses orphan pada jeda `RESPAWN_DELAY` sebelum generasi baru dihidupkan (`LINGERING_ORPHANS=0`); leaf cgroup dibersihkan saat shutdown. |
 | 4 | `limits_audit:once:...:pids_max=20:cpu_max=50000 100000:memory_max=32M` | Nilai batas terbaca langsung dari filesystem leaf cgroup (`33554432` byte pada `memory.max`, `50000 100000` pada `cpu.max`, `20` pada `pids.max`), membuktikan controller terdelegasi dan parser mendukung urutan tag bebas. |
-| 5 | `valid_svc:once:...:memory_max=64M:cpu_max=50000 100000:pids_max=25` + opsi rusak (`64MB`, `-100M`, `corrupted!@#`, `invalid 100000`, `50000  100000`, `50000`, `-5`, `invalid`, `0`) | Parser menolak nilai rusak dengan log peringatan informatif (`tidak valid ..., batas diabaikan`), batas rusak TIDAK pernah diterapkan ke leaf cgroup, limit valid tetap diterapkan ke `valid_svc` (`VALID_OK`), event loop berjalan stabil, dan shutdown bersih. |
-| 6 | `svc_nested:once:...:pids_max=10` pada subtree control read-only (tiruan nested/container) | Kegagalan penulisan subtree control ditoleransi dengan log informatif `(toleransi nested/container)` tanpa menghentikan boot; layanan berhasil di-spawn (`NESTED_OK`), event loop tetap responsif, dan shutdown bersih. |
-| 7 | `boot_pr9:once:exit 0` + `app_dep:respawn:exit 0:requires=boot_pr9` dalam cgroup berbatas `pids.max=1` | Cgroup exhaustion memicu kegagalan `fork()` dengan `EAGAIN`; layanan `once` mencoba ulang hingga batas `MAX_SPAWN_RETRY` (3x) tanpa busy-loop, lalu bertransisi ke status `FAILED`; layanan dependen `app_dep` dibatalkan secara deterministik (`layanan 'app_dep' dibatalkan: dependensi 'boot_pr9' gagal`). |
+| 5 | `valid_svc:once:...:memory_max=64M:cpu_max=50000 100000:pids_max=25` + opsi rusak (`64MB`, `-100M`, `corrupted!@#`, `invalid 100000`, `50000  100000`, `50000`, `-5`, `invalid`, `0`) | Parser menolak nilai rusak dengan log peringatan informatif (`invalid ..., limit ignored`), batas rusak TIDAK pernah diterapkan ke leaf cgroup, limit valid tetap diterapkan ke `valid_svc` (`VALID_OK`), event loop berjalan stabil, dan shutdown bersih. |
+| 6 | `svc_nested:once:...:pids_max=10` pada subtree control read-only (tiruan nested/container) | Kegagalan penulisan subtree control ditoleransi dengan log informatif `(nested/container tolerant)` tanpa menghentikan boot; layanan berhasil di-spawn (`NESTED_OK`), event loop tetap responsif, dan shutdown bersih. |
+| 7 | `boot_pr9:once:exit 0` + `app_dep:respawn:exit 0:requires=boot_pr9` dalam cgroup berbatas `pids.max=1` | Cgroup exhaustion memicu kegagalan `fork()` dengan `EAGAIN`; layanan `once` mencoba ulang hingga batas `MAX_SPAWN_RETRY` (3x) tanpa busy-loop, lalu bertransisi ke status `FAILED`; layanan dependen `app_dep` dibatalkan secara deterministik (`service 'app_dep' cancelled: dependency 'boot_pr9' failed`). |
 | 8 | `orphan_maker:once:/bin/sh /bin/once_fork.sh` (menelurkan `sleep 300 &`) + `checker:once:...:requires=orphan_maker` | Saat layanan `once` keluar (`exit 0`), `cgroup_kill_service` menyapu bersih proses anak/orphan sebelum `rmdir`; leaf cgroup `orphan_maker` berhasil dihapus tanpa kegagalan `EBUSY` (`Device or resource busy`); layanan dependen `checker` memverifikasi tidak ada proses orphan yang bertahan (`LINGERING_ONCE_ORPHANS=0`), pembersihan leaf cgroup terjadi sebelum `graceful shutdown`, dan sistem shutdown bersih. |
 
 Pemakaian: `sudo sh ./scripts/test-cgroup-limits.sh` (sudah termasuk `make test`
@@ -321,9 +375,9 @@ Cara kerja (butuh root + QEMU; `sudo make integration`):
 |---|---|
 | `fstab: mount ... [data: size=1m] ok` | opsi data fstab benar-benar diteruskan ke `mount()` kernel |
 | `fstab: mount tmpfs -> /mnt/a b ... ok` | dekode escape oktal bekerja terhadap kernel nyata (regresi PR #3-C1) |
-| `dilewati (mountpoint duplikat` | entri duplikat tidak di-mount dua kali (regresi PR #3-C2) |
+| `skipped (duplicate mountpoint` | entri duplikat tidak di-mount dua kali (regresi PR #3-C2) |
 | `INTEGRATION-MOUNT-VISIBLE` | mount fstab terlihat dari `/proc/mounts` sudut pandang layanan |
-| urutan baris konsol | semua aktivitas `fstab:` mendahului service pertama dan `main loop siap` |
+| urutan baris konsol | semua aktivitas `fstab:` mendahului layanan pertama dan `main loop ready` |
 | `report()` LULUS | boot ber-fstab uji tetap memenuhi harness standar (bagian 4) |
 
 Catatan TCG: mode otomatis kini memakai `-cpu max` bila `/dev/kvm` tidak ada.
@@ -384,13 +438,13 @@ Workflow berjalan di runner `ubuntu-latest` dengan seluruh action ter-pin SHA pa
 | `unshare: cannot change ... filesystem propagation: Invalid argument` | Kernel menolak perubahan propagation; pakai varian `--mount --propagation private` seperti di atas. |
 | Proses uji perlu `SIGKILL` (exit 137) | `shutdown_all()` menunggu jendela grace 5 detik; beri `timeout -k` lebih panjang dari 5 detik, atau kirim `SIGUSR1`/`SIGUSR2` untuk jalur force. |
 | Exit code 124 dari `timeout` | Normal: proses berhenti sendiri setelah `SIGTERM`. |
-| `ninit harus dijalankan sebagai PID 1` | Dipanggil bukan sebagai PID 1; gunakan `unshare --pid --fork` (di dalam container juga perlu namespace PID baru). |
-| `cgroup: mkdir ... gagal: Permission denied` | Tidak berjalan sebagai root, atau `/sys/fs/cgroup` sudah dikelola sistem lain. Kegagalan ini hanya di-log; init tetap jalan. |
+| `ninit must be run as PID 1` | Dipanggil bukan sebagai PID 1; gunakan `unshare --pid --fork` (di dalam container juga perlu namespace PID baru). |
+| `cgroup: mkdir ... failed: Permission denied` | Tidak berjalan sebagai root, atau `/sys/fs/cgroup` sudah dikelola sistem lain. Kegagalan ini hanya di-log; init tetap jalan. |
 | Layanan tidak dapat dijalankan, `execl` gagal | `/bin/sh` tidak ada di rootfs; pasang busybox statis sebagai `/bin/sh`. |
 | Log layanan tidak muncul | `/run` harus ter-mount `tmpfs` (otomatis oleh `setup_pseudo_fs()`) dan layanan menulis ke stdout/stderr. |
 | Layanan `exit status=0x9` (dibunuh paksa) | `SIGTERM` tidak sampai ke layanan: mask sinyal warisan PID 1 tidak dibersihkan, atau layanan memang mengabaikan `SIGTERM`. Verifikasi dengan `sudo sh ./scripts/test-sigterm.sh`. |
 | `collect2: cannot find -lc` saat build | Libc statis tidak terpasang; gunakan `gcc-multilib`/`libc6-dev-static` sesuai distro. ninit membutuhkan libc yang mendukung fortify, jadi `musl-gcc` ditolak oleh probe hardening. |
 | Pesan fstab hanya di console, bukan di file log | Urutan yang disengaja: `mount_fstab()` berjalan sebelum `/var/log/ninit.log` dibuka. |
-| `FATAL: Dependensi '<x>' untuk '<y>' tidak ditemukan` | `:requires=` menunjuk layanan yang tidak ada di `/etc/init.conf` (termasuk bila barisnya terpotong karena melewati batas 64 layanan). Init masuk rescue shell; perbaiki konfigurasi lalu boot ulang. |
-| `FATAL: CYCLE DETECTED di <x> -> <y>` | Dependensi melingkar; pecahkan salah satu `:requires=` agar tidak ada siklus. |
-| `FATAL: Stack overflow pada topological sort!` | Jaring pengaman `sort_services()`; bila muncul pada konfigurasi < 64 layanan, laporkan sebagai bug. |
+| `FATAL: Dependency '<x>' for '<y>' not found` | `:requires=` menunjuk layanan yang tidak ada di `/etc/init.conf` (termasuk bila barisnya terpotong karena melewati batas 64 layanan). Init masuk rescue shell; perbaiki konfigurasi lalu boot ulang. |
+| `FATAL: CYCLE DETECTED at <x> -> <y>` | Dependensi melingkar; pecahkan salah satu `:requires=` agar tidak ada siklus. |
+| `FATAL: Stack overflow in topological sort!` | Jaring pengaman `sort_services()`; bila muncul pada konfigurasi < 64 layanan, laporkan sebagai bug. |
