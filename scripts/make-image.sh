@@ -756,9 +756,11 @@ elif cpio --help 2>&1 | grep -q -- '-0'; then
     CPIO_NULL="-0"
 fi
 
-# Pack initramfs into boot partition
+# Pack initramfs into boot partition. The ESP is mounted by root (directly or
+# via sudo), so hand the archive to it through $SUDO instead of redirecting as
+# the invoking user, who may not be able to write into the root-owned mount.
 # shellcheck disable=SC2086
-( cd "$INITRAMFS_STAGING" && find . -print0 | cpio $CPIO_NULL -o -H newc $CPIO_OWNER | gzip -9 > "$MNT_DIR/boot/initramfs.cpio.gz" )
+( cd "$INITRAMFS_STAGING" && find . -print0 | cpio $CPIO_NULL -o -H newc $CPIO_OWNER | gzip -9 ) | $SUDO tee "$MNT_DIR/boot/initramfs.cpio.gz" >/dev/null
 [ -s "$MNT_DIR/boot/initramfs.cpio.gz" ] || die "Failed to assemble initramfs.cpio.gz"
 rm -rf "$INITRAMFS_STAGING"
 INITRAMFS_STAGING=""
