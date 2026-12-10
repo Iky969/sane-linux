@@ -1488,7 +1488,7 @@ echo "ST1=$st1" > /var/ctl.txt
 
 /usr/bin/sane-ctl stop worker
 i=0
-while [ "$i" -lt 30 ]; do
+while [ "$i" -lt 100 ]; do
 	st=$(/usr/bin/sane-ctl status worker 2>/dev/null || true)
 	[ "$st" = "STOPPED" ] && break
 	sleep 0.1
@@ -1499,7 +1499,7 @@ echo "ST2=$st2" >> /var/ctl.txt
 
 /usr/bin/sane-ctl start worker
 i=0
-while [ "$i" -lt 30 ]; do
+while [ "$i" -lt 100 ]; do
 	st=$(/usr/bin/sane-ctl status worker 2>/dev/null || true)
 	[ "$st" = "RUNNING" ] && break
 	sleep 0.1
@@ -1510,7 +1510,7 @@ echo "ST3=$st3" >> /var/ctl.txt
 
 /usr/bin/sane-ctl restart worker
 i=0
-while [ "$i" -lt 30 ]; do
+while [ "$i" -lt 100 ]; do
 	st=$(/usr/bin/sane-ctl status worker 2>/dev/null || true)
 	[ "$st" = "RUNNING" ] && break
 	sleep 0.1
