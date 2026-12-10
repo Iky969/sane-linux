@@ -2211,6 +2211,37 @@ else
 	bad "26b no evidence that the failed-rotation recovery path ran"
 fi
 
+# --------------------------------------------------------------- scenario 27
+# A refused log FIFO must not hang service startup. PID 1 rejects the FIFO
+# (wrong owner), so the child must skip its blocking writer open and still exec
+# (console fallback) instead of waiting forever for a reader.
+printf '\n== 27. refused log FIFO does not hang service startup ==\n'
+start_root logfifo-bad
+$SUDO mkfifo "$ROOT/run/log.fifo"
+$SUDO chown 65534:65534 "$ROOT/run/log.fifo"
+printf 'ok:once:/bin/sh -c "echo ran > /var/ran.out"\n' > "$ROOT/etc/init.conf"
+$SUDO chown 0:0 "$ROOT/etc/init.conf"
+$SUDO chmod 0644 "$ROOT/etc/init.conf"
+run_init
+if wait_for 'main loop ready'; then
+	ok "27: PID 1 reached the main loop with the log FIFO refused"
+else
+	bad "27: PID 1 did not reach the main loop"
+fi
+i=0
+while [ "$i" -lt $((READY_TIMEOUT * 10)) ] && [ ! -f "$ROOT/var/ran.out" ]; do
+	sleep 0.1
+	i=$((i + 1))
+done
+if [ -f "$ROOT/var/ran.out" ]; then
+	ok "27: service still started (child did not block on the refused FIFO)"
+else
+	bad "27: service never started (child blocked opening the refused FIFO)"
+fi
+init_pid=$(find_init_pid || true)
+INIT_PID="${init_pid:-}"
+stop_init
+
 # --------------------------------------------------------------- summary
 printf '\n== log 1a (dependency order) ==\n'
 sed 's/^/  | /' "$LOG1"

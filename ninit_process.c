@@ -248,8 +248,10 @@ static int spawn_service(service_t *svc)
         int fd = open("/dev/null", O_RDONLY);
         if (fd >= 0) { dup2(fd, 0); if (fd > 0) close(fd); }
 
-        /* Open FIFO blocking (without O_NONBLOCK) so child stdout/stderr does not return EAGAIN */
-        fd = open("/run/log.fifo", O_WRONLY);
+        /* Open FIFO blocking (without O_NONBLOCK) so child stdout/stderr does not return EAGAIN.
+           Skip it when PID 1 refused the log endpoint: with no reader the blocking open
+           would wait before exec and the console fallback below would never run. */
+        fd = (g_log_fifo_fd >= 0) ? open("/run/log.fifo", O_WRONLY) : -1;
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
         else {
             fd = open("/dev/console", O_WRONLY);

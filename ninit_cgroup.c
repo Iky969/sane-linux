@@ -99,10 +99,17 @@ static const char *get_cgroup_base(void)
         }
     }
     /* Never silently ignore an explicit isolation request: falling back to the
-       host default is exactly what the override exists to prevent. */
-    if (env)
+       host default is exactly what the override exists to prevent. A rejected
+       override must not reuse leaf names that a real run may own (setup would
+       kill their members), so fall back to a unique per-process subtree. */
+    if (env) {
+        snprintf(cgroup_base_buf, sizeof(cgroup_base_buf),
+                 "%sninit-rejected-%d", CGROUP_BASE_PREFIX, (int)getpid());
+        cgroup_base_ptr = cgroup_base_buf;
         init_log("cgroup: NINIT_CGROUP_BASE '%s' rejected, using %s",
-                 env, CGROUP_BASE_DEFAULT);
+                 env, cgroup_base_ptr);
+        return cgroup_base_ptr;
+    }
 #else
     /* Production build: the override is not compiled in. Say so out loud if the
        environment tries anyway, so a mis-built binary is obvious in the log
