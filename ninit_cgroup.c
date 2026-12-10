@@ -109,8 +109,14 @@ static const char *get_cgroup_base(void)
    state. Returns 1 if name is safe, 0 if rejected. */
 static int cgroup_name_safe(const char *name)
 {
-    if (!name || name[0] == '\0' || strcmp(name, ".") == 0 ||
-        strcmp(name, "..") == 0 || strstr(name, "..") != NULL) {
+    /* '/' must be rejected even though parse_config already refuses it:
+       it turns the leaf name into a path. "a/b" aliases the leaf of "a",
+       and "/" resolves back to CGROUP_BASE itself, so a kill or rmdir on
+       such a name would act on the whole hierarchy instead of one leaf.
+       This is the second line of defense (SANE-06-02). */
+    if (!name || name[0] == '\0' || strchr(name, '/') != NULL ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+        strstr(name, "..") != NULL) {
         init_log("cgroup: service name '%s' invalid, cgroup operation aborted",
                  name ? name : "(null)");
         return 0;
