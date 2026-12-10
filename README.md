@@ -23,13 +23,14 @@ Minimal Linux Distribution with ninit Init System
 *[English](README.md) | [Bahasa Indonesia](README.id.md)*
 
 **S.A.N.E** is a minimal Linux distribution built from scratch in this repository.
-At its core is `ninit`, a compact init system (PID 1) written in a single C file
-with zero dependencies beyond libc: it parses service configurations, spawns
-and supervises services, moves processes into cgroup v2 leaves, mounts
-filesystems declared in `/etc/fstab`, and orchestrates clean system shutdown.
+At its core is `ninit`, a compact init system (PID 1) written in C as a unity
+build (`ninit.c` plus the `ninit_*.c` modules) with zero dependencies beyond
+libc: it parses service configurations, spawns and supervises services, moves
+processes into cgroup v2 leaves, mounts filesystems declared in `/etc/fstab`,
+and orchestrates clean system shutdown.
 
 This repository contains the complete S.A.N.E Linux distribution:
-- **`ninit`**: A compact, static init system (PID 1) in [`ninit.c`](ninit.c) (±3100 lines) with cgroup v2 resource limits, fail-closed privilege drop (`:user=`/`:group=`), line-by-line `/run/initctl` IPC, stop grace escalation, and supervised emergency shell.
+- **`ninit`**: A compact, static init system (PID 1) in [`ninit.c`](ninit.c) and its `ninit_*.c` modules (~4200 lines) with cgroup v2 resource limits, fail-closed privilege drop (`:user=`/`:group=`), line-by-line `/run/initctl` IPC, stop grace escalation, and supervised emergency shell.
 - **`spm`**: S.A.N.E Package Manager ([`scripts/spm`](scripts/spm)), a POSIX `/bin/sh` package manager featuring atomic staging via `rename(2)` / anti-`ETXTBSY`, SHA-256 integrity verification against the checksum manifest bundled in the same archive (corruption detection, **not** signature verification — see [SECURITY.md](SECURITY.md)), power-cut journal recovery, and reverse dependency tracking.
 - **Distro & Image Builder**: Automated rootfs builder (`scripts/build-rootfs.sh`), GPT disk image generator (`scripts/make-image.sh`), and offline live installer (`scripts/sane-install.sh`) supporting dual Limine BIOS and UEFI GPT boots.
 
@@ -196,7 +197,7 @@ Full details (grammar, option tables, signals, and the 64-service limit) are doc
 ## Repository Structure
 
 ```
-ninit.c                       Complete init system (single C file)
+ninit.c + ninit_*.c           Init system sources (unity build: ninit.c includes the modules)
 Makefile                      make / make test / make lint / make clean
 scripts/smoke-test.sh         Automated PID 1 test in isolated chroot + unshare
 scripts/test-sigterm.sh       Verifies SIGTERM delivery to services (not SIGKILL)

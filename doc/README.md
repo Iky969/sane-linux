@@ -2,7 +2,7 @@
 
 *[English](README.md) | [Bahasa Indonesia](id/README.md)*
 
-`ninit` is a minimal init system (PID 1) in a **single C file** with zero dependencies beyond libc. Designed for experimental distribution and operating system construction: it reads service definitions, spawns and supervises them, isolates processes into cgroup v2 leaves, mounts filesystems from `/etc/fstab`, and powers down or restarts cleanly.
+`ninit` is a minimal init system (PID 1) written as a **unity build** (`ninit.c` includes the `ninit_*.c` modules) with zero dependencies beyond libc. Designed for experimental distribution and operating system construction: it reads service definitions, spawns and supervises them, isolates processes into cgroup v2 leaves, mounts filesystems from `/etc/fstab`, and powers down or restarts cleanly.
 
 For a high-level overview, quick start guide, and configuration examples, see the **[main README at the repository root](../README.md)**. This directory contains detailed technical documentation:
 
@@ -39,7 +39,7 @@ For a high-level overview, quick start guide, and configuration examples, see th
 
 ```
 README.md                     Project overview and quickstart (GitHub landing page)
-ninit.c                       Complete init system implementation (single C file)
+ninit.c + ninit_*.c           Init system sources (unity build: ninit.c includes the modules)
 Makefile                      make / make test / make lint / make clean
 scripts/smoke-test.sh         Automated PID 1 test in isolated chroot + unshare
 scripts/test-sigterm.sh       Verifies SIGTERM delivery to service processes
