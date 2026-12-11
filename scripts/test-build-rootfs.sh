@@ -133,10 +133,25 @@ guard_refuses "guard refuses ROOTFS=/" "/"
 guard_refuses "guard refuses /etc" "/etc"
 guard_refuses "guard refuses /etc/../etc after normalization" "/etc/../etc"
 guard_refuses "guard refuses // after normalization" "//"
+guard_refuses "guard refuses nested /etc/ssh" "/etc/ssh"
+guard_refuses "guard refuses nested /usr/lib" "/usr/lib"
+guard_refuses "guard refuses nested /boot/efi" "/boot/efi"
+guard_refuses "guard refuses nested /var/lib" "/var/lib"
 guard_refuses "guard refuses the repo root" "$REPO_ROOT"
 guard_refuses "guard refuses the builder home" "$EXPECT_HOME"
 guard_refuses "guard refuses an ancestor of the builder home" "$T"
 guard_refuses "guard refuses a relative path" "relative-rootfs"
+# A final-component symlink is safe: rm -rf removes the link, not its target,
+# and -ms makes the guard validate exactly that path.
+ln -sfn /etc "$T/guard-link"
+if ( ROOTFS="$T/guard-link" HOME="$EXPECT_HOME"; check_rootfs_path ) >/dev/null 2>&1; then
+	pass "guard accepts a final-component symlink (rm removes only the link)"
+else
+	fail "guard accepts a final-component symlink (rm removes only the link)"
+fi
+# An intermediate symlink IS followed by rm, so it must be refused.
+ln -sfn /etc "$T/guard-dirlink"
+guard_refuses "guard refuses a path below an intermediate symlink into /etc" "$T/guard-dirlink/sub"
 if ( ROOTFS="$T/distro/rootfs" HOME="$EXPECT_HOME"; check_rootfs_path ); then
 	pass "guard accepts the normal rootfs path"
 else

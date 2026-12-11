@@ -66,7 +66,7 @@ BB_SHA256=${BB_SHA256-b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e4
 die()  { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 # BB_VERSION is embedded in $BUILD_DIR/busybox-$BB_VERSION (removed with
 # rm -rf) and in the tarball/cache paths: a '/' or '..' escapes those dirs.
-case $BB_VERSION in
+case "$BB_VERSION" in
 	''|*/*|*..*)
 		die "BB_VERSION must be a plain version string without '/' or '..': '$BB_VERSION'" ;;
 esac
@@ -680,12 +680,24 @@ check_rootfs_path() {
 	esac
 	# Normalize first: a raw string blocklist is bypassed by '//', '/etc/../etc'
 	# or '$HOME/..', and rm -rf still deletes the resolved path.
-	ROOTFS=$(realpath -m -- "$ROOTFS") || die "cannot resolve ROOTFS: $ROOTFS"
+	# Resolve every component EXCEPT the final one: rm -rf removes a symlink
+	# itself but follows intermediate components. (realpath -s cannot be used:
+	# in coreutils >= 9 it means --no-symlinks and would leave an intermediate
+	# link into a system directory unresolved.)
+	rootfs_dir=$(realpath -m -- "$(dirname -- "$ROOTFS")") || die "cannot resolve ROOTFS: $ROOTFS"
+	ROOTFS="${rootfs_dir%/}/$(basename -- "$ROOTFS")"
+	if [ "$ROOTFS" = "//" ]; then ROOTFS="/"; fi
 	home_norm=$(realpath -m -- "${HOME:-/nonexistent}")
 	repo_norm=$(realpath -m -- "$REPO_ROOT")
 	case "$ROOTFS" in
 		""|"/"|"/etc"|"/usr"|"/boot"|"/var"|"/home"|"$home_norm"|"$repo_norm")
 			die "refusing to clear unsafe ROOTFS path: ${ROOTFS:-<empty>}" ;;
+	esac
+	# Nested system paths are just as destructive: /etc/ssh, /usr/lib,
+	# /boot/efi or /var/lib would pass an exact-match blocklist.
+	case "$ROOTFS" in
+		/etc/*|/usr/*|/boot/*|/var/*)
+			die "refusing to clear ROOTFS under a system directory: $ROOTFS" ;;
 	esac
 	# Deleting an ancestor of the home directory or the repository is just as
 	# destructive as deleting the path itself.

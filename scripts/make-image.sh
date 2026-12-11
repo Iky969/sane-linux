@@ -100,8 +100,13 @@ avail_kb=$(df -Pk "$(dirname "$OUTPUT_FILE")" | awk 'NR==2 {print $4}')
 case "$avail_kb" in ''|*[!0-9]*) avail_kb=0 ;; esac
 reclaim_kb=0
 if [ -f "$OUTPUT_FILE" ]; then
-    reclaim_kb=$(du -k "$OUTPUT_FILE" | awk '{print $1}')
-    case "$reclaim_kb" in ''|*[!0-9]*) reclaim_kb=0 ;; esac
+    # Blocks are only reclaimed when the last hardlink goes away: with another
+    # link in place `rm -f` frees nothing, so crediting them would accept an
+    # image that cannot fit.
+    if [ "$(stat -c %h "$OUTPUT_FILE" 2>/dev/null || echo 1)" -le 1 ]; then
+        reclaim_kb=$(du -k "$OUTPUT_FILE" | awk '{print $1}')
+        case "$reclaim_kb" in ''|*[!0-9]*) reclaim_kb=0 ;; esac
+    fi
 fi
 if [ $((avail_kb + reclaim_kb)) -lt $((SIZE_MB * 1024)) ]; then
     die "Not enough free space for a ${SIZE_MB}MB image in $(dirname "$OUTPUT_FILE") (need $((SIZE_MB * 1024)) KiB, have $((avail_kb + reclaim_kb)) KiB)"

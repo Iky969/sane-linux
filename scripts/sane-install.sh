@@ -470,6 +470,13 @@ if [ "$UNATTENDED" -ne 1 ]; then
     esac
 fi
 
+# The partition table is rewritten below and the kernel view must be refreshed
+# afterwards. If no tool can do that, abort BEFORE erasing anything: a disk
+# with a new table and no filesystems is worse than an untouched one.
+if ! command -v blockdev >/dev/null 2>&1 && ! command -v partprobe >/dev/null 2>&1; then
+    die "neither blockdev nor partprobe is available to re-read the partition table; refusing to repartition $TARGET"
+fi
+
 # Step 1: Partitioning target disk with GPT
 log "Step 1/6: Partitioning $TARGET with GUID Partition Table (GPT)..."
 "$SGDISK_BIN" -Z "$TARGET" >/dev/null
@@ -725,6 +732,9 @@ if [ -n "$NOTICE_BASE" ]; then
     install -m 0644 "$NOTICE_BASE/SOURCE-OFFER.md" \
         "$TARGET_ROOT/usr/share/doc/sane-linux/SOURCE-OFFER.md"
     cp -a "$NOTICE_BASE/licenses/." "$TARGET_ROOT/usr/share/doc/sane-linux/licenses/"
+else
+    printf 'WARNING: license notices not found (need THIRD_PARTY_LICENSES.md, SOURCE-OFFER.md and licenses/ in one of: %s); notices not installed\n' \
+        "$REPO_ROOT $SCRIPT_DIR/.. /usr/share/doc/sane-linux /usr/share/sane-install" >&2
 fi
 
 # Single source of truth for identity files + account utilities.
