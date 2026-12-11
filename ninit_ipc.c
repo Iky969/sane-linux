@@ -8,16 +8,46 @@
 
 /* ---------- setup IPC (FIXED: O_RDWR) ---------- */
 /* T8B: O_CLOEXEC mandatory on PID 1 control fds to prevent leaks to child
-   services (SANE-06-01). O_RDWR ensures the FIFO always has an active reader. */
+   services (SANE-06-01). O_RDWR ensures the FIFO always has an active reader.
+
+   A pre-existing path is not trusted just because open() succeeds: poll() on a
+   regular file is ALWAYS ready, so the event loop would spin at 100% CPU and
+   the file contents would be parsed as commands. Only a FIFO owned by this
+   process is accepted; its documented 0600 mode is enforced even when it was
+   created earlier (mkfifo() only applies the mode at creation, minus umask). */
+static int setup_control_fifo(const char *path)
+{
+    struct stat st;
+    int fd;
+
+    if (mkfifo(path, 0600) < 0 && errno != EEXIST) {
+        init_log("Warning: mkfifo %s failed: %s", path, strerror(errno));
+        return -1;
+    }
+    fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        init_log("Warning: open %s failed: %s", path, strerror(errno));
+        return -1;
+    }
+    if (fstat(fd, &st) < 0 || !S_ISFIFO(st.st_mode) || st.st_uid != geteuid()) {
+        init_log("Warning: %s is not a trusted FIFO, refusing to use it", path);
+        close(fd);
+        return -1;
+    }
+    if (fchmod(fd, 0600) < 0) {
+        init_log("Warning: fchmod %s failed: %s", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return move_fd_above_stdio(fd, 1);
+}
 static int setup_initctl(void)
 {
-    mkfifo("/run/initctl", 0600);
-    return move_fd_above_stdio(open("/run/initctl", O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW), 1);
+    return setup_control_fifo("/run/initctl");
 }
 static int setup_log_fifo(void)
 {
-    mkfifo("/run/log.fifo", 0600);
-    return move_fd_above_stdio(open("/run/log.fifo", O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW), 1);
+    return setup_control_fifo("/run/log.fifo");
 }
 
 static void initctl_stop_service(const char *name)

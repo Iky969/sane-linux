@@ -44,6 +44,23 @@ static void enable_cgroup_subtree(const char *path)
 
 #ifdef NINIT_TESTING
 static char cgroup_base_buf[256];   /* storage for the NINIT_CGROUP_BASE override */
+
+/* Reject "." and ".." components: the kernel normalizes them, so
+   "/sys/fs/cgroup/." would pass the prefix check and then act on the host
+   hierarchy root. */
+static int cgroup_path_components_safe(const char *path)
+{
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - start);
+        if (n == 1 && start[0] == '.') return 0;
+        if (n == 2 && start[0] == '.' && start[1] == '.') return 0;
+    }
+    return 1;
+}
 #endif
 static const char *cgroup_base_ptr = NULL;
 
@@ -61,16 +78,36 @@ static const char *get_cgroup_base(void)
     const char *env = getenv("NINIT_CGROUP_BASE");
     if (env && env[0] == '/' &&
         strncmp(env, CGROUP_BASE_PREFIX, strlen(CGROUP_BASE_PREFIX)) == 0 &&
-        strstr(env, "..") == NULL &&
+        cgroup_path_components_safe(env) &&
         strlen(env) < sizeof(cgroup_base_buf)) {
-        strncpy(cgroup_base_buf, env, sizeof(cgroup_base_buf) - 1);
-        cgroup_base_buf[sizeof(cgroup_base_buf) - 1] = 0;
-        /* Strip trailing slashes */
-        size_t len = strlen(cgroup_base_buf);
-        while (len > 1 && cgroup_base_buf[len - 1] == '/')
-            cgroup_base_buf[--len] = 0;
+        /* Refuse the hierarchy root itself ("/sys/fs/cgroup" or
+           "/sys/fs/cgroup/"): using it would enable controllers on the host
+           root and create/kill leaves next to real system cgroups. The
+           override must name a cgroup BELOW the mount point. */
+        const char *below = env + strlen(CGROUP_BASE_PREFIX);
+        while (*below == '/') below++;
+        if (*below != '\0') {
+            strncpy(cgroup_base_buf, env, sizeof(cgroup_base_buf) - 1);
+            cgroup_base_buf[sizeof(cgroup_base_buf) - 1] = 0;
+            /* Strip trailing slashes */
+            size_t len = strlen(cgroup_base_buf);
+            while (len > 1 && cgroup_base_buf[len - 1] == '/')
+                cgroup_base_buf[--len] = 0;
+            cgroup_base_ptr = cgroup_base_buf;
+            init_log("cgroup: base path overridden: %s", cgroup_base_ptr);
+            return cgroup_base_ptr;
+        }
+    }
+    /* Never silently ignore an explicit isolation request: falling back to the
+       host default is exactly what the override exists to prevent. A rejected
+       override must not reuse leaf names that a real run may own (setup would
+       kill their members), so fall back to a unique per-process subtree. */
+    if (env) {
+        snprintf(cgroup_base_buf, sizeof(cgroup_base_buf),
+                 "%sninit-rejected-%d", CGROUP_BASE_PREFIX, (int)getpid());
         cgroup_base_ptr = cgroup_base_buf;
-        init_log("cgroup: base path overridden: %s", cgroup_base_ptr);
+        init_log("cgroup: NINIT_CGROUP_BASE '%s' rejected, using %s",
+                 env, cgroup_base_ptr);
         return cgroup_base_ptr;
     }
 #else
@@ -96,8 +133,14 @@ static const char *get_cgroup_base(void)
    state. Returns 1 if name is safe, 0 if rejected. */
 static int cgroup_name_safe(const char *name)
 {
-    if (!name || name[0] == '\0' || strcmp(name, ".") == 0 ||
-        strcmp(name, "..") == 0 || strstr(name, "..") != NULL) {
+    /* '/' must be rejected even though parse_config already refuses it:
+       it turns the leaf name into a path. "a/b" aliases the leaf of "a",
+       and "/" resolves back to CGROUP_BASE itself, so a kill or rmdir on
+       such a name would act on the whole hierarchy instead of one leaf.
+       This is the second line of defense (SANE-06-02). */
+    if (!name || name[0] == '\0' || strchr(name, '/') != NULL ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+        strstr(name, "..") != NULL) {
         init_log("cgroup: service name '%s' invalid, cgroup operation aborted",
                  name ? name : "(null)");
         return 0;
