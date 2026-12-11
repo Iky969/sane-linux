@@ -9,7 +9,8 @@
 #   BUSYBOX_FORCE=1 JOBS=4 sh ./scripts/build-rootfs.sh  # force a rebuild
 #
 # Variabel:
-#   DISTRO_DIR=distro        working directory (cache/, build/, rootfs/, initramfs)
+#   DISTRO_DIR=distro        working directory (build/, rootfs/, initramfs)
+#   CACHE_DIR=$REPO_ROOT/distro/cache   download cache (busybox tarball, kernel modules)
 #   ROOTFS=$DISTRO_DIR/rootfs
 #   BB_VERSION=1.36.1        busybox source version
 #   BB_SHA256=<hash>         official tarball checksum (required; an empty
@@ -48,19 +49,14 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 
 DISTRO_DIR=${DISTRO_DIR:-$REPO_ROOT/distro}
-CACHE_DIR=${CACHE_DIR:-$DISTRO_DIR/cache}
+# The download cache is shared repo state (busybox tarball, storage modules),
+# the same distro/cache the other builders use: keep it anchored at the repo
+# even when DISTRO_DIR points at an isolated build tree (tests, QEMU scenarios).
+CACHE_DIR=${CACHE_DIR:-$REPO_ROOT/distro/cache}
 BUILD_DIR=${BUILD_DIR:-$DISTRO_DIR/build}
 ROOTFS=${ROOTFS:-$DISTRO_DIR/rootfs}
 INITRAMFS=${INITRAMFS:-$DISTRO_DIR/initramfs.cpio.gz}
 PKG_INSTALL=$BUILD_DIR/busybox-install
-
-# Package payloads are build outputs and live in a release asset. The rootfs
-# needs the prebuilt doas/wpa_supplicant payloads when available; source builds
-# remain possible with SANE_PREBUILT_MODE=none. Skip this when the script is
-# sourced for its library functions (the test harness sets this flag).
-if [ "${BUILD_ROOTFS_LIB_ONLY:-0}" != "1" ]; then
-    sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
-fi
 
 BB_VERSION=${BB_VERSION:-1.36.1}
 BB_URL=${BB_URL:-https://busybox.net/downloads/busybox-$BB_VERSION.tar.bz2}
@@ -68,6 +64,12 @@ BB_URL=${BB_URL:-https://busybox.net/downloads/busybox-$BB_VERSION.tar.bz2}
 # invalid and must not fall back to that default.
 BB_SHA256=${BB_SHA256-b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314}
 die()  { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+# BB_VERSION is embedded in $BUILD_DIR/busybox-$BB_VERSION (removed with
+# rm -rf) and in the tarball/cache paths: a '/' or '..' escapes those dirs.
+case "$BB_VERSION" in
+	''|*/*|*..*)
+		die "BB_VERSION must be a plain version string without '/' or '..': '$BB_VERSION'" ;;
+esac
 # R1: BusyBox must come over https and its checksum is mandatory; an empty
 # BB_SHA256 used to silently skip verification.
 case "$BB_URL" in
@@ -77,6 +79,17 @@ esac
 if ! printf '%s' "$BB_SHA256" | grep -qE '^[0-9a-fA-F]{64}$'; then
 	die "BB_SHA256 must be a 64-digit hex checksum (empty value is not allowed)"
 fi
+
+# Package payloads are build outputs and live in a release asset. The rootfs
+# needs the prebuilt doas/wpa_supplicant payloads when available; source builds
+# remain possible with SANE_PREBUILT_MODE=none. Skip this when the script is
+# sourced for its library functions (the test harness sets this flag), and
+# fetch only after the BB_* inputs above were validated: a bad checksum must
+# fail before any download is attempted.
+if [ "${BUILD_ROOTFS_LIB_ONLY:-0}" != "1" ]; then
+	sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
+fi
+
 BUSYBOX_MODE=${BUSYBOX_MODE:-auto}
 BUSYBOX_PREBUILT=${BUSYBOX_PREBUILT:-/bin/busybox}
 BUSYBOX_FORCE=${BUSYBOX_FORCE:-0}
@@ -131,9 +144,12 @@ build_busybox_source() {
 
 	download "$BB_URL" "$tarball" || return 1
 	if [ -n "$BB_SHA256" ]; then
-		actual=$(sha256sum "$tarball" | cut -d' ' -f1)
-		[ "$actual" = "$BB_SHA256" ] || die "busybox checksum mismatch:
-  expected $BB_SHA256
+		# The validation above accepts A-F, but sha256sum always prints
+		# lowercase: compare normalized values.
+		expected_bb_sha=$(printf '%s' "$BB_SHA256" | tr 'A-F' 'a-f')
+		actual=$(sha256sum "$tarball" | cut -d' ' -f1 | tr 'A-F' 'a-f')
+		[ "$actual" = "$expected_bb_sha" ] || die "busybox checksum mismatch:
+  expected $expected_bb_sha
   got      $actual"
 		info "tarball checksum matches (sha256)"
 	else
@@ -449,10 +465,10 @@ install_networking() {
 	[ -n "$kver" ] || kver="6.6.134-0-virt"
 
 	local mod_src=""
-	if [ -d "$REPO_ROOT/distro/cache/storage-modules/modules/$kver" ]; then
-		mod_src="$REPO_ROOT/distro/cache/storage-modules/modules/$kver"
-	elif [ -d "$REPO_ROOT/distro/cache/storage-modules" ]; then
-		mod_src="$REPO_ROOT/distro/cache/storage-modules"
+	if [ -d "$CACHE_DIR/storage-modules/modules/$kver" ]; then
+		mod_src="$CACHE_DIR/storage-modules/modules/$kver"
+	elif [ -d "$CACHE_DIR/storage-modules" ]; then
+		mod_src="$CACHE_DIR/storage-modules"
 	elif [ -d "$REPO_ROOT/packages/kernel/x/lib/modules" ]; then
 		mod_src="$REPO_ROOT/packages/kernel/x/lib/modules"
 	fi
@@ -653,6 +669,72 @@ summary() {
 	info "boot in QEMU: sh ./scripts/run-qemu.sh"
 }
 
+# Validate and normalize ROOTFS before the destructive rm -rf: refuse system
+# paths, the repo root itself, and the builder's home. (A rootfs *under* the
+# repo, e.g. $REPO_ROOT/distro/rootfs, is the normal case and is allowed.)
+# Sets ROOTFS to the normalized absolute path.
+check_rootfs_path() {
+	case "$ROOTFS" in
+		/*) ;;
+		*) die "ROOTFS must be an absolute path: $ROOTFS" ;;
+	esac
+	# Newlines would be dropped by the command substitutions below, so the
+	# validated path could differ from the one rm deletes: reject them first.
+	newline=$(printf '\n_'); newline=${newline%_}
+	case "$ROOTFS" in
+		*"$newline"*) die "ROOTFS must not contain a newline: $ROOTFS" ;;
+	esac
+	# Normalize first: a raw string blocklist is bypassed by '//', '/etc/../etc'
+	# or '$HOME/..', and rm -rf still deletes the resolved path.
+	# Resolve every component EXCEPT the final one: rm -rf removes a symlink
+	# itself but follows intermediate components. (realpath -s cannot be used:
+	# in coreutils >= 9 it means --no-symlinks and would leave an intermediate
+	# link into a system directory unresolved.)
+	rootfs_dir=$(realpath -m -- "$(dirname -- "$ROOTFS")" && printf x) || die "cannot resolve ROOTFS: $ROOTFS"
+	rootfs_dir=${rootfs_dir%x}
+	# realpath prints one trailing newline; $(...) strips it, so a symlink
+	# target ending in a newline would make the validated path differ from the
+	# resolved one. The sentinel kept it: drop exactly one newline, then any
+	# newline left is part of the path and is refused.
+	rootfs_dir=${rootfs_dir%"$newline"}
+	case "$rootfs_dir" in
+		*"$newline"*) die "ROOTFS resolves to a path containing a newline: $rootfs_dir" ;;
+	esac
+	ROOTFS="${rootfs_dir%/}/$(basename -- "$ROOTFS")"
+	if [ "$ROOTFS" = "//" ]; then ROOTFS="/"; fi
+	# A final '.' or '..' is not a symlink: rm resolves it to the directory
+	# itself, so it must be resolved fully before the blocklist checks.
+	case "$(basename -- "$ROOTFS")" in
+		.|..)
+			ROOTFS=$(realpath -m -- "$ROOTFS" && printf x) || die "cannot resolve ROOTFS: $ROOTFS"
+			ROOTFS=${ROOTFS%x}
+			ROOTFS=${ROOTFS%"$newline"}
+			case "$ROOTFS" in
+				*"$newline"*) die "ROOTFS resolves to a path containing a newline: $ROOTFS" ;;
+			esac
+			;;
+	esac
+	home_norm=$(realpath -m -- "${HOME:-/nonexistent}")
+	repo_norm=$(realpath -m -- "$REPO_ROOT")
+	case "$ROOTFS" in
+		""|"/"|"/etc"|"/usr"|"/boot"|"/var"|"/home"|"$home_norm"|"$repo_norm")
+			die "refusing to clear unsafe ROOTFS path: ${ROOTFS:-<empty>}" ;;
+	esac
+	# Nested system paths are just as destructive: /etc/ssh, /usr/lib,
+	# /boot/efi or /var/lib would pass an exact-match blocklist.
+	case "$ROOTFS" in
+		/etc/*|/usr/*|/boot/*|/var/*)
+			die "refusing to clear ROOTFS under a system directory: $ROOTFS" ;;
+	esac
+	# Deleting an ancestor of the home directory or the repository is just as
+	# destructive as deleting the path itself.
+	for protected in "$home_norm" "$repo_norm"; do
+		case "$protected" in
+			"$ROOTFS"|"$ROOTFS"/*) die "refusing to clear ROOTFS '$ROOTFS': it contains '$protected'" ;;
+		esac
+	done
+}
+
 # Allow sourcing for function definitions only, so regression tests can call
 # link_applet / install_busybox directly without running a full build.
 if [ "${BUILD_ROOTFS_LIB_ONLY:-0}" = 1 ]; then
@@ -673,6 +755,7 @@ need readelf "binutils"
 need gzip
 need du "coreutils"
 need install "coreutils"
+need realpath "coreutils"
 if [ "$BUSYBOX_MODE" != prebuilt ]; then
 	command -v bzip2 >/dev/null 2>&1 || need bzip2 "for .tar.bz2 tarballs"
 fi
@@ -686,18 +769,8 @@ resolve_busybox
 # The rootfs is always rebuilt from scratch so its contents are deterministic,
 # except for the busybox build in build/ and the download cache.
 log "clearing the old rootfs"
-# R1: guard the destructive rm -rf: refuse system paths, the repo root
-# itself, and the builder's home. (A rootfs *under* the repo, e.g.
-# $REPO_ROOT/distro/rootfs, is the normal case and is allowed.)
-case "$ROOTFS" in
-	""|"/"|"/etc"|"/usr"|"/boot"|"/var"|"/home"|"$HOME"|"$REPO_ROOT")
-		die "refusing to clear unsafe ROOTFS path: ${ROOTFS:-<empty>}" ;;
-esac
-case "$ROOTFS" in
-	/*) ;;
-	*) die "ROOTFS must be an absolute path: $ROOTFS" ;;
-esac
-rm -rf "$ROOTFS"
+check_rootfs_path
+rm -rf -- "$ROOTFS"
 make_dirs
 install_busybox
 install_wrappers

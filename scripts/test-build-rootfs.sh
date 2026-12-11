@@ -115,6 +115,52 @@ expect_fail "ensure_sh_link rejects a link to a non-busybox absent target" ensur
 rm -f "$ROOTFS/bin/sh"
 expect_fail "ensure_sh_link rejects a missing /bin/sh" ensure_sh_link
 
+# --- Part A3: destructive ROOTFS guard (regression) -------------------------
+# check_rootfs_path must refuse unsafe paths before the rm -rf. Each probe runs
+# in a subshell because the guard's die() exits the shell.
+EXPECT_HOME="$T/guard-home"
+mkdir -p "$EXPECT_HOME"
+guard_refuses() {
+	d=$1
+	path=$2
+	if ( ROOTFS="$path" HOME="$EXPECT_HOME"; check_rootfs_path ) >/dev/null 2>&1; then
+		fail "$d"
+	else
+		pass "$d"
+	fi
+}
+guard_refuses "guard refuses ROOTFS=/" "/"
+guard_refuses "guard refuses /etc" "/etc"
+guard_refuses "guard refuses /etc/../etc after normalization" "/etc/../etc"
+guard_refuses "guard refuses // after normalization" "//"
+guard_refuses "guard refuses nested /etc/ssh" "/etc/ssh"
+guard_refuses "guard refuses nested /usr/lib" "/usr/lib"
+guard_refuses "guard refuses nested /boot/efi" "/boot/efi"
+guard_refuses "guard refuses nested /var/lib" "/var/lib"
+guard_refuses "guard refuses the repo root" "$REPO_ROOT"
+guard_refuses "guard refuses the builder home" "$EXPECT_HOME"
+guard_refuses "guard refuses an ancestor of the builder home" "$T"
+guard_refuses "guard refuses a relative path" "relative-rootfs"
+# A final-component symlink is safe: rm -rf removes the link, not its target,
+# and -ms makes the guard validate exactly that path.
+ln -sfn /etc "$T/guard-link"
+if ( ROOTFS="$T/guard-link" HOME="$EXPECT_HOME"; check_rootfs_path ) >/dev/null 2>&1; then
+	pass "guard accepts a final-component symlink (rm removes only the link)"
+else
+	fail "guard accepts a final-component symlink (rm removes only the link)"
+fi
+# An intermediate symlink IS followed by rm, so it must be refused.
+ln -sfn /etc "$T/guard-dirlink"
+guard_refuses "guard refuses a path below an intermediate symlink into /etc" "$T/guard-dirlink/sub"
+# A final '.'/'..' is the directory itself, not a link: it must be normalized.
+guard_refuses "guard refuses the builder home with a final /." "$EXPECT_HOME/."
+guard_refuses "guard refuses the parent of the builder home via /.." "$EXPECT_HOME/.."
+if ( ROOTFS="$T/distro/rootfs" HOME="$EXPECT_HOME"; check_rootfs_path ); then
+	pass "guard accepts the normal rootfs path"
+else
+	fail "guard accepts the normal rootfs path"
+fi
+
 # --- Part B: end-to-end prebuilt build (smoke) -------------------------------
 # Smoke test, NOT a bug reproduction: it exercises the dangling-symlink path
 # only when the build host lacks /bin/busybox. On hosts with busybox-static

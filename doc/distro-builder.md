@@ -42,8 +42,8 @@ The asset is pinned by SHA-256 in `scripts/fetch-prebuilt-packages.sh`.
 | `/bin/sh` | Symlink to `busybox` | Required: `ninit` executes all service commands via `/bin/sh -c` |
 | `/sbin/init` | Compiled `ninit` binary (static) | Real PID 1 inside the guest |
 | `/sbin/{poweroff,reboot,halt}` | Wrapper scripts writing to `/run/initctl` | Overrides BusyBox applets that send different signals than ninit expects |
-| `/etc/init.conf` | `console:respawn:cttyhack /bin/sh -i` | Interactive shell on serial console, named `console` |
-| `/etc/passwd`, `/etc/group` | `root:x:0:0`, `root:x:0:` | Minimal user/group tables |
+| `/etc/init.conf` | Boot pipeline: `reliability` → `recovery` → `firstboot`, then `network`, `tty1` and `console` | `console` runs `cttyhack /sbin/getty -L 115200 - vt100` on the serial port |
+| `/etc/passwd`, `/etc/group`, `/etc/shadow` | `root` plus the `sane` user (uid 1000) and the `wheel` group | Written by `scripts/provision-accounts.sh` via `sane-accounts`; accounts stay locked until first boot |
 | `/etc/hostname` | `S.A.N.E` | Read by `set_hostname()` during boot |
 | `/etc/fstab` | Commented placeholder | Avoids `fstab: ... does not exist, skipped` warning |
 | `/dev/{console,null,tty}` | Initial device nodes (`mknod`) | Ensures kernel console functions immediately before devtmpfs mounts |
@@ -79,7 +79,7 @@ qemu-system-x86_64 -m 256 -no-reboot \
   | `started console` appears | Service spawned according to `init.conf` |
   | **Exactly one unique PID** for `started console (pid N)` | Console did not crash-loop or respawn unexpectedly |
   | **No `console (pid N) exit status`** | Console remained active throughout the boot window |
-  | **No `respawn delayed`** | No failing respawn services |
+  | **No `console: respawn delayed`** | The console service itself is not failing/backing off (`respawn delayed` for other services is normal) |
   | No `Kernel panic` | Kernel booted and ran stably |
 
   The last four checks are essential because `started console` is logged at `fork()` time before `exec()` succeeds: without them, an invalid command like `console:respawn:/bin/does-not-exist` would falsely pass (tested in `scripts/test-qemu-report.sh` scenario 2).
@@ -151,8 +151,9 @@ Commands executed on the serial console after shell readiness:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DISTRO_DIR` | `distro` | Build working directory |
-| `BB_VERSION` / `BB_URL` / `BB_SHA256` | `1.36.1` / busybox.net / official hash | BusyBox source details (BB_SHA256 is required; an empty value fails the build) |
+| `DISTRO_DIR` | `distro` | Build working directory (build/, rootfs/, initramfs) |
+| `CACHE_DIR` | `distro/cache` (repo) | Download cache (BusyBox tarball, kernel storage modules); stays at the repo `distro/cache` when `DISTRO_DIR` points elsewhere. `scripts/run-qemu.sh` keeps its own `$DISTRO_DIR/cache` for the Alpine test kernel |
+| `BB_VERSION` / `BB_URL` / `BB_SHA256` | `1.36.1` / busybox.net / official hash | BusyBox source details. `BB_VERSION` must be a plain version string (no `/` or `..`); `BB_SHA256` is required (an empty or malformed value fails before any download) |
 | `BUSYBOX_MODE` | `auto` | `auto` \| `source` (enforce source build) \| `prebuilt` (use static `/bin/busybox`). In `auto`, source build failure falls back to prebuilt binary. |
 | `BUSYBOX_PREBUILT` | `/bin/busybox` | Fallback binary if source build fails |
 | `BUSYBOX_FORCE` | `0` | `1` = force clean re-download and re-compilation |
@@ -173,6 +174,7 @@ Commands executed on the serial console after shell readiness:
 | `NO_REBOOT` | `1` | `0` = omit `-no-reboot` so guest reboots reset the VM |
 | `REBUILD` | `0` | `1` = rebuild rootfs prior to booting |
 | `CONSOLE_LOG` | `distro/qemu-console.log` | Serial console log destination |
+| `EXTRA_QEMU_ARGS` | *(empty)* | Extra arguments appended to the QEMU command line (word-split; used by `scripts/test-build-rootfs.sh` for `-nic user,model=e1000`) |
 | `REPORT_ONLY` | `0` | `1` = do not boot; execute `report()` on existing `CONSOLE_LOG` (used by `scripts/test-qemu-report.sh`) |
 
 ## Known Limitations
