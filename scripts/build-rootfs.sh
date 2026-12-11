@@ -678,6 +678,12 @@ check_rootfs_path() {
 		/*) ;;
 		*) die "ROOTFS must be an absolute path: $ROOTFS" ;;
 	esac
+	# Newlines would be dropped by the command substitutions below, so the
+	# validated path could differ from the one rm deletes: reject them first.
+	newline=$(printf '\n_'); newline=${newline%_}
+	case "$ROOTFS" in
+		*"$newline"*) die "ROOTFS must not contain a newline: $ROOTFS" ;;
+	esac
 	# Normalize first: a raw string blocklist is bypassed by '//', '/etc/../etc'
 	# or '$HOME/..', and rm -rf still deletes the resolved path.
 	# Resolve every component EXCEPT the final one: rm -rf removes a symlink
@@ -687,6 +693,11 @@ check_rootfs_path() {
 	rootfs_dir=$(realpath -m -- "$(dirname -- "$ROOTFS")") || die "cannot resolve ROOTFS: $ROOTFS"
 	ROOTFS="${rootfs_dir%/}/$(basename -- "$ROOTFS")"
 	if [ "$ROOTFS" = "//" ]; then ROOTFS="/"; fi
+	# A final '.' or '..' is not a symlink: rm resolves it to the directory
+	# itself, so it must be resolved fully before the blocklist checks.
+	case "$(basename -- "$ROOTFS")" in
+		.|..) ROOTFS=$(realpath -m -- "$ROOTFS") || die "cannot resolve ROOTFS: $ROOTFS" ;;
+	esac
 	home_norm=$(realpath -m -- "${HOME:-/nonexistent}")
 	repo_norm=$(realpath -m -- "$REPO_ROOT")
 	case "$ROOTFS" in

@@ -152,6 +152,9 @@ fi
 # An intermediate symlink IS followed by rm, so it must be refused.
 ln -sfn /etc "$T/guard-dirlink"
 guard_refuses "guard refuses a path below an intermediate symlink into /etc" "$T/guard-dirlink/sub"
+# A final '.'/'..' is the directory itself, not a link: it must be normalized.
+guard_refuses "guard refuses the builder home with a final /." "$EXPECT_HOME/."
+guard_refuses "guard refuses the parent of the builder home via /.." "$EXPECT_HOME/.."
 if ( ROOTFS="$T/distro/rootfs" HOME="$EXPECT_HOME"; check_rootfs_path ); then
 	pass "guard accepts the normal rootfs path"
 else
