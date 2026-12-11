@@ -151,7 +151,8 @@ Commands executed on the serial console after shell readiness:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DISTRO_DIR` | `distro` | Build working directory |
+| `DISTRO_DIR` | `distro` | Build working directory (build/, rootfs/, initramfs) |
+| `CACHE_DIR` | `distro/cache` (repo) | Download cache (BusyBox tarball, kernel storage modules); stays at the repo `distro/cache` when `DISTRO_DIR` points elsewhere |
 | `BB_VERSION` / `BB_URL` / `BB_SHA256` | `1.36.1` / busybox.net / official hash | BusyBox source details. `BB_VERSION` must be a plain version string (no `/` or `..`); `BB_SHA256` is required (an empty or malformed value fails before any download) |
 | `BUSYBOX_MODE` | `auto` | `auto` \| `source` (enforce source build) \| `prebuilt` (use static `/bin/busybox`). In `auto`, source build failure falls back to prebuilt binary. |
 | `BUSYBOX_PREBUILT` | `/bin/busybox` | Fallback binary if source build fails |

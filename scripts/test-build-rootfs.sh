@@ -115,6 +115,34 @@ expect_fail "ensure_sh_link rejects a link to a non-busybox absent target" ensur
 rm -f "$ROOTFS/bin/sh"
 expect_fail "ensure_sh_link rejects a missing /bin/sh" ensure_sh_link
 
+# --- Part A3: destructive ROOTFS guard (regression) -------------------------
+# check_rootfs_path must refuse unsafe paths before the rm -rf. Each probe runs
+# in a subshell because the guard's die() exits the shell.
+EXPECT_HOME="$T/guard-home"
+mkdir -p "$EXPECT_HOME"
+guard_refuses() {
+	d=$1
+	path=$2
+	if ( ROOTFS="$path" HOME="$EXPECT_HOME"; check_rootfs_path ) >/dev/null 2>&1; then
+		fail "$d"
+	else
+		pass "$d"
+	fi
+}
+guard_refuses "guard refuses ROOTFS=/" "/"
+guard_refuses "guard refuses /etc" "/etc"
+guard_refuses "guard refuses /etc/../etc after normalization" "/etc/../etc"
+guard_refuses "guard refuses // after normalization" "//"
+guard_refuses "guard refuses the repo root" "$REPO_ROOT"
+guard_refuses "guard refuses the builder home" "$EXPECT_HOME"
+guard_refuses "guard refuses an ancestor of the builder home" "$T"
+guard_refuses "guard refuses a relative path" "relative-rootfs"
+if ( ROOTFS="$T/distro/rootfs" HOME="$EXPECT_HOME"; check_rootfs_path ); then
+	pass "guard accepts the normal rootfs path"
+else
+	fail "guard accepts the normal rootfs path"
+fi
+
 # --- Part B: end-to-end prebuilt build (smoke) -------------------------------
 # Smoke test, NOT a bug reproduction: it exercises the dangling-symlink path
 # only when the build host lacks /bin/busybox. On hosts with busybox-static

@@ -79,6 +79,9 @@ case "$SIZE_MB" in
     ''|*[!0-9]*) die "Invalid size '$SIZE_MB': expected a positive integer number of megabytes" ;;
 esac
 [ "$SIZE_MB" -gt 0 ] || die "Invalid size '$SIZE_MB': must be greater than zero"
+# Normalize away leading zeros: shell arithmetic reads 010 as octal (8), so
+# '--size 010' would otherwise be checked against the wrong byte count.
+SIZE_MB=$((10#$SIZE_MB))
 
 # Ensure output directory exists
 mkdir -p "$(dirname "$OUTPUT_FILE")"

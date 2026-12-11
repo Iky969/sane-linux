@@ -9,7 +9,8 @@
 #   BUSYBOX_FORCE=1 JOBS=4 sh ./scripts/build-rootfs.sh  # force a rebuild
 #
 # Variabel:
-#   DISTRO_DIR=distro        working directory (cache/, build/, rootfs/, initramfs)
+#   DISTRO_DIR=distro        working directory (build/, rootfs/, initramfs)
+#   CACHE_DIR=$REPO_ROOT/distro/cache   download cache (busybox tarball, kernel modules)
 #   ROOTFS=$DISTRO_DIR/rootfs
 #   BB_VERSION=1.36.1        busybox source version
 #   BB_SHA256=<hash>         official tarball checksum (required; an empty
@@ -48,7 +49,10 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 
 DISTRO_DIR=${DISTRO_DIR:-$REPO_ROOT/distro}
-CACHE_DIR=${CACHE_DIR:-$DISTRO_DIR/cache}
+# The download cache is shared repo state (busybox tarball, storage modules),
+# the same distro/cache the other builders use: keep it anchored at the repo
+# even when DISTRO_DIR points at an isolated build tree (tests, QEMU scenarios).
+CACHE_DIR=${CACHE_DIR:-$REPO_ROOT/distro/cache}
 BUILD_DIR=${BUILD_DIR:-$DISTRO_DIR/build}
 ROOTFS=${ROOTFS:-$DISTRO_DIR/rootfs}
 INITRAMFS=${INITRAMFS:-$DISTRO_DIR/initramfs.cpio.gz}
@@ -665,6 +669,33 @@ summary() {
 	info "boot in QEMU: sh ./scripts/run-qemu.sh"
 }
 
+# Validate and normalize ROOTFS before the destructive rm -rf: refuse system
+# paths, the repo root itself, and the builder's home. (A rootfs *under* the
+# repo, e.g. $REPO_ROOT/distro/rootfs, is the normal case and is allowed.)
+# Sets ROOTFS to the normalized absolute path.
+check_rootfs_path() {
+	case "$ROOTFS" in
+		/*) ;;
+		*) die "ROOTFS must be an absolute path: $ROOTFS" ;;
+	esac
+	# Normalize first: a raw string blocklist is bypassed by '//', '/etc/../etc'
+	# or '$HOME/..', and rm -rf still deletes the resolved path.
+	ROOTFS=$(realpath -m -- "$ROOTFS") || die "cannot resolve ROOTFS: $ROOTFS"
+	home_norm=$(realpath -m -- "${HOME:-/nonexistent}")
+	repo_norm=$(realpath -m -- "$REPO_ROOT")
+	case "$ROOTFS" in
+		""|"/"|"/etc"|"/usr"|"/boot"|"/var"|"/home"|"$home_norm"|"$repo_norm")
+			die "refusing to clear unsafe ROOTFS path: ${ROOTFS:-<empty>}" ;;
+	esac
+	# Deleting an ancestor of the home directory or the repository is just as
+	# destructive as deleting the path itself.
+	for protected in "$home_norm" "$repo_norm"; do
+		case "$protected" in
+			"$ROOTFS"|"$ROOTFS"/*) die "refusing to clear ROOTFS '$ROOTFS': it contains '$protected'" ;;
+		esac
+	done
+}
+
 # Allow sourcing for function definitions only, so regression tests can call
 # link_applet / install_busybox directly without running a full build.
 if [ "${BUILD_ROOTFS_LIB_ONLY:-0}" = 1 ]; then
@@ -699,29 +730,7 @@ resolve_busybox
 # The rootfs is always rebuilt from scratch so its contents are deterministic,
 # except for the busybox build in build/ and the download cache.
 log "clearing the old rootfs"
-case "$ROOTFS" in
-	/*) ;;
-	*) die "ROOTFS must be an absolute path: $ROOTFS" ;;
-esac
-# R1: guard the destructive rm -rf: refuse system paths, the repo root
-# itself, and the builder's home. (A rootfs *under* the repo, e.g.
-# $REPO_ROOT/distro/rootfs, is the normal case and is allowed.)
-# Normalize first: a raw string blocklist is bypassed by '//', '/etc/../etc'
-# or '$HOME/..', and rm -rf still deletes the resolved path.
-ROOTFS=$(realpath -m -- "$ROOTFS") || die "cannot resolve ROOTFS: $ROOTFS"
-home_norm=$(realpath -m -- "${HOME:-/nonexistent}")
-repo_norm=$(realpath -m -- "$REPO_ROOT")
-case "$ROOTFS" in
-	""|"/"|"/etc"|"/usr"|"/boot"|"/var"|"/home"|"$home_norm"|"$repo_norm")
-		die "refusing to clear unsafe ROOTFS path: ${ROOTFS:-<empty>}" ;;
-esac
-# Deleting an ancestor of the home directory or the repository is just as
-# destructive as deleting the path itself.
-for protected in "$home_norm" "$repo_norm"; do
-	case "$protected" in
-		"$ROOTFS"|"$ROOTFS"/*) die "refusing to clear ROOTFS '$ROOTFS': it contains '$protected'" ;;
-	esac
-done
+check_rootfs_path
 rm -rf -- "$ROOTFS"
 make_dirs
 install_busybox
