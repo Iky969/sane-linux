@@ -290,7 +290,8 @@ if [ -z "$SECS" ]; then
 fi
 
 log "automatic boot for ${SECS}s (console -> $CONSOLE_LOG)"
-mkdir -p "$DISTRO_DIR"
+# CONSOLE_LOG is overridable and may live outside DISTRO_DIR.
+mkdir -p "$DISTRO_DIR" "$(dirname -- "$CONSOLE_LOG")"
 : > "$CONSOLE_LOG"
 : > "$QEMU_LOG"
 
