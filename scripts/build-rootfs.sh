@@ -690,13 +690,29 @@ check_rootfs_path() {
 	# itself but follows intermediate components. (realpath -s cannot be used:
 	# in coreutils >= 9 it means --no-symlinks and would leave an intermediate
 	# link into a system directory unresolved.)
-	rootfs_dir=$(realpath -m -- "$(dirname -- "$ROOTFS")") || die "cannot resolve ROOTFS: $ROOTFS"
+	rootfs_dir=$(realpath -m -- "$(dirname -- "$ROOTFS")" && printf x) || die "cannot resolve ROOTFS: $ROOTFS"
+	rootfs_dir=${rootfs_dir%x}
+	# realpath prints one trailing newline; $(...) strips it, so a symlink
+	# target ending in a newline would make the validated path differ from the
+	# resolved one. The sentinel kept it: drop exactly one newline, then any
+	# newline left is part of the path and is refused.
+	rootfs_dir=${rootfs_dir%"$newline"}
+	case "$rootfs_dir" in
+		*"$newline"*) die "ROOTFS resolves to a path containing a newline: $rootfs_dir" ;;
+	esac
 	ROOTFS="${rootfs_dir%/}/$(basename -- "$ROOTFS")"
 	if [ "$ROOTFS" = "//" ]; then ROOTFS="/"; fi
 	# A final '.' or '..' is not a symlink: rm resolves it to the directory
 	# itself, so it must be resolved fully before the blocklist checks.
 	case "$(basename -- "$ROOTFS")" in
-		.|..) ROOTFS=$(realpath -m -- "$ROOTFS") || die "cannot resolve ROOTFS: $ROOTFS" ;;
+		.|..)
+			ROOTFS=$(realpath -m -- "$ROOTFS" && printf x) || die "cannot resolve ROOTFS: $ROOTFS"
+			ROOTFS=${ROOTFS%x}
+			ROOTFS=${ROOTFS%"$newline"}
+			case "$ROOTFS" in
+				*"$newline"*) die "ROOTFS resolves to a path containing a newline: $ROOTFS" ;;
+			esac
+			;;
 	esac
 	home_norm=$(realpath -m -- "${HOME:-/nonexistent}")
 	repo_norm=$(realpath -m -- "$REPO_ROOT")
