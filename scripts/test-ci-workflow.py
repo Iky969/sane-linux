@@ -316,10 +316,61 @@ def test_static_analysis_gates() -> str | None:
 
 
 ACTION_USE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)", re.M)
-MAKE_TARGET = re.compile(
-    r"(?:^\s*|[;&|]\s*|\bsudo\s+)make(?:\s+-{1,2}[\w=-]+)*\s+([A-Za-z][\w-]*)", re.M
-)
+MAKE_SEPARATORS = {"&&", "||", ";", "|", "&"}
+# make options that take the next word as their argument
+MAKE_OPTIONS_WITH_ARGUMENT = {
+    "-C", "--directory", "-f", "--file", "-I", "--include-dir", "-j", "--jobs",
+    "-l", "--load-average", "-o", "--old-file", "-W", "--what-if", "--eval",
+}
 SCRIPT_REF = re.compile(r"(?<![\w./-])(?:\./)?(scripts/[A-Za-z0-9_.-]+)")
+
+
+def make_targets(line: str) -> list[str]:
+    """Targets named by make invocations in one shell line.
+
+    Options (with their arguments) and variable assignments are skipped, so
+    `make VAR=1 target`, `make -C dir target` and `make -j 4 target` each
+    yield just `target`.
+    """
+    try:
+        words = shlex.split(line, comments=True)
+    except ValueError:
+        words = line.split()
+    targets: list[str] = []
+    expect_command = True
+    in_make = False
+    skip_next = False
+    for word in words:
+        if word in MAKE_SEPARATORS:
+            expect_command = True
+            in_make = False
+            skip_next = False
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        if expect_command:
+            if word == "sudo":
+                continue
+            if word == "make":
+                in_make = True
+                expect_command = False
+                continue
+            expect_command = False
+            continue
+        if not in_make:
+            continue
+        if word in MAKE_OPTIONS_WITH_ARGUMENT:
+            skip_next = True
+            continue
+        if word.startswith("-"):
+            continue
+        if re.match(r"^[A-Za-z_]\w*=", word):
+            continue
+        if re.match(r"^\d*[<>]", word):
+            continue
+        targets.append(word)
+    return targets
 
 
 def test_actions_are_pinned_and_consistent() -> str | None:
@@ -342,9 +393,16 @@ def test_actions_are_pinned_and_consistent() -> str | None:
 def test_workflows_use_least_privilege_permissions() -> str | None:
     for workflow in workflow_files():
         header = workflow.read_text().partition("\njobs:\n")[0]
-        if not re.search(r"^permissions:", header, re.M):
+        match = re.search(r"^permissions:[ \t]*(.*)$", header, re.M)
+        if match is None:
             return f"{workflow.name} has no top-level permissions block"
-        block = re.search(r"^permissions:\s*\n((?:[ \t]+.*\n?)*)", header, re.M)
+        inline = match.group(1).split("#", 1)[0].strip()
+        if inline:
+            # An inline form is only acceptable when it grants nothing at all.
+            if inline != "{}":
+                return f"{workflow.name} has an unsupported top-level permissions form"
+            continue
+        block = re.search(r"^permissions:[ \t]*\n((?:[ \t]+.*\n?)*)", header, re.M)
         if block is None:
             return f"{workflow.name} has an unsupported top-level permissions form"
         for line in block.group(1).splitlines():
@@ -369,12 +427,29 @@ def test_workflow_commands_reference_existing_make_targets_and_scripts() -> str 
             for line in block.splitlines():
                 if line.lstrip().startswith("#"):
                     continue
-                for target in MAKE_TARGET.findall(line):
+                for target in make_targets(line):
                     if target not in targets:
                         return f"{workflow.name}: make target {target!r} is not defined in Makefile"
                 for script in SCRIPT_REF.findall(line):
                     if not (ROOT / script).is_file():
                         return f"{workflow.name}: referenced script {script!r} does not exist"
+    return None
+
+
+def test_make_command_parsing() -> str | None:
+    cases = {
+        "make VAR=1 build": ["build"],
+        "make -C distro image": ["image"],
+        "make -j 4 ninit-test": ["ninit-test"],
+        "make -j4 ninit-test": ["ninit-test"],
+        "sudo make install": ["install"],
+        "make clean && make test": ["clean", "test"],
+        "echo make not-a-target": [],
+    }
+    for line, expected in cases.items():
+        got = make_targets(line)
+        if got != expected:
+            return f"{line!r} parsed as {got}, expected {expected}"
     return None
 
 
@@ -391,6 +466,7 @@ def main() -> int:
         ("static analysis and UBSan gates are configured", test_static_analysis_gates),
         ("workflow actions are SHA-pinned and pinned consistently", test_actions_are_pinned_and_consistent),
         ("workflows declare least-privilege top-level permissions", test_workflows_use_least_privilege_permissions),
+        ("make command parsing skips options and assignments", test_make_command_parsing),
         ("workflow commands reference existing make targets and scripts", test_workflow_commands_reference_existing_make_targets_and_scripts),
     ]
     failures = 0

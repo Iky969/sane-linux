@@ -184,6 +184,10 @@ jobs:
     name: boot + account lifecycle scenarios (QEMU)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Pin the log directory so the suite and the artifact step always agree
+      # on where the console transcripts are written.
+      LIFECYCLE_LOGDIR: ${{ runner.temp }}/sane-lifecycle-logs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -204,7 +208,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: boot-lifecycle-logs
-          path: /tmp/sane-lifecycle-logs/
+          path: ${{ runner.temp }}/sane-lifecycle-logs/
           if-no-files-found: warn
 
   clawrza-packages:
