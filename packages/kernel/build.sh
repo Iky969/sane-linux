@@ -49,18 +49,24 @@ elif [ -f "$PKG_DIR/x/boot/vmlinuz-virt" ] && verify_sha256 "$PKG_DIR/x/boot/vml
 else
     printf '==> Downloading Alpine netboot kernel (v3.20 pinned)...\n'
     TMP_KERNEL="$(mktemp /tmp/vmlinuz-virt-XXXXXX)"
+    trap 'rm -f "$TMP_KERNEL"' EXIT
     curl -fL -s --retry 3 --connect-timeout 15 -o "$TMP_KERNEL" \
         "$KERNEL_PINNED_URL" \
         || { printf 'ERROR: Failed to download Alpine netboot kernel (v3.20)\n' >&2; exit 1; }
     if ! verify_sha256 "$TMP_KERNEL" "$KERNEL_PINNED_SHA256"; then
         printf 'ERROR: SHA256 mismatch for downloaded kernel!\n' >&2
-        rm -f "$TMP_KERNEL"
         exit 1
     fi
-    if [ -w "$CACHE_DIR" ]; then
-        mv "$TMP_KERNEL" "$KERNEL_CACHE" 2>/dev/null || cp "$TMP_KERNEL" "$KERNEL_CACHE" 2>/dev/null || true
+    # Only claim the cache copy when it was actually written; a read-only
+    # cache must fall back to the verified temporary download, not to a
+    # non-existent path.
+    if [ -w "$CACHE_DIR" ] && \
+       { mv "$TMP_KERNEL" "$KERNEL_CACHE" 2>/dev/null || \
+         cp "$TMP_KERNEL" "$KERNEL_CACHE" 2>/dev/null; }; then
+        KERNEL_SRC="$KERNEL_CACHE"
+    else
+        KERNEL_SRC="$TMP_KERNEL"
     fi
-    KERNEL_SRC="$KERNEL_CACHE"
 fi
 
 # Verify kernel version matches module tree path
