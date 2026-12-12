@@ -190,8 +190,9 @@ make test-lifecycle   # 9 skenario QEMU; gagal keras di CI=true tanpa prasyarat/
 LIFECYCLE_LOGDIR=/tmp/my-logs make test-lifecycle
 ```
 
-Setiap boot menulis transkrip serial ke `LIFECYCLE_LOGDIR` (default
-`/tmp/sane-lifecycle-logs`). Suite ini membutuhkan root atau `sudo` tanpa kata
+Setiap boot menulis transkrip serial ke `LIFECYCLE_LOGDIR` (set variabel ini
+untuk mengumpulkan log di lokasi tetap; CI mem-pin-nya dan mengunggah artifact
+`boot-lifecycle-logs`). Suite ini membutuhkan root atau `sudo` tanpa kata
 sandi untuk loop device dan `util-linux` (`losetup`) untuk memeriksa dan
 memperbaiki image antar-boot. Suite ini tidak pernah membuka PR sendiri.
 

@@ -138,7 +138,7 @@ make test-lifecycle   # 10 QEMU scenarios; fails loudly under CI=true without pr
 LIFECYCLE_LOGDIR=/tmp/my-logs make test-lifecycle
 ```
 
-Each boot writes its serial transcript to `LIFECYCLE_LOGDIR` (default `/tmp/sane-lifecycle-logs`). The suite requires root or passwordless `sudo` for loop devices and `util-linux` (`losetup`) to inspect and repair the image between boots. It never opens a PR by itself.
+Each boot writes its serial transcript to `LIFECYCLE_LOGDIR` (set it to collect logs in a known place; CI pins it and uploads the `boot-lifecycle-logs` artifact). The suite requires root or passwordless `sudo` for loop devices and `util-linux` (`losetup`) to inspect and repair the image between boots. It never opens a PR by itself.
 
 The recovery path is part of the image: `recovery:once:/usr/bin/sane-account-recovery` runs before `firstboot` and `getty`. A damaged `passwd`, `group`, `shadow`, or `doas.conf` is rebuilt from the baseline; if no valid password hash survives, the first-boot marker is removed so setup runs again instead of leaving the console locked.
 
