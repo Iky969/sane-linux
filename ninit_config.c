@@ -7,13 +7,17 @@
  */
 
 /* Read a line from f into buf (capacity size), detecting BOTH overlong lines
-   (> size - 1 bytes) AND embedded NUL bytes (audit P2 #8).
+   (more than size - 1 content bytes) AND embedded NUL bytes (audit P2 #8).
    Previously fgets() + strlen() missed lines > MAX_LINE-1 when an embedded
    '\0' stopped strlen() early, allowing the tail fragment to be parsed as a
    separate phantom entry.
+   The LF terminator is not content: it is consumed but never stored, so a
+   line of exactly size - 1 characters is accepted whether it ends with LF,
+   CRLF or EOF (previously a 1023-character LF line was rejected while the
+   same line at EOF was accepted).
    Returns 1 if a line was read (0 at EOF). Sets *overlong = 1 if the line
-   exceeded size - 1 bytes (draining the remainder up to '\n'/EOF), and
-   *has_nul = 1 if any NUL byte was encountered. */
+   exceeded size - 1 content bytes (draining the remainder up to '\n'/EOF),
+   and *has_nul = 1 if any NUL byte was encountered. */
 static int read_line_checked(FILE *f, char *buf, size_t size,
                              int *overlong, int *has_nul)
 {
@@ -26,9 +30,9 @@ static int read_line_checked(FILE *f, char *buf, size_t size,
     int is_over = 0;
     while ((c = fgetc(f)) != EOF) {
         if (c == '\0' && has_nul) *has_nul = 1;
+        if (c == '\n') break;   /* terminator: consumed, never stored */
         if (i < size - 1) {
             buf[i++] = (char)c;
-            if (c == '\n') break;
         } else {
             is_over = 1;
             while (c != EOF && c != '\n') {
@@ -80,12 +84,20 @@ static int validate_memory_max(const char *s)
     size_t len = strlen(s);
     size_t num_len = len;
     char last = s[len - 1];
+    unsigned long long unit = 1;
 
-    if (last == 'k' || last == 'K' ||
-        last == 'm' || last == 'M' ||
-        last == 'g' || last == 'G') {
+    if (last == 'k' || last == 'K') {
         if (len < 2) return 0;
         num_len = len - 1;
+        unit = 1024ULL;
+    } else if (last == 'm' || last == 'M') {
+        if (len < 2) return 0;
+        num_len = len - 1;
+        unit = 1024ULL * 1024;
+    } else if (last == 'g' || last == 'G') {
+        if (len < 2) return 0;
+        num_len = len - 1;
+        unit = 1024ULL * 1024 * 1024;
     }
 
     for (size_t i = 0; i < num_len; i++) {
@@ -95,6 +107,11 @@ static int validate_memory_max(const char *s)
     errno = 0;
     unsigned long long val = strtoull(s, NULL, 10);
     if (errno == ERANGE || val == 0) return 0;
+    /* The unit is applied by the kernel (memparse shifts left) without an
+       overflow check, so a value that fits in u64 but overflows after
+       scaling would wrap silently: e.g. 2^54 K == 2^64 -> 0, i.e.
+       memory.max=0, OOM-killing every process in the leaf. Reject instead. */
+    if (val > ~0ULL / unit) return 0;
 
     return 1;
 }
@@ -468,10 +485,21 @@ static int parse_config(const char *path)
             init_log("Parse err: embedded NUL byte in line, entry rejected");
             continue;
         }
-        line[strcspn(line, "\r\n")] = 0;
+        /* read_line_checked() consumed the LF terminator, so at most one
+           trailing CR (CRLF line ending) remains. Strip only that: truncating
+           at the first CR anywhere would silently drop the rest of a
+           malformed line (a CR-only file would register just its first
+           service per line and lose the others without a diagnostic). */
+        size_t linelen = strlen(line);
+        if (linelen > 0 && line[linelen - 1] == '\r')
+            line[--linelen] = '\0';
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == 0) continue;
+        if (strchr(line, '\r')) {
+            init_log("Parse err: embedded CR in line, entry rejected");
+            continue;
+        }
 
         if (num_services >= MAX_SERVICES) {
             init_log("Warning: limit of %d services reached, '%s' ignored", MAX_SERVICES, p);
