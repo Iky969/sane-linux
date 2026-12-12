@@ -2,6 +2,10 @@
 
 *[Bahasa Indonesia](distro-builder.md) | [English](../distro-builder.md)*
 
+> **Cakupan:** dokumen ini membahas tahap rootfs + boot QEMU langsung
+> `-kernel`/`-initrd`. Untuk image GPT persisten, dual-boot Limine, dan pipeline
+> installer, lihat [distro-image-builder.md](../distro-image-builder.md).
+
 Fase ini membuktikan ninit benar-benar menjadi **PID 1 di dalam mesin**, bukan
 sekadar di `chroot`/namespace: rootfs dibangun dari nol, dibungkus jadi
 initramfs, lalu di-boot oleh QEMU dengan konsol serial.
@@ -43,7 +47,7 @@ SHA-256 asset dipatok di `scripts/fetch-prebuilt-packages.sh`.
 | `/etc/init.conf` | `console:respawn:cttyhack /bin/sh -i` | shell interaktif di serial console, nama layanan `console` (lihat “Temuan integrasi”) |
 | `/etc/passwd`, `/etc/group` | `root:x:0:0`, `root:x:0:` | minimal |
 | `/etc/hostname` | `S.A.N.E` | dipakai `set_hostname()` ninit |
-| `/etc/fstab` | hanya komentar | menghindari log `fstab: … tidak ada, dilewati` |
+| `/etc/fstab` | hanya komentar | menghindari log `fstab: ... does not exist, skipped` |
 | `/dev/{console,null,tty}` | node awal (`mknod`) | supaya konsol kernel hidup sejak detik pertama; devtmpfs menyusul |
 | `/proc /sys /dev /run /tmp` | direktori kosong | dipasang otomatis oleh `setup_pseudo_fs()` |
 | `/var/log` | direktori | tempat `ninit.log` |
@@ -81,11 +85,11 @@ qemu-system-x86_64 -m 256 -no-reboot \
   | Pemeriksaan | Alasan |
   |---|---|
   | `ninit start (PID 1)` muncul | init benar-benar jalan sebagai PID 1 |
-  | `main loop siap` muncul (dengan latensi) | parsing config + spawn awal sukses |
+  | `main loop ready` muncul (dengan latensi) | parsing config + spawn awal sukses |
   | `started console` muncul | layanan `init.conf` di-spawn |
   | **tepat satu PID unik** di `started console (pid N)` | console tidak di-respawn ulang; tiap baris ninit muncul dua kali (`/dev/kmsg` + stderr), jadi dihitung PID uniknya |
   | **tidak ada `console (pid N) exit status`** | console tidak pernah mati selama jendela boot |
-  | **tidak ada `respawn ditunda`** | tidak ada layanan respawn yang gagal terus |
+  | **tidak ada `respawn delayed`** | tidak ada layanan respawn yang gagal terus |
   | tidak ada `Kernel panic` | guest tidak mati keras |
 
   Empat pemeriksaan terakhir ada karena `started console` ditulis saat *fork*,
@@ -99,16 +103,16 @@ qemu-system-x86_64 -m 256 -no-reboot \
 
 ```
 [    1.256959] Run /sbin/init as init process
-[2026-10-27 23:55:18] ninit: cgroup2: /sys/fs/cgroup ter-mount
+[2026-10-27 23:55:18] ninit: cgroup2: /sys/fs/cgroup mounted
 [2026-10-27 23:55:18] ninit: === ninit start (PID 1) v1.1.0 ===
 [2026-10-27 23:55:18] ninit: hostname = S.A.N.E
 [2026-10-27 23:55:18] ninit: started console (pid 403)
 ~ #
 [2026-10-27 23:55:18] ninit: cgroup: 'console' (pid 403) -> /sys/fs/cgroup/ninit/console
-[2026-10-27 23:55:18] ninit: main loop siap
+[2026-10-27 23:55:18] ninit: main loop ready
 ```
 
-`main loop siap` muncul **~2,0–2,1 detik** setelah QEMU dijalankan (emulasi TCG).
+`main loop ready` muncul **~2,0–2,1 detik** setelah QEMU dijalankan (emulasi TCG).
 
 Sesi interaktif (perintah diketik ke serial console, dijalankan di dalam guest):
 
