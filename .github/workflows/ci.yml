@@ -195,6 +195,11 @@ jobs:
         run: make image
 
       - name: Run boot lifecycle suite
+        env:
+          # Pin the log directory so the suite and the artifact step agree on
+          # where the console transcripts are written (the script otherwise
+          # uses a unique mktemp directory per run).
+          LIFECYCLE_LOGDIR: ${{ runner.temp }}/sane-lifecycle-logs
         run: make test-lifecycle
 
       - name: Upload lifecycle console logs
@@ -202,7 +207,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: boot-lifecycle-logs
-          path: /tmp/sane-lifecycle-logs/
+          path: ${{ runner.temp }}/sane-lifecycle-logs/
           if-no-files-found: warn
 
   clawrza-packages:
