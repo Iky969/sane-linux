@@ -57,6 +57,29 @@ BusyBox is included alongside the tarball:
 
 - <https://github.com/Iky969/sane-linux/releases/download/v1.2.1-source/build-rootfs-1.36.1.sh?download=1>
 
+## GPL-2.0 disk tools: gptfdisk and e2fsprogs
+
+The `disk-tools` package and S.A.N.E Linux images also distribute `sgdisk`
+from GPT fdisk and `mke2fs` from e2fsprogs under GPL-2.0-only. The shipped
+payloads report:
+
+- `sgdisk`: GPT fdisk (sgdisk) 1.0.10
+- `mke2fs`: mke2fs 1.47.1 (20-May-2024), EXT2FS Library version 1.47.1
+- Binary SHA-256: `sgdisk` `b7975ae54a2e0df97f9ca9e9310bf35618bb77e5535d968afe9072c76201ecb1`,
+  `mke2fs` `7256c63115d8de8215924b81e6c7da445337954d5666d6c88c41288abdb6f6ed`
+
+Both binaries record the `GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0` toolchain
+string, the same one recorded for `mkfs.fat`. The maintainer makes the same
+written offer as above for these binaries: complete corresponding source,
+including any patches applied by the build that produced them, is available
+on request from the contact address below, for at least three years after the
+last distribution of those binaries.
+
+Upstream projects:
+
+- GPT fdisk: <https://sourceforge.net/projects/gptfdisk/>
+- e2fsprogs: <https://e2fsprogs.sourceforge.net/> (1.47.1)
+
 ## GPL-3.0 components and Installation Information
 
 The `mkfs.fat` binary distributed in the `v1.2.1-prebuilt` package-payload

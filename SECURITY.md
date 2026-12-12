@@ -66,7 +66,7 @@ design discussions rather than vulnerabilities in a shipped control.
 
 ## Threat Model & Operational Security Notes
 
-- `ninit` itself runs as PID 1 with UID 0. Service commands in `/etc/init.conf` run as **root by default**; `:user=` (plus an optional, paired `:group=`) drops a service to an unprivileged user, and group-only configurations are rejected fail-closed. Supplementary groups are dropped via `setgroups()`. `/etc/init.conf` remains trusted, root-authored input — privilege drop is an opt-in hardening measure, not a sandbox.
+- `ninit` itself runs as PID 1 with UID 0. Service commands in `/etc/init.conf` run as **root by default**; `:user=` (plus an optional, paired `:group=`) drops a service to the account it names, and group-only configurations are rejected fail-closed. The named account must itself be unprivileged for that to mean anything: `:user=root` is accepted and keeps UID 0. Supplementary groups are dropped via `setgroups()`. `/etc/init.conf` remains trusted, root-authored input — privilege drop is an opt-in hardening measure, not a sandbox.
 - `/run` is mounted as `tmpfs` and the control FIFO is created with `0600` permissions owned by root; only root processes may dispatch commands to `/run/initctl`.
 - Service output is read from `/run/log.fifo` non-blockingly; runaway services cannot stall init by filling the FIFO buffer.
 - **Cgroup v2 provides resource containment, not a process isolation sandbox.**

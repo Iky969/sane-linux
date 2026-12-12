@@ -272,7 +272,7 @@ The resulting `bzImage` is typically `< 9 MB` in size.
 
 ## 5. Compiling `ninit` (PID 1 Static Init Daemon)
 
-`ninit` is implemented in a single C file (`ninit.c`) with zero external library dependencies beyond standard libc.
+`ninit` is implemented as a unity build (`ninit.c` includes the `ninit_*.c` modules) with zero external library dependencies beyond standard libc.
 
 ### 5.1 Static Compilation
 

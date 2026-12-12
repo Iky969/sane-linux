@@ -16,8 +16,7 @@ termasuk/ tidak termasuk cakupan.
 | `main` (rilis terbaru: **v1.2.0**) | ✅ |
 | Commit/tag lama | ❌ (silakan uji ulang di `main` dulu) |
 
-v1.0.0 adalah rilis pertama yang diberi nomor versi. Perbaikan keamanan hanya
-diterapkan pada `main`.
+Perbaikan keamanan hanya di-commit ke branch `main`.
 
 ## Melaporkan kerentanan
 
@@ -37,8 +36,9 @@ Sertakan bila ada:
 - langkah reproduksi + bukti (log, `readelf`, `strace`, core dump),
 - dampak yang mungkin (DoS boot, eksekusi perintah sebagai root, kebocoran mount, dll).
 
-Ini proyek hobi tanpa SLA; saya berusaha membalas dalam beberapa hari dan akan
-mencantumkan kredit pelapor di advisory bila diinginkan.
+Ini proyek open-source independen tanpa SLA formal. Laporan biasanya
+dikonfirmasi dalam beberapa hari, dan kredit pelapor akan dicantumkan di
+advisory rilis bila diminta.
 
 ## Cakupan
 
@@ -49,11 +49,12 @@ mencantumkan kredit pelapor di advisory bila diinginkan.
   pembacaan di luar batas, opsi yang naik menjadi flag `mount()` tak terduga.
 - Pemrosesan sinyal & event loop: race, sinyal hilang, deadlock, respawn tak
   terkendali, sistem yang tak bisa dimatikan.
-- Manajemen proses: kebocoran pid/zombie, `execl` dengan argumen tak terduga.
-- Jalur `/run/initctl` dan `/run/log.fifo`: pembacaan yang memblokir init,
-  akses oleh non-root, kebocoran isi memori.
+- Manajemen proses: kebocoran PID, penumpukan zombie, `execl()` dengan argumen
+  tak terduga, atau isolasi proses anak yang hilang.
+- Jalur `/run/initctl` dan `/run/log.fifo`: I/O yang memblokir init, akses oleh
+  non-root, kebocoran memori, atau denial of service lewat FIFO.
 - Penulisan cgroup (`/sys/fs/cgroup/ninit/<nama>`): path traversal lewat nama
-  layanan, salah target cgroup.
+  layanan, korupsi cgroup target, atau kegagalan membersihkan hierarki leaf.
 - Package manager `spm`: containment path arsip/symlink/hardlink, validasi
   checksum, pemulihan jurnal, retensi rollback, dan penegakan reverse-dependency.
 - Installer offline (`sane-install.sh`): validasi target block device, keamanan
@@ -86,15 +87,20 @@ kerentanan pada kontrol yang sudah dirilis.
 - Masalah keamanan operasional, mis. `/bin/sh` di rootfs yang tidak dipercaya,
   sistem tidak di-`chmod`, kata sandi root lemah.
 - Fitur pengerasan yang memang belum ada (seccomp, MAC/SELinux, user namespace
-  separation, verifikasi tanda tangan service). Ini keterbatasan yang diketahui,
+  separation, verifikasi tanda tangan layanan). Ini keterbatasan yang diketahui,
   bukan kerentanan — silakan usulkan sebagai fitur di issue biasa.
 - DoS oleh layanan yang ditulis root, mis. layanan yang sengaja spam respawn.
 
 ## Model ancaman & catatan operasional
 
-- `ninit` berjalan sebagai PID 1 dengan UID 0 dan **tanpa** pemisahan hak.
-  Setiap perintah di `/etc/init.conf` dijalankan sebagai `root` via
-  `/bin/sh -c` — konfigurasi init diperlakukan sebagai *trusted input*.
+- `ninit` sendiri berjalan sebagai PID 1 dengan UID 0. Perintah layanan di
+  `/etc/init.conf` berjalan sebagai **root secara default**; `:user=` (plus
+  `:group=` opsional yang harus berpasangan) menurunkan hak layanan ke akun
+  yang disebutnya, dan konfigurasi group-only ditolak fail-closed. Akun itu
+  sendiri harus non-privileged agar bermakna: `:user=root` diterima dan tetap
+  UID 0. Supplementary group dibuang lewat `setgroups()`. `/etc/init.conf`
+  tetap merupakan input tepercaya yang ditulis root — privilege drop adalah
+  hardening opsional, bukan sandbox.
 - `/run` di-mount sebagai `tmpfs` dan FIFO dibuat dengan mode `0600` milik root;
   hanya root yang bisa mengirim perintah ke `/run/initctl`.
 - Output layanan dibaca dari `/run/log.fifo` dengan mode non-blocking, sehingga
@@ -115,6 +121,6 @@ kerentanan pada kontrol yang sudah dirilis.
   ke control plane (SANE-06-01).
 - `/dev/kmsg` ditulis oleh init; pada sistem nyata ini berarti log boot masuk ke
   kernel ring buffer dan bisa terekam di journal/dmesg.
-- Sebelum dipakai di mesin penting: uji dulu di VM/container, siapkan akses serial
-  atau jalur pemulihan, dan jangan menaruh ninit sebagai `/sbin/init` pada mesin
-  produksi.
+- Sebelum deploy di hardware: validasi konfigurasi di VM atau container,
+  pastikan akses konsol serial tersedia, dan verifikasi perilaku
+  poweroff/reboot yang bersih.
