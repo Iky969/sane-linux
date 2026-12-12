@@ -73,7 +73,7 @@ scripts/test-network.sh  uji jaringan Phase B (sane-net, DNS/DHCP, TLS)
 scripts/test-network-fault.sh uji injeksi fault jaringan & recovery
 scripts/test-reliability.sh uji Phase C snapshots, rollback & recovery
 scripts/test-integration.sh uji silang-lapisan fstab<->kernel<->layanan via 1 boot QEMU
-scripts/test-boot-lifecycle.sh 9 skenario lifecycle QEMU (scripts/qemu_lifecycle.py)
+scripts/test-boot-lifecycle.sh 10 skenario lifecycle QEMU (scripts/qemu_lifecycle.py)
 scripts/build-rootfs.sh rootfs distro minimal (busybox statis + ninit PID 1)
 scripts/run-qemu.sh     boot rootfs itu di QEMU (konsol serial & verifikasi boot)
 scripts/build-package.sh builder paket deterministik untuk kontainer .spm.tar.xz

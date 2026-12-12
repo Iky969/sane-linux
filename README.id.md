@@ -186,7 +186,7 @@ recovery setelah konfigurasi akun rusak, recovery reliability lintas reboot, dan
 
 ```bash
 make image            # wajib sekali: membangun distro/sane.img
-make test-lifecycle   # 9 skenario QEMU; gagal keras di CI=true tanpa prasyarat/image, skip (77) secara lokal
+make test-lifecycle   # 10 skenario QEMU; gagal keras di CI=true tanpa prasyarat/image, skip lokal (Make mencetak SKIP dan exit 0)
 LIFECYCLE_LOGDIR=/tmp/my-logs make test-lifecycle
 ```
 
@@ -204,11 +204,12 @@ sehingga penyiapan berjalan lagi alih-alih meninggalkan konsol terkunci.
 
 Recovery reliability saat boot bersifat fail-closed dengan rescue shell yang
 dapat diakses: `reliability:once`, `recovery:once`, dan `firstboot:once` membawa
-`:on_fail=rescue`, sehingga kegagalan nonzero (atau kegagalan spawn/timeout)
+`:on_fail=rescue`, sehingga kegagalan nonzero (atau kegagalan spawn)
 menghentikan layanan hilir (`firstboot` dan `getty` tidak jalan pada filesystem
 yang belum diperbaiki) **dan** memindahkan PID 1 ke rescue shell tersupervisi
 (`/bin/sh` dengan signal mask bersih dan `/run/initctl` aktif), seiring error
-dependensi/konfigurasi yang tidak valid.
+dependensi/konfigurasi yang tidak valid. Ketiganya memakai `:timeout=0`, jadi
+hang tidak diubah menjadi kegagalan timeout.
 
 ### Uji manual (chroot)
 
@@ -282,7 +283,7 @@ scripts/test-network.sh  uji jaringan Phase B (sane-net, DNS/DHCP, TLS)
 scripts/test-network-fault.sh uji injeksi fault jaringan & pemulihan
 scripts/test-reliability.sh uji Phase C snapshot, rollback & recovery
 scripts/test-integration.sh uji silang-lapisan fstab<->kernel<->layanan via 1 boot QEMU
-scripts/test-boot-lifecycle.sh 9 skenario lifecycle QEMU (via scripts/qemu_lifecycle.py)
+scripts/test-boot-lifecycle.sh 10 skenario lifecycle QEMU (via scripts/qemu_lifecycle.py)
 scripts/build-rootfs.sh rootfs distro minimal (busybox statis + ninit PID 1)
 scripts/run-qemu.sh     boot rootfs itu di QEMU: konsol serial + cek penanda
                         boot + cek liveness layanan console

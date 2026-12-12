@@ -65,7 +65,7 @@ sh ./scripts/test-network-fault.sh                           # 12) injeksi fault
 sh ./scripts/test-reliability.sh                             # 13) snapshot, rollback, recovery Phase C (tanpa root)
 # Terpisah dari make test:
 make integration                                             # integrasi lintas lapisan via 1 boot QEMU
-make test-lifecycle                                          # 9 skenario lifecycle QEMU (scripts/qemu_lifecycle.py)
+make test-lifecycle                                          # 10 skenario lifecycle QEMU (scripts/qemu_lifecycle.py)
 ```
 
 Detail gate ShellCheck: `make lint-shell` menjalankan
@@ -82,10 +82,11 @@ build.
 
 Recovery boot bersifat fail-closed dan tetap dapat diakses: `reliability:once`,
 `recovery:once`, dan `firstboot:once` membawa `:on_fail=rescue`, sehingga exit
-nonzero (atau kegagalan spawn/timeout) menghentikan layanan boot hilir
+nonzero (atau kegagalan spawn) menghentikan layanan boot hilir
 (`firstboot` dan `getty` tidak start pada filesystem yang belum diperbaiki)
 **dan** menyerahkan kendali ke rescue shell tersupervisi PID 1 bersama
-kegagalan config/dependensi.
+kegagalan config/dependensi. Catatan: ketiganya memakai `:timeout=0`, jadi
+proses yang hang tidak diubah menjadi kegagalan timeout.
 
 ### Jumlah suite terukur (pass terakhir)
 
@@ -98,8 +99,8 @@ ulang input BusyBox (jangan pernah menjalankannya di checkout bersama).
 |---|---|---|
 | Zombie reap (500) | `sudo -E BIN=./ninit-test sh scripts/test-zombie-reap-500.sh` | 11 `[ OK ]`, 0 `[FAIL]` (`zombies_at_1s=0`, `I2 PASS`) |
 | Smoke test PID 1 | `sudo -E BIN=./ninit-test sh scripts/smoke-test.sh` | 7 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| Propagasi SIGTERM | `sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| Config / initctl | `sudo -E BIN=./ninit-test sh scripts/test-config.sh` | 219 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Propagasi SIGTERM | `sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh` | 22 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Config / initctl | `sudo -E BIN=./ninit-test sh scripts/test-config.sh` | 262 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Harness laporan QEMU | `sh scripts/test-qemu-report.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Batas cgroup v2 | `sudo -E BIN=./ninit-test sh scripts/test-cgroup-limits.sh` | 91 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Pembersihan respawn | `sudo -E BIN=./ninit-test sh scripts/test-respawn-cleanup.sh` | 15 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
@@ -428,7 +429,7 @@ Workflow berjalan di runner `ubuntu-latest` dengan seluruh action ter-pin SHA pa
 - `security-scan`: pemindaian riwayat komit untuk mencegah kebocoran secret atau kredensial via Gitleaks (`gitleaks-action`).
 - `build-and-smoke-test`: install `build-essential`, `busybox-static`, `python3`, `shellcheck`, `openssl` → `make` (flag hardening bersama dari `scripts/ninit-cflags.sh`) → cek biner statis lewat `readelf` (tidak boleh ada `INTERP`) → `make lint` (pola/format + `lint-shell` pada 13 skrip produksi) → `make ninit-test` → menjalankan seluruh **13** suite `make test` (8 root lewat `sudo -E BIN=./ninit-test` plus `sudo -E sh ./scripts/test-accounts.sh` untuk pemeriksaan kepemilikan root, dan 4 suite tanpa root lainnya) serta memeriksa tidak ada kebocoran cgroup `/sys/fs/cgroup/ninit*` → fuzz harness.
 - `rootfs-distro`: membangun `rootfs`, menjalankan boot QEMU (`sudo SECS=20 sh ./scripts/run-qemu.sh`, dengan kernel Alpine terverifikasi SHA-256), `test-integration.sh`, serta regresi kernel-panic dengan `BIN=./ninit-test`.
-- `boot-lifecycle`: membangun image disk dan menjalankan ke-9 skenario QEMU (`make test-lifecycle`, gagal eksplisit bila `CI=true` dan prasyarat tidak terpenuhi).
+- `boot-lifecycle`: membangun image disk dan menjalankan ke-10 skenario QEMU (`make test-lifecycle`, gagal eksplisit bila `CI=true` dan prasyarat tidak terpenuhi).
 - `clawrza-packages`: membangun tiga resep paket self-hosting dan memasangnya dengan `spm` ke root sementara sambil memverifikasi checksum payload.
 
 ## Troubleshooting

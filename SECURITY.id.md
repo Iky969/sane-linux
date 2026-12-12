@@ -95,11 +95,12 @@ kerentanan pada kontrol yang sudah dirilis.
 
 - `ninit` sendiri berjalan sebagai PID 1 dengan UID 0. Perintah layanan di
   `/etc/init.conf` berjalan sebagai **root secara default**; `:user=` (plus
-  `:group=` opsional yang harus berpasangan) menurunkan hak layanan ke user
-  non-privileged, dan konfigurasi group-only ditolak fail-closed. Supplementary
-  group dibuang lewat `setgroups()`. `/etc/init.conf` tetap merupakan input
-  tepercaya yang ditulis root — privilege drop adalah hardening opsional, bukan
-  sandbox.
+  `:group=` opsional yang harus berpasangan) menurunkan hak layanan ke akun
+  yang disebutnya, dan konfigurasi group-only ditolak fail-closed. Akun itu
+  sendiri harus non-privileged agar bermakna: `:user=root` diterima dan tetap
+  UID 0. Supplementary group dibuang lewat `setgroups()`. `/etc/init.conf`
+  tetap merupakan input tepercaya yang ditulis root — privilege drop adalah
+  hardening opsional, bukan sandbox.
 - `/run` di-mount sebagai `tmpfs` dan FIFO dibuat dengan mode `0600` milik root;
   hanya root yang bisa mengirim perintah ke `/run/initctl`.
 - Output layanan dibaca dari `/run/log.fifo` dengan mode non-blocking, sehingga

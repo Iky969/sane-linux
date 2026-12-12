@@ -72,7 +72,7 @@ def run_workflow_shell(script: str, cwd: Path, env: dict[str, str] | None = None
 
 
 def workflow_files() -> list[Path]:
-    return sorted(WORKFLOW_DIR.glob("*.yml"))
+    return sorted([*WORKFLOW_DIR.glob("*.yml"), *WORKFLOW_DIR.glob("*.yaml")])
 
 
 def run_blocks(text: str) -> list[str]:
@@ -81,7 +81,7 @@ def run_blocks(text: str) -> list[str]:
     blocks: list[str] = []
     i = 0
     while i < len(lines):
-        match = re.match(r"^(\s*)run:\s*(.*)$", lines[i])
+        match = re.match(r"^(\s*)(?:-\s+)?run:\s*(.*)$", lines[i])
         if not match:
             i += 1
             continue
@@ -319,7 +319,7 @@ ACTION_USE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)", re.M)
 MAKE_SEPARATORS = {"&&", "||", ";", "|", "&"}
 # make options that take the next word as their argument
 MAKE_OPTIONS_WITH_ARGUMENT = {
-    "-C", "--directory", "-f", "--file", "-I", "--include-dir", "-j", "--jobs",
+    "-C", "--directory", "-f", "--file", "-I", "--include-dir",
     "-l", "--load-average", "-o", "--old-file", "-W", "--what-if", "--eval",
 }
 SCRIPT_REF = re.compile(r"(?<![\w./-])(?:\./)?(scripts/[A-Za-z0-9_.-]+)")
@@ -330,7 +330,8 @@ def make_targets(line: str) -> list[str]:
 
     Options (with their arguments) and variable assignments are skipped, so
     `make VAR=1 target`, `make -C dir target` and `make -j 4 target` each
-    yield just `target`.
+    yield just `target`. `-j` takes an OPTIONAL numeric argument, so
+    `make -j missing-target` keeps `missing-target`.
     """
     try:
         words = shlex.split(line, comments=True)
@@ -339,15 +340,13 @@ def make_targets(line: str) -> list[str]:
     targets: list[str] = []
     expect_command = True
     in_make = False
-    skip_next = False
-    for word in words:
+    i = 0
+    while i < len(words):
+        word = words[i]
+        i += 1
         if word in MAKE_SEPARATORS:
             expect_command = True
             in_make = False
-            skip_next = False
-            continue
-        if skip_next:
-            skip_next = False
             continue
         if expect_command:
             if word == "sudo":
@@ -360,12 +359,21 @@ def make_targets(line: str) -> list[str]:
             continue
         if not in_make:
             continue
+        if word in ("-j", "--jobs"):
+            # GNU make: the argument is optional and only a number.
+            if i < len(words) and words[i].isdigit():
+                i += 1
+            continue
         if word in MAKE_OPTIONS_WITH_ARGUMENT:
-            skip_next = True
+            i += 1
             continue
         if word.startswith("-"):
             continue
         if re.match(r"^[A-Za-z_]\w*=", word):
+            continue
+        if re.fullmatch(r"\d*[<>]+", word):
+            # Separate redirection token: its operand is not a target.
+            i += 1
             continue
         if re.match(r"^\d*[<>]", word):
             continue
@@ -421,7 +429,17 @@ def test_workflow_commands_reference_existing_make_targets_and_scripts() -> str 
     expanded = makefile
     for name, value in values.items():
         expanded = expanded.replace(f"$({name})", value.strip())
-    targets = set(re.findall(r"^([A-Za-z0-9][\w-]*):", expanded, re.M))
+    targets: set[str] = set()
+    for line in expanded.splitlines():
+        if not line or line[0] == "\t" or line.lstrip().startswith("#"):
+            continue
+        match = re.match(r"^([^:=#]+):(?!=)", line)
+        if not match:
+            continue
+        # A rule may list several targets (`fuzz test-fuzz:`): collect all.
+        for name in match.group(1).split():
+            if re.fullmatch(r"[A-Za-z0-9][\w-]*", name):
+                targets.add(name)
     for workflow in workflow_files():
         for block in run_blocks(workflow.read_text()):
             for line in block.splitlines():

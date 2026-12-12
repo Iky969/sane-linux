@@ -184,10 +184,6 @@ jobs:
     name: boot + account lifecycle scenarios (QEMU)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      # Pin the log directory so the suite and the artifact step always agree
-      # on where the console transcripts are written.
-      LIFECYCLE_LOGDIR: ${{ runner.temp }}/sane-lifecycle-logs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -201,6 +197,11 @@ jobs:
         run: make image
 
       - name: Run boot lifecycle suite
+        env:
+          # Pin the log directory so the suite and the artifact step agree on
+          # where the console transcripts are written. `runner` is only
+          # available at step level, never in job-level env.
+          LIFECYCLE_LOGDIR: ${{ runner.temp }}/sane-lifecycle-logs
         run: make test-lifecycle
 
       - name: Upload lifecycle console logs
