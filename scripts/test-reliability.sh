@@ -52,6 +52,7 @@ check "snapshot copies spm DB" sh -c \
 	"cmp -s '$T/var/lib/spm/installed/demo/version' '$T/var/lib/sane/reliability/snapshots/baseline/var/lib/spm/installed/demo/version'"
 expect_ok "verify accepts an intact snapshot" run verify baseline
 expect_fail "invalid tag rejected" run snapshot ../escape
+expect_fail "verify rejects an invalid tag" run verify ../escape
 expect_fail "duplicate tag rejected" run snapshot baseline
 expect_ok "force replaces an existing tag" run snapshot baseline --force
 
