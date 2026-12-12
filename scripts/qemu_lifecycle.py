@@ -79,7 +79,17 @@ class Image:
         loop = run(sudo(["losetup", "--find", "--show", "--partscan", str(self.path)]),
                    check=True).stdout.strip()
         try:
-            run(sudo(["mount", "-o", "rw", loop + self.part, str(self.mnt)]), check=True)
+            # --partscan only asks the kernel to scan; the /dev node for the
+            # partition is created asynchronously (udev/devtmpfs), so mount can
+            # race with it and fail with ENOENT on a loaded machine.
+            part = loop + self.part
+            for _ in range(100):
+                if os.path.exists(part):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(f"partition device {part} did not appear within 10s")
+            run(sudo(["mount", "-o", "rw", part, str(self.mnt)]), check=True)
         except Exception:
             run(sudo(["losetup", "-d", loop]), check=False)
             raise
@@ -97,7 +107,12 @@ class Image:
             raise RuntimeError("; ".join(errs))
 
     def close(self):
-        pass
+        # The mount point is only a scratch directory: remove it when empty so a
+        # finished run leaves just the logs behind (a leftover mount is kept).
+        try:
+            self.mnt.rmdir()
+        except OSError:
+            pass
 
     def refresh(self):
         # Nothing is held mounted between operations; remount is implicit.
@@ -387,12 +402,15 @@ class Runner:
         b = Boot(self.image.path, self.logdir, "s1-firstboot")
         try:
             ok = self.setup(b)
-            self.check("S1 setup completes on first boot", ok)
-            self.check("S1 marker written after setup", self.image.exists("/etc/.sane-firstboot-done"),
-                       b.save())
-            self.check("S1 passwords are hashed after setup", self.passwords_hashed())
         finally:
             self.stop(b)
+        # Host-side image reads must happen only after QEMU is stopped: mounting
+        # the filesystem concurrently with the guest gives stale reads and can
+        # corrupt it (see the Image class contract).
+        self.check("S1 setup completes on first boot", ok, b.save())
+        self.check("S1 marker written after setup", self.image.exists("/etc/.sane-firstboot-done"),
+                   b.save())
+        self.check("S1 passwords are hashed after setup", self.passwords_hashed())
 
     def scenario_2_interrupted_setup(self):
         self.fresh()
@@ -408,10 +426,11 @@ class Runner:
         b2 = Boot(self.image.path, self.logdir, "s2-resume")
         try:
             ok = self.setup(b2)
-            self.check("S2 setup resumes after interruption", ok, b2.save())
-            self.check("S2 marker written after resumed setup", self.image.exists("/etc/.sane-firstboot-done"))
         finally:
             self.stop(b2)
+        # Read the image only after the guest is stopped (see Image contract).
+        self.check("S2 setup resumes after interruption", ok, b2.save())
+        self.check("S2 marker written after resumed setup", self.image.exists("/etc/.sane-firstboot-done"))
 
     def scenario_3_reboot_before_setup(self):
         self.fresh()
@@ -483,10 +502,11 @@ class Runner:
         b2 = Boot(self.image.path, self.logdir, "s7-recovery")
         try:
             ok = self.setup(b2, expect_recovery=True)
-            self.check("S7 corrupt account config triggers recovery and re-setup", ok, b2.save())
-            self.check("S7 shadow rebuilt with hashes", self.passwords_hashed())
         finally:
             self.stop(b2)
+        # Read the image only after the guest is stopped (see Image contract).
+        self.check("S7 corrupt account config triggers recovery and re-setup", ok, b2.save())
+        self.check("S7 shadow rebuilt with hashes", self.passwords_hashed())
 
 
     def scenario_8_reliability_recover_after_reboot(self):
@@ -610,10 +630,16 @@ def main():
     _install_signal_handlers()
     ap = argparse.ArgumentParser()
     ap.add_argument("image", type=Path)
-    ap.add_argument("--logdir", type=Path, default=Path("/tmp/sane-lifecycle-logs"))
+    ap.add_argument("--logdir", type=Path, default=None,
+                    help="directory for console logs (default: a fresh temp dir)")
     ap.add_argument("--scenario", action="append", type=int, choices=range(1, 11),
                     help="run only this scenario number (1-10), repeatable")
     args = ap.parse_args()
+    if args.logdir is None:
+        # A fixed default would let concurrent runs overwrite each other's logs
+        # and share the image mount point below the log directory.
+        args.logdir = Path(tempfile.mkdtemp(prefix="sane-lifecycle-logs-",
+                                            dir=os.environ.get("TMPDIR", "/tmp")))
     args.logdir.mkdir(parents=True, exist_ok=True)
     r = Runner(args.image.resolve(), args.logdir)
     scenarios = {

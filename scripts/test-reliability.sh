@@ -2054,6 +2054,8 @@ if command -v busybox >/dev/null 2>&1; then
 	ln -sf "$(command -v busybox)" "$T/bbbin/tar"
 	expect_fail "P1-8 restore rejects BusyBox hardlink '-... -> target'" \
 		env PATH="$T/bbbin:$PATH" sh "$TOOL" --root "$T" restore "$T/hardlink.tar.gz"
+else
+	printf 'skip - P1-8 BusyBox hardlink variant (busybox not available)\n'
 fi
 
 base
