@@ -134,7 +134,7 @@ See [doc/distro-builder.md](doc/distro-builder.md) for architectural details, si
 
 ```bash
 make image            # required once: builds distro/sane.img
-make test-lifecycle   # 10 QEMU scenarios; fails loudly under CI=true without prerequisites/image, skips (77) locally
+make test-lifecycle   # 10 QEMU scenarios; fails loudly under CI=true without prerequisites/image, skips locally (Make prints SKIP and exits 0)
 LIFECYCLE_LOGDIR=/tmp/my-logs make test-lifecycle
 ```
 

@@ -349,7 +349,10 @@ def make_targets(line: str) -> list[str]:
             in_make = False
             continue
         if expect_command:
-            if word == "sudo":
+            # Prefixes that keep the command position: sudo/env, their options,
+            # and VAR=value assignments (`CI=1 make target`).
+            if word in ("sudo", "env") or word.startswith("-") or \
+                    re.match(r"^[A-Za-z_]\w*=", word):
                 continue
             if word == "make":
                 in_make = True
@@ -461,6 +464,9 @@ def test_make_command_parsing() -> str | None:
         "make -j 4 ninit-test": ["ninit-test"],
         "make -j4 ninit-test": ["ninit-test"],
         "sudo make install": ["install"],
+        "CI=1 make missing-target": ["missing-target"],
+        "sudo env VAR=1 make missing-target": ["missing-target"],
+        "sudo -E make test": ["test"],
         "make clean && make test": ["clean", "test"],
         "echo make not-a-target": [],
     }

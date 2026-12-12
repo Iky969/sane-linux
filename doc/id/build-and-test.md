@@ -102,21 +102,22 @@ ulang input BusyBox (jangan pernah menjalankannya di checkout bersama).
 | Propagasi SIGTERM | `sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh` | 22 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Config / initctl | `sudo -E BIN=./ninit-test sh scripts/test-config.sh` | 262 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Harness laporan QEMU | `sh scripts/test-qemu-report.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Jalur kegagalan spawn | `sudo -E BIN=./ninit-test sh scripts/test-spawn-failure.sh` | 37 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Batas cgroup v2 | `sudo -E BIN=./ninit-test sh scripts/test-cgroup-limits.sh` | 91 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Pembersihan respawn | `sudo -E BIN=./ninit-test sh scripts/test-respawn-cleanup.sh` | 15 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| Akun (tanpa root) | `sh scripts/test-accounts.sh` | 299 lulus, 0 gagal *(baseline sebelumnya)* |
-| Akun (root) | `sudo -n -E sh scripts/test-accounts.sh` | 301 lulus, 0 gagal *(baseline sebelumnya)* |
-| Reliability | `sh scripts/test-reliability.sh` | 772 lulus, 0 gagal *(baseline sebelumnya)* |
-| SPM | `bash scripts/test-spm.sh` | 36 lulus, 0 gagal *(baseline sebelumnya)* |
-| Build package | `bash scripts/test-build-package.sh` (scratch) | 13 lulus, 0 gagal *(baseline sebelumnya)* |
-| Build rootfs | `sh scripts/test-build-rootfs.sh` (scratch) | 25 lulus, 0 gagal *(baseline sebelumnya)* |
-| Jaringan | `sh scripts/test-network.sh` | 60 lulus, 0 gagal *(baseline sebelumnya)* |
-| Fault jaringan | `sh scripts/test-network-fault.sh` | 137 lulus, 0 gagal *(baseline sebelumnya)* |
+| State machine | `sudo -E BIN=./ninit-test sh scripts/test-state-machine.sh` | 47 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Akun (tanpa root) | `sh scripts/test-accounts.sh` | 438 lulus, 0 gagal |
+| Akun (root) | `sudo -n -E sh scripts/test-accounts.sh` | 440 lulus, 0 gagal |
+| Reliability | `sh scripts/test-reliability.sh` | 815 lulus, 0 gagal |
+| SPM | `bash scripts/test-spm.sh` | 48 lulus, 0 gagal |
+| Build package | `bash scripts/test-build-package.sh` (isolated checkout) | 17 lulus, 0 gagal |
+| Build rootfs | `sh scripts/test-build-rootfs.sh` (isolated checkout) | 52 lulus, 0 gagal |
+| Jaringan | `sh scripts/test-network.sh` | 101 lulus, 0 gagal |
+| Fault jaringan | `sh scripts/test-network-fault.sh` | 153 lulus, 0 gagal |
 
 CI menjalankan seluruh baterai 13 suite `make test` (menjalankan
 `test-accounts.sh` di bawah `sudo -E` agar pemeriksaan kepemilikan root ikut
-dieksekusi). Baris bertanda *(baseline sebelumnya)* mencerminkan pengukuran
-integrasi sebelum branch ini.
+dieksekusi).
 
 ### 1. Smoke test PID 1 (`scripts/smoke-test.sh`)
 

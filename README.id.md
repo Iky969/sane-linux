@@ -177,12 +177,13 @@ hasil uji, dan *known limitations*-nya ada di
 ### Uji boot dan lifecycle
 
 `make test-lifecycle` mem-boot image disk persisten di QEMU dan menggerakkan
-konsol melalui **9** skenario lifecycle yang mencakup penyiapan akun, recovery
+konsol melalui **10** skenario lifecycle yang mencakup penyiapan akun, recovery
 crash, dan rescue fail-closed: boot pertama tanpa kredensial default, penyiapan
 terinterupsi, reboot sebelum penyiapan selesai, kata sandi ditolak lalu dicoba
 ulang dengan berhasil, login normal, reboot berulang tanpa mengulang penyiapan,
-recovery setelah konfigurasi akun rusak, recovery reliability lintas reboot, dan
-`:on_fail=rescue` yang beralih ke rescue shell PID 1.
+recovery setelah konfigurasi akun rusak, recovery reliability lintas reboot,
+`:on_fail=rescue` yang beralih ke rescue shell PID 1, dan konsol first-boot yang
+tidak pernah memberi input sehingga timeout masuk rescue alih-alih menggantung.
 
 ```bash
 make image            # wajib sekali: membangun distro/sane.img
