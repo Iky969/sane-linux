@@ -334,7 +334,16 @@ if [ -z "${init_pid:-}" ]; then
 fi
 
 # Service process signal mask: SIGTERM must NOT be blocked here.
-service_pid=$(find_service_pid "$ROOT" || true)
+# The service is already running (the log line above), so a bounded retry is
+# enough; never turn the central assertion into a silent skip.
+service_pid=""
+i=0
+while [ "$i" -lt 50 ]; do
+	service_pid=$(find_service_pid "$ROOT" || true)
+	[ -n "${service_pid:-}" ] && break
+	sleep 0.1
+	i=$((i + 1))
+done
 mask_checked=0
 if [ -n "${service_pid:-}" ]; then
 	mask_checked=1
@@ -381,7 +390,7 @@ if [ "$mask_checked" -eq 1 ]; then
 		bad "SIGTERM IS BLOCKED in the service process (the inherited PID 1 mask was not cleared)"
 	fi
 else
-	printf '  [SKIP]   service signal mask not checked (service pid not found)\n'
+	bad "service process not found: cannot verify the inherited SIGTERM mask"
 fi
 
 check "service receives SIGTERM ('bye!' from the trap)" 'Received SIGTERM, bye!'
@@ -800,7 +809,7 @@ wait "$job4" 2>/dev/null || true
 shutdown4_secs=$(( $(date +%s) - t0 ))
 
 check4() { if grep -q "$2" "$LOG4"; then ok "$1"; else bad "$1"; fi; }
-absent4() { if grep -q "$2" "$LOG4"; then bad "$1"; else ok "$1"; fi; }
+absent4() { if [ ! -s "$LOG4" ]; then bad "$1 (no evidence: '$LOG4' missing or empty)"; elif grep -q "$2" "$LOG4"; then bad "$1"; else ok "$1"; fi; }
 
 check4  "zdead probed and SIGKILL skipped (stale pgid not used)" \
 	'zdead: process group already dead, SIGKILL skipped'

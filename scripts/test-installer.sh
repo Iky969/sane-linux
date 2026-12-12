@@ -67,7 +67,16 @@ if ! ls "$PACKAGES_DIR"/*.spm.tar.xz >/dev/null 2>&1; then
     "$REPO_ROOT/packages/build-all.sh" "$PACKAGES_DIR"
 fi
 
-TEST_IMG="/tmp/sane-test-install-disk.img"
+# Per-run scratch directory: a fixed /tmp path would let two concurrent runs
+# (or a crashed earlier run and its stale image) corrupt each other.
+TEST_DIR="$(mktemp -d /tmp/sane-test-installer.XXXXXX)"
+TEST_IMG="$TEST_DIR/disk.img"
+# QEMU console logs live outside TEST_DIR so cleanup cannot delete them:
+# the CI job uploads /tmp/sane-installer-*.log as the qemu-installer-logs
+# artifact. The run id keeps concurrent runs apart.
+INSTALLER_LOG_ID="${TEST_DIR##*.}"
+CONSOLE_LOG="/tmp/sane-installer-$INSTALLER_LOG_ID-bios.log"
+CONSOLE_LOG_UEFI="/tmp/sane-installer-$INSTALLER_LOG_ID-uefi.log"
 LOOP_DEV=""
 LOOP_GUARD=""
 MNT_GUARD=""
@@ -94,7 +103,7 @@ cleanup() {
     if [ -n "$LOOP_DEV" ] && [ -b "$LOOP_DEV" ]; then
         losetup -d "$LOOP_DEV" 2>/dev/null || true
     fi
-    rm -f "$TEST_IMG" 2>/dev/null || true
+    rm -rf "$TEST_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -496,7 +505,6 @@ else
         pass "QEMU $mode boot: Zero kernel panics ($mode test PASS)"
     }
 
-    CONSOLE_LOG="/tmp/sane-installer-qemu-console.log"
     verify_qemu_boot "BIOS" "$CONSOLE_LOG"
 
     # 4.2 UEFI Boot Verification if OVMF firmware available
@@ -519,7 +527,6 @@ else
 
     if [ -n "$OVMF_BIN" ]; then
         info "Using OVMF UEFI firmware: $OVMF_BIN"
-        CONSOLE_LOG_UEFI="/tmp/sane-installer-qemu-uefi.log"
         verify_qemu_boot "UEFI" "$CONSOLE_LOG_UEFI" -bios "$OVMF_BIN"
     else
         skip "QEMU UEFI boot: OVMF firmware not detected on host (UEFI test SKIP)"

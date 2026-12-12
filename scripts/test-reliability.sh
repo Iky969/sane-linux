@@ -52,6 +52,11 @@ check "snapshot copies spm DB" sh -c \
 	"cmp -s '$T/var/lib/spm/installed/demo/version' '$T/var/lib/sane/reliability/snapshots/baseline/var/lib/spm/installed/demo/version'"
 expect_ok "verify accepts an intact snapshot" run verify baseline
 expect_fail "invalid tag rejected" run snapshot ../escape
+# Give the traversal target a real snapshot: otherwise verify would fail with
+# "no such snapshot" and never exercise the tag-grammar guard.
+mkdir -p "$T/var/lib/sane/reliability"
+cp -a "$T/var/lib/sane/reliability/snapshots/baseline" "$T/var/lib/sane/reliability/escape"
+expect_fail "verify rejects an invalid tag" run verify ../escape
 expect_fail "duplicate tag rejected" run snapshot baseline
 expect_ok "force replaces an existing tag" run snapshot baseline --force
 
@@ -2054,6 +2059,8 @@ if command -v busybox >/dev/null 2>&1; then
 	ln -sf "$(command -v busybox)" "$T/bbbin/tar"
 	expect_fail "P1-8 restore rejects BusyBox hardlink '-... -> target'" \
 		env PATH="$T/bbbin:$PATH" sh "$TOOL" --root "$T" restore "$T/hardlink.tar.gz"
+else
+	printf 'skip - P1-8 BusyBox hardlink variant (busybox not available)\n'
 fi
 
 base

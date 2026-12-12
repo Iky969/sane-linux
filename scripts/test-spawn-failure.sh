@@ -197,7 +197,7 @@ ok()   { printf '  [ OK ]   %s\n' "$1"; }
 bad()  { printf '  [FAIL] %s\n' "$1"; fail_count=$((fail_count + 1)); }
 skip() { printf '  [SKIP]   %s\n' "$1"; }
 check_in()  { if grep -q "$3" "$2"; then ok "$1"; else bad "$1"; fi; }
-absent_in() { if grep -q "$3" "$2"; then bad "$1"; else ok "$1"; fi; }
+absent_in() { if [ ! -s "$2" ]; then bad "$1 (no evidence: '$2' missing or empty)"; elif grep -q "$3" "$2"; then bad "$1"; else ok "$1"; fi; }
 
 # New test rootfs; extra arguments are the busybox applets required.
 # The caller MUST record the result in ROOTS: this function runs through
