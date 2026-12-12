@@ -493,14 +493,10 @@ static int parse_config(const char *path)
             init_log("Parse err: embedded NUL byte in line, entry rejected");
             continue;
         }
-        /* read_line_checked() consumed the LF terminator, so at most one
-           trailing CR (CRLF line ending) remains. Strip only that: truncating
-           at the first CR anywhere would silently drop the rest of a
-           malformed line (a CR-only file would register just its first
-           service per line and lose the others without a diagnostic). */
-        size_t linelen = strlen(line);
-        if (linelen > 0 && line[linelen - 1] == '\r')
-            line[--linelen] = '\0';
+        /* read_line_checked() already consumes a CRLF terminator, so any CR
+           left in the buffer is content (a lone CR, or the first CR of
+           "\r\r\n"). Do not strip it: it must reach the embedded-CR check
+           below and be rejected with a diagnostic. */
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == 0) continue;

@@ -407,6 +407,12 @@ write_manifest() {
 		rm -rf -- "$dir"
 		die "cannot create manifest temp dir"
 	}
+	# Resolve before any cd: with TMPDIR=. mktemp returns a relative path and
+	# the subshell below could no longer open "$wm_tmp/list".
+	wm_tmp=$(realpath -m -- "$wm_tmp") || {
+		rm -rf -- "$wm_tmp" "$dir"
+		die "cannot resolve manifest temp dir"
+	}
 	# POSIX sh has no pipefail, so a failing find/sort stage would be hidden
 	# behind a successful xargs. Run the stages one by one and stop on the
 	# first failure.
