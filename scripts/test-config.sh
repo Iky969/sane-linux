@@ -65,7 +65,7 @@ fail_count=0
 ok()  { printf '  [ OK ]   %s\n' "$1"; }
 bad() { printf '  [FAIL] %s\n' "$1"; fail_count=$((fail_count + 1)); }
 check() { if grep -q "$2" "$LOG"; then ok "$1"; else bad "$1"; fi; }
-check_absent() { if grep -q "$2" "$LOG"; then bad "$1"; else ok "$1"; fi; }
+check_absent() { if [ ! -s "$LOG" ]; then bad "$1 (no evidence: '$LOG' missing or empty)"; elif grep -q "$2" "$LOG"; then bad "$1"; else ok "$1"; fi; }
 
 [ -x "$BIN" ] || fail "binary '$BIN' not found/not executable (run: make)"
 [ -f "$BUSYBOX" ] || fail "static busybox missing at '$BUSYBOX' (apt-get install busybox-static)"

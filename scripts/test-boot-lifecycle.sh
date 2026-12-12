@@ -11,7 +11,10 @@ set -eu
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 IMAGE="$REPO_ROOT/distro/sane.img"
-LOGDIR="${LIFECYCLE_LOGDIR:-/tmp/sane-lifecycle-logs}"
+# A fixed default would make two concurrent runs share logs AND the image mount
+# point (qemu_lifecycle mounts the image below the log directory). Use a unique
+# directory per run; set LIFECYCLE_LOGDIR to collect logs in a known place.
+LOGDIR="${LIFECYCLE_LOGDIR:-$(mktemp -d "${TMPDIR:-/tmp}/sane-lifecycle-logs.XXXXXX")}"
 PY="$REPO_ROOT/scripts/qemu_lifecycle.py"
 
 fail_or_skip() {

@@ -71,12 +71,18 @@ check "link up calls ip" run_net link eth0 up
 check "ip link set up recorded" grep -q '^ip link set eth0 up$' "$LOG"
 check "link show works" run_net link eth0
 expect_fail "link without interface rejected" run_net link
+calls_before=$(wc -l < "$LOG")
 for bad_if in ../evil .. . -eth0 --help eth0/sub eth0123456789abcdef; do
 	expect_fail "link rejects unsafe interface '$bad_if'" run_net link "$bad_if" up
 	expect_fail "dhcp rejects unsafe interface '$bad_if'" run_net dhcp "$bad_if"
 	expect_fail "check rejects unsafe interface '$bad_if'" run_net check "$bad_if"
 	expect_fail "reconnect rejects unsafe interface '$bad_if'" run_net reconnect "$bad_if" 1
 done
+calls_after=$(wc -l < "$LOG")
+# Exact count: the name-based grep below cannot see a bare "." interface, so a
+# regression that let it through would otherwise go unnoticed.
+check "rejected unsafe interfaces appended no ip/udhcpc call" \
+	test "$calls_before" = "$calls_after"
 check "rejected unsafe interfaces never invoked ip/udhcpc" sh -c \
 	"! grep -qE '(--help|-eth0|\.\.|eth0/sub|eth0123456789abcdef)' '$LOG'"
 
