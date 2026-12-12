@@ -2,13 +2,14 @@
 
 *[Bahasa Indonesia](README.md) | [English](../README.md)*
 
-`ninit` adalah init system minimal (PID 1) dalam **satu file C** tanpa dependensi
-selain libc. Dibuat untuk eksperimen membangun distro/OS sendiri: membaca daftar
-layanan, menjalankan dan menjaganya, memindahkan proses ke cgroup v2, memasang
-filesystem dari `/etc/fstab`, dan mematikan sistem dengan rapi.
+`ninit` adalah init system minimal (PID 1) dalam **satu translation unit C**
+tanpa dependensi selain libc. Dibuat untuk eksperimen membangun distro/OS
+sendiri: membaca daftar layanan, menjalankan dan menjaganya, memindahkan proses
+ke cgroup v2, memasang filesystem dari `/etc/fstab`, dan mematikan sistem dengan
+rapi.
 
 Ringkasan proyek, mulai cepat, dan contoh konfigurasi ada di
-**[README utama di akar repository](../README.md)**; folder ini berisi dokumen
+**[README utama di akar repository](../../README.md)**; folder ini berisi dokumen
 teknis yang lebih dalam, dengan indeks di bawah.
 
 | Dokumen | Isi |
@@ -17,8 +18,19 @@ teknis yang lebih dalam, dengan indeks di bawah.
 | [configuration.md](configuration.md) | format `/etc/init.conf`, `/etc/fstab`, tabel sinyal, `/run/initctl`, lokasi log |
 | [build-and-test.md](build-and-test.md) | build statis, smoke test PID 1, CI, uji manual dengan `unshare`/`chroot`, troubleshooting |
 | [distro-builder.md](distro-builder.md) | rootfs minimal + initramfs dan boot di QEMU (distro nyata, bukan chroot) |
+| [../boot-pipeline.md](../boot-pipeline.md) *(EN)* | urutan boot, tata letak GPT, bootloader Limine, dan serah terima `switch_root` |
+| [../package-format.md](../package-format.md) *(EN)* | spesifikasi kontainer manajer paket S.A.N.E (`.spm.tar.xz`), metadata, dan aturan symlink |
+| [../package-manager.md](../package-manager.md) *(EN)* | CLI manajer paket S.A.N.E (`spm`), tata letak database, locking, transaksi atomik, dan removal |
+| [../reliability.md](../reliability.md) *(EN)* | Phase C: snapshot, rollback terverifikasi, upgrade bertahap, recovery, logging, backup dan restore |
+| [../toolchain-and-rootfs-from-source.md](../toolchain-and-rootfs-from-source.md) *(EN)* | panduan lengkap: toolchain musl hermetik, kompilasi BusyBox, kernel Linux, ninit, dan perakitan rootfs |
+| [../glossary-i18n.md](../glossary-i18n.md) *(EN)* | glosarium internasionalisasi, pemetaan terminologi, dan tabel string log |
+| [../networking.md](../networking.md) *(EN)* | Phase B: `sane-net`, DNS/DHCP, Wi-Fi, reconnect, dan TLS keluar |
+| [../account-security.md](../account-security.md) *(EN)* | Phase A: akun, kata sandi, siklus user, dan kebijakan `doas` |
 | [../../SECURITY.md](../../SECURITY.md) | kebijakan keamanan dan cara melaporkan kerentanan |
 | [../../LICENSE](../../LICENSE) | MIT License |
+
+Dokumen bertanda *(EN)* belum diterjemahkan; tautannya menuju versi bahasa
+Inggris di direktori induk.
 
 ## Fitur saat ini
 
@@ -45,8 +57,8 @@ teknis yang lebih dalam, dengan indeks di bawah.
 
 ```
 README.md                ringkasan proyek (landing page GitHub)
-ninit.c                  seluruh init system (satu file)
-Makefile                 make / make test / make clean
+ninit.c                  init system (satu translation unit: ninit.c + modul ninit_*.c)
+Makefile                 make / make test / make lint / make clean
 scripts/smoke-test.sh    uji PID 1 otomatis di chroot + unshare
 scripts/test-sigterm.sh uji SIGTERM sampai ke layanan (bukan SIGKILL)
 scripts/test-config.sh  uji dependensi, rescue mode (+mask sinyal), :on_fail=rescue, initctl per baris
@@ -61,9 +73,16 @@ scripts/test-network.sh  uji jaringan Phase B (sane-net, DNS/DHCP, TLS)
 scripts/test-network-fault.sh uji injeksi fault jaringan & recovery
 scripts/test-reliability.sh uji Phase C snapshots, rollback & recovery
 scripts/test-integration.sh uji silang-lapisan fstab<->kernel<->layanan via 1 boot QEMU
-scripts/test-boot-lifecycle.sh 9 skenario lifecycle QEMU (scripts/qemu_lifecycle.py)
+scripts/test-boot-lifecycle.sh 10 skenario lifecycle QEMU (scripts/qemu_lifecycle.py)
 scripts/build-rootfs.sh rootfs distro minimal (busybox statis + ninit PID 1)
 scripts/run-qemu.sh     boot rootfs itu di QEMU (konsol serial & verifikasi boot)
+scripts/build-package.sh builder paket deterministik untuk kontainer .spm.tar.xz
+scripts/spm             CLI mandiri S.A.N.E Package Manager
+scripts/sane-install.sh installer live offline (GPT, Limine BIOS + UEFI)
+scripts/sane-firstboot  penyiapan kata sandi root/sane saat boot pertama di konsol
+scripts/sane-accounts   CLI siklus akun (create/delete/password/lock)
+scripts/lint-log-patterns.py linter string log, assertion, dan marker legacy
+scripts/verify-format-strings.py linter keamanan format specifier printf (-Wformat=2)
 distro/                  hasil distro builder (rootfs/, cache/, initramfs) - gitignored
 doc/                     dokumentasi ini
 .github/workflows/ci.yml CI: build statis, cek statis, seluruh suite uji, -Werror,
@@ -90,13 +109,18 @@ Rilis terakhir adalah **v1.2.0**, dan
 banner saat boot mencetak `=== ninit start (PID 1) v1.2.0 ===`.
 Lihat [RELEASE-NOTES-v1.2.0.md](../../RELEASE-NOTES-v1.2.0.md) dan [CHANGELOG.md](../../CHANGELOG.md) untuk detailnya.
 
-Putaran reliabilitas terakhir menambahkan: urut topologis yang tidak bisa
-melewati `MAX_SERVICES` (dulu *stack-buffer-overflow*), `validate_dependencies()`
-yang mengirim init ke rescue shell bila ada `:requires=` menunjuk layanan tak
-ada, dan pembacaan `/run/initctl` per baris. v1.0.0 menutup dua lubang terakhir:
-rescue mode yang sebelumnya hanya di-log (config rusak kini benar-benar masuk
-shell) dan rescue shell yang mewarisi signal mask PID 1 (Ctrl+C mati). Semuanya
-dijaga `scripts/test-config.sh`.
+Peningkatan reliabilitas terbaru mencakup:
+
+- urut topologis yang dibatasi `MAX_SERVICES` sehingga tidak terjadi stack
+  overflow,
+- `validate_dependencies()`, konfigurasi 0 layanan, dan `:on_fail=rescue` yang
+  mengarahkan PID 1 ke supervised rescue loop (`enter_rescue_mode()`) tanpa
+  pernah keluar,
+- parsing streaming per baris (`MAX_LINE = 1024`) pada `/run/initctl`,
+- rescue shell tersupervisi yang berfungsi, dengan signal mask anak yang bersih
+  dan `/run/initctl` aktif.
+
+Semua perilaku ini dijaga suite uji otomatis di `scripts/`.
 
 ## Batasan yang diketahui
 

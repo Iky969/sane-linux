@@ -1,7 +1,8 @@
 # Contributing to S.A.N.E Linux
 
 Thanks for helping. This project is small and deliberately reviewable: `ninit`
-is a single C file and the rest is POSIX shell, so changes should stay focused.
+is a small C codebase (a unity build: `ninit.c` plus its `ninit_*.c` modules)
+and the rest is POSIX shell, so changes should stay focused.
 
 ## Before you start
 

@@ -13,5 +13,5 @@ with the image. Binary BusyBox is distributed together with its complete
 corresponding source in the `v1.2.1-source` GitHub Release assets; the Linux
 kernel binary is accompanied by its source through the written offer in
 SOURCE-OFFER.md; the GPL-3.0 `mkfs.fat` binary is accompanied by the Ubuntu
-dosfstools source in the same release. No recipient needs to obtain those
-sources separately.
+dosfstools source in the same release; the GPL-2.0 `sgdisk` and `mke2fs`
+binaries from disk-tools are covered by the written offer in SOURCE-OFFER.md.

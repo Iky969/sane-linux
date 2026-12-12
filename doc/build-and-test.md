@@ -63,7 +63,7 @@ sh ./scripts/test-network-fault.sh                            # 12) Network faul
 sh ./scripts/test-reliability.sh                              # 13) Snapshots, rollback, upgrades, recovery (no root)
 # Separate, not part of make test:
 make integration                                              # real QEMU boot: fstab <-> kernel <-> services
-make test-lifecycle                                           # 9 QEMU lifecycle scenarios (scripts/qemu_lifecycle.py)
+make test-lifecycle                                           # 10 QEMU lifecycle scenarios (scripts/qemu_lifecycle.py)
 ```
 
 ShellCheck gate details: `make lint-shell` runs
@@ -83,28 +83,30 @@ Boot recovery is fail-closed and accessible: `reliability:once`, `recovery:once`
 
 Measured at branch head with `export PATH=/usr/sbin:/sbin:$PATH`. Privileged
 suites use `sudo -n -E` and the strict `ninit-test` binary; the two package
-suites run from a fresh scratch copy because `test-build-package.sh` rebuilds
+suites run from an isolated checkout because `test-build-package.sh` rebuilds
 BusyBox inputs (never run it in the shared checkout).
 
 | Suite | Invocation | Measured result |
 |---|---|---|
 | Zombie reap (500) | `sudo -E BIN=./ninit-test sh scripts/test-zombie-reap-500.sh` | 11 `[ OK ]`, 0 `[FAIL]` (`zombies_at_1s=0`, `I2 PASS`) |
 | PID 1 smoke test | `sudo -E BIN=./ninit-test sh scripts/smoke-test.sh` | 7 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| SIGTERM propagation | `sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| Config / initctl | `sudo -E BIN=./ninit-test sh scripts/test-config.sh` | 219 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| SIGTERM propagation | `sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh` | 22 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Config / initctl | `sudo -E BIN=./ninit-test sh scripts/test-config.sh` | 262 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | QEMU report harness | `sh scripts/test-qemu-report.sh` | 21 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Spawn failure paths | `sudo -E BIN=./ninit-test sh scripts/test-spawn-failure.sh` | 37 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Cgroup v2 limits | `sudo -E BIN=./ninit-test sh scripts/test-cgroup-limits.sh` | 91 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
 | Respawn cleanup | `sudo -E BIN=./ninit-test sh scripts/test-respawn-cleanup.sh` | 15 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
-| Accounts (unprivileged) | `sh scripts/test-accounts.sh` | 299 passed, 0 failed *(prior baseline)* |
-| Accounts (root) | `sudo -n -E sh scripts/test-accounts.sh` | 301 passed, 0 failed *(prior baseline)* |
-| Reliability | `sh scripts/test-reliability.sh` | 772 passed, 0 failed *(prior baseline)* |
-| SPM | `bash scripts/test-spm.sh` | 36 passed, 0 failed *(prior baseline)* |
-| Build package | `bash scripts/test-build-package.sh` (scratch) | 13 passed, 0 failed *(prior baseline)* |
-| Build rootfs | `sh scripts/test-build-rootfs.sh` (scratch) | 25 passed, 0 failed *(prior baseline)* |
-| Networking | `sh scripts/test-network.sh` | 60 passed, 0 failed *(prior baseline)* |
-| Network faults | `sh scripts/test-network-fault.sh` | 137 passed, 0 failed *(prior baseline)* |
+| State machine | `sudo -E BIN=./ninit-test sh scripts/test-state-machine.sh` | 47 `[ OK ]`, 0 `[FAIL]` (`RESULT: PASS`) |
+| Accounts (unprivileged) | `sh scripts/test-accounts.sh` | 438 passed, 0 failed |
+| Accounts (root) | `sudo -n -E sh scripts/test-accounts.sh` | 440 passed, 0 failed |
+| Reliability | `sh scripts/test-reliability.sh` | 815 passed, 0 failed |
+| SPM | `bash scripts/test-spm.sh` | 48 passed, 0 failed |
+| Build package | `bash scripts/test-build-package.sh` (isolated checkout) | 17 passed, 0 failed |
+| Build rootfs | `sh scripts/test-build-rootfs.sh` (isolated checkout) | 52 passed, 0 failed |
+| Networking | `sh scripts/test-network.sh` | 101 passed, 0 failed |
+| Network faults | `sh scripts/test-network-fault.sh` | 153 passed, 0 failed |
 
-CI runs the full 13-suite `make test` battery (running `test-accounts.sh` under `sudo -E` so root ownership checks execute). Rows marked *(prior baseline)* reflect pre-branch integration measurements.
+CI runs the full 13-suite `make test` battery (running `test-accounts.sh` under `sudo -E` so root ownership checks execute).
 
 ### 1. PID 1 Smoke Test (`scripts/smoke-test.sh`)
 
@@ -298,7 +300,7 @@ Runs on `ubuntu-latest` with SHA-pinned actions across five jobs:
 - `security-scan`: Scans git history for secret leaks using Gitleaks (`gitleaks-action`).
 - `build-and-smoke-test`: Installs dependencies (`build-essential`, `busybox-static`, `python3`, `shellcheck`, `openssl`, …) → `make` (shared hardening flags from `scripts/ninit-cflags.sh`) → verifies static binary via `readelf` (asserts no `INTERP`) → `make lint` (pattern/format linters + `lint-shell` gate across 13 production scripts) → builds `./ninit-test` → runs all 13 `make test` suites (8 privileged via `sudo -E BIN=./ninit-test`, plus `sudo -E sh ./scripts/test-accounts.sh` for root owner checks, and the 4 other unprivileged suites) → checks zero `/sys/fs/cgroup/ninit*` cgroup leaks → fuzz harness.
 - `rootfs-distro`: Validates distro builder and QEMU boot paths: installs dependencies → builds `ninit` and `ninit-test` → `sudo sh ./scripts/build-rootfs.sh` → boots QEMU (`sudo SECS=20 sh ./scripts/run-qemu.sh`, with pinned SHA-256 verification for Alpine `vmlinuz-virt`) → runs cross-layer integration boot (`sudo SECS=40 sh ./scripts/test-integration.sh`) → panic-path regression (`BIN=./ninit-test`).
-- `boot-lifecycle`: Builds the disk image and runs the 9 QEMU lifecycle scenarios (`make test-lifecycle`), failing explicitly under `CI=true` if prerequisites or the image are missing instead of skipping.
+- `boot-lifecycle`: Builds the disk image and runs the 10 QEMU lifecycle scenarios (`make test-lifecycle`), failing explicitly under `CI=true` if prerequisites or the image are missing instead of skipping.
 - `clawrza-packages`: Builds the three self-hosting recipe packages and installs them with `spm` into a temporary root, verifying payload checksums.
 
 ## Troubleshooting

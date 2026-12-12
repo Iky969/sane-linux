@@ -37,15 +37,17 @@
   },
   {
     "path": "packages/disk-tools/x/usr/sbin/sgdisk",
-    "component": "gptfdisk",
+    "component": "gptfdisk 1.0.10",
     "license": "GPL-2.0-only",
-    "source_ref": "https://sourceforge.net/projects/gptfdisk/"
+    "source_ref": "https://sourceforge.net/projects/gptfdisk/; source offer in SOURCE-OFFER.md",
+    "sha256": "b7975ae54a2e0df97f9ca9e9310bf35618bb77e5535d968afe9072c76201ecb1"
   },
   {
     "path": "packages/disk-tools/x/usr/sbin/mke2fs",
-    "component": "e2fsprogs",
+    "component": "e2fsprogs 1.47.1",
     "license": "GPL-2.0-only",
-    "source_ref": "https://e2fsprogs.sourceforge.net/"
+    "source_ref": "https://e2fsprogs.sourceforge.net/; source offer in SOURCE-OFFER.md",
+    "sha256": "7256c63115d8de8215924b81e6c7da445337954d5666d6c88c41288abdb6f6ed"
   },
   {
     "path": "packages/curl/x/usr/bin/curl",

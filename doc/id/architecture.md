@@ -7,8 +7,9 @@ versi terakhir di `main`.
 
 ## Prinsip dasar
 
-1. **Satu file, tanpa dependensi.** Hanya libc + syscall Linux. Dimaksudkan untuk
-   di-*link* statis agar bisa jadi `/sbin/init` di rootfs minimal.
+1. **Satu translation unit, tanpa dependensi.** Hanya libc + syscall Linux.
+   Dimaksudkan untuk di-*link* statis agar bisa jadi `/sbin/init` di rootfs
+   minimal.
 2. **Menolak jalan kalau bukan PID 1** (`getpid() != 1` → keluar), karena
    `reboot()` dan reaping proses yatim hanya benar pada PID 1.
 3. **Tidak pernah memblokir event loop.** Tidak ada `sleep()` di jalur spawn.
@@ -29,7 +30,7 @@ cek getpid()==1  ->  umask(022)  ->  blokir sinyal + sigemptyset(&orig)
    ->  sort_services()              urut topologis; siklus => supervised rescue loop
    ->  setup_initctl() /run/initctl, setup_log_fifo() /run/log.fifo
    ->  spawn_service() untuk semua layanan
-   ->  log "main loop siap"  ->  for (;;) event loop   (gagal + :on_fail=rescue => supervised rescue loop)
+   ->  log "main loop ready"  ->  for (;;) event loop   (gagal + :on_fail=rescue => supervised rescue loop)
 ```
 
 Catatan urutan: `mount_fstab()` sengaja dipanggil **sebelum** file log dibuka,
@@ -120,7 +121,7 @@ Poin penting:
 
 1. Kalau `shutting_down` → **langsung `return`** (tanpa fork, tanpa jeda).
 2. Kalau `now - last_start < RESPAWN_DELAY` (2 detik): set `need_respawn = 1`,
-   catat "respawn ditunda" sekali, lalu `return` — **tanpa `sleep()`**; timer
+   catat `respawn delayed` sekali, lalu `return` — **tanpa `sleep()`**; timer
    `ppoll` di loop utama yang akan memanggilnya lagi.
 3. Siapkan pipe sinkronisasi searah (`int sync_pipe[2]`) sebelum `fork()` menggunakan
    `pipe2(sync_pipe, O_CLOEXEC)` (dengan fallback ke `pipe()` + `fcntl(FD_CLOEXEC)`).
@@ -143,7 +144,7 @@ Poin penting:
 5. Di proses induk:
    - Tutup ujung baca pipe sinkronisasi (`sync_pipe[0]`).
    - Simpan `svc->pid = pid`, `svc->pgid = pid`, `svc->state = SVC_STATE_RUNNING`, reset `svc->spawn_tries = 0`.
-   - Catat log `started <nama> (pid N)`.
+   - Catat log `started <name> (pid N)`.
    - Jalankan `setup_cgroup(svc->name, pid)`:
      - Buat direktori leaf `/sys/fs/cgroup/ninit/<nama>`.
      - Bersihkan proses orphan turunan lama via `cgroup_kill_service(svc->name)`.
@@ -152,9 +153,9 @@ Poin penting:
      - **Kontrak Fail-Open Fallback**: Bila hierarki cgroup v2 tidak tersedia (mount cgroup gagal,
        direktori cgroup tidak dapat dibuat, atau penulisan `cgroup.procs` gagal), ninit mengaktifkan
        fallback fail-open:
-       - Mencatat log eksplisit: `cgroup: fail-open aktif untuk '<nama>' (cgroup tidak tersedia)`.
+       - Mencatat log eksplisit: `cgroup: fail-open active for '<name>' (cgroup unavailable)`.
        - Bila layanan mendefinisikan batas resource (`memory_max`, `cpu_max`, `pids_max`), mencatat log
-         peringatan: `Warning: batas resource diabaikan pada layanan '<nama>' karena cgroup tidak tersedia`.
+         peringatan: `Warning: resource limits ignored on service '<name>' because cgroup unavailable`.
        - Layanan tetap dibiarkan berjalan tanpa pembatasan resource (*unconstrained*).
    - **Pelepasan Blokir Sinkronisasi**: Induk menuliskan byte sinyal `"1"` ke `sync_pipe[1]` lalu menutupnya,
      membuka blokir proses anak. Penulisan dan penutupan pipe ini dijamin selalu dipanggil setelah `setup_cgroup()`
@@ -243,7 +244,7 @@ layanan apa pun di-spawn:
 
 1. `validate_dependencies()` — setiap nama dependensi harus benar-benar ada di
    daftar layanan. Nama tak dikenal dilaporkan
-   `FATAL: Dependensi '<x>' untuk '<y>' tidak ditemukan` lalu init masuk rescue
+   `FATAL: Dependency '<x>' for '<y>' not found` lalu init masuk rescue
    shell; lebih baik daripada menjalankan layanan tanpa prasyaratnya.
 2. `sort_services()` — urut topologis dengan DFS **iteratif** (stack eksplisit,
    bukan rekursi) supaya prasyarat dijalankan lebih dulu. Siklus dilaporkan
@@ -258,7 +259,7 @@ Detail yang penting untuk yang menyentuh fungsi ini:
   (terbukti stack-buffer-overflow dengan AddressSanitizer — lihat
   [build-and-test.md](build-and-test.md)).
 - Setiap push dijaga `if (stack_top >= MAX_SERVICES)` →
-  `FATAL: Stack overflow pada topological sort!` (jaring pengaman, bukan jalur
+  `FATAL: Stack overflow in topological sort!` (jaring pengaman, bukan jalur
   normal; konfigurasi maksimum 64 layanan selalu muat).
 - Karena dependensi diproses satu per satu dan node "abu-abu" selalu berada di
   jalur DFS yang sedang aktif, dependensi berbentuk berlian (dua layanan butuh
@@ -287,7 +288,7 @@ Status: **implementasi penuh** (bukan rencana). Penegakan batas `memory.max`,
 `memory.swap.max=0`, `cpu.max`, dan `pids.max` dijaga oleh
 `scripts/test-cgroup-limits.sh` (skenario 1, 4, 7, 9, 10). Cgroup v2 adalah
 pembatasan resource, bukan sandbox isolasi proses — lihat
-[SECURITY.md](../SECURITY.md).
+[SECURITY.md](../../SECURITY.md).
 
 - Mount dicek lebih dulu di `setup_pseudo_fs()` via
   `/sys/fs/cgroup/cgroup.controllers`; kalau belum ada, `cgroup2` di-mount ke
@@ -309,11 +310,11 @@ Cgroup v2 merupakan lapisan isolasi dan pembatasan resource opsional. Ketiadaan 
 1. **Default Fail-Open**: Bila inisialisasi direktori base `/sys/fs/cgroup/ninit`, leaf cgroup `/sys/fs/cgroup/ninit/<nama>`, atau penulisan PID ke `cgroup.procs` gagal, layanan tetap diizinkan berjalan tanpa cgroup (*fail-open*). Sistem tidak panik, init tidak berhenti, dan status layanan tetap bertransisi ke `SVC_STATE_RUNNING` secara bebas batasan (*unconstrained*).
 2. **Log Eksplisit Fail-Open**: ninit mencatat aktivasi fallback fail-open secara eksplisit dan transparan:
    ```
-   cgroup: fail-open aktif untuk '<nama>' (cgroup tidak tersedia)
+   cgroup: fail-open active for '<name>' (cgroup unavailable)
    ```
 3. **Peringatan Batas Resource Tidak Ditegakkan**: Bila layanan mendefinisikan salah satu dari `:memory_max=`, `:cpu_max=`, atau `:pids_max=`, tetapi cgroup v2 tidak tersedia sehingga batas kernel tidak dapat ditegakkan, ninit mencatat log peringatan eksplisit:
    ```
-   Warning: batas resource diabaikan pada layanan '<nama>' karena cgroup tidak tersedia
+   Warning: resource limits ignored on service '<name>' because cgroup unavailable
    ```
    Bila layanan tidak mendefinisikan batas resource apa pun (misal shell atau daemon standar), pesan peringatan ini tidak dicetak (hanya pesan aktivasi fail-open).
 4. **Pelepasan Blokir Sinkronisasi Bebas Deadlock**: Parent menjamin penulisan sinyal unblock (`"1"`) dan penutupan write-end pipe sinkronisasi sesaat setelah `setup_cgroup()` selesai atau keluar lebih awal akibat kegagalan cgroup. Dengan demikian, proses anak yang sedang memblokir pada `read()` di tahap pre-exec terjamin segera melanjutkan eksekusi tanpa pernah mengalami kebuntuan (*deadlock*).

@@ -25,6 +25,4 @@ jobs:
         run: make test-pkg
 
       - name: Run SPM package manager suite (test-spm)
-        run: |
-          make test-spm
-          echo "OK: All 20 SPM adversarial test scenarios passed"
+        run: make test-spm

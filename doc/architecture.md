@@ -2,11 +2,11 @@
 
 *[English](architecture.md) | [Bahasa Indonesia](id/architecture.md)*
 
-This document describes the internal architecture of `ninit.c`. Line references and design patterns correspond to the latest release on the `main` branch.
+This document describes the internal architecture of `ninit` (`ninit.c` and its `ninit_*.c` modules). Line references and design patterns correspond to the latest release on the `main` branch.
 
 ## Core Principles
 
-1. **Single File, Zero Dependencies**: Relies exclusively on libc and Linux system calls. Designed for strictly static compilation to serve as `/sbin/init` in minimal root filesystems.
+1. **Single Translation Unit, Zero Dependencies**: A unity build (`ninit.c` includes the `ninit_*.c` modules) that relies exclusively on libc and Linux system calls. Designed for strictly static compilation to serve as `/sbin/init` in minimal root filesystems.
 2. **Rejects Non-PID 1 Invocations**: Exits immediately if `getpid() != 1`, as process reaping and `reboot()` semantics are valid only when running as PID 1.
 3. **Non-blocking Event Loop**: Never uses blocking `sleep()` calls in service spawn or supervision paths.
 4. **Signals Take Precedence Over Services**: Shutdown and termination signals are processed before child reaping and respawn scheduling.

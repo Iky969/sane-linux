@@ -149,7 +149,9 @@ jobs:
     # scripts/build-rootfs.sh and scripts/run-qemu.sh are not used in the job above,
     # so the "make rootfs && make qemu" path could break unnoticed:
     # BusyBox defconfig compilation previously failed completely on newer kernel headers
-    # without detection because nothing was building it.
+    # without detection because nothing was building it. BUSYBOX_MODE=source is
+    # deliberate: the default "auto" silently falls back to the prebuilt busybox,
+    # which would hide exactly that failure again.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -159,11 +161,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison bzip2 cpio qemu-system-x86 curl xz-utils
 
-      - name: rootfs + initramfs from source (BUSYBOX_MODE=auto)
+      - name: rootfs + initramfs from source (BUSYBOX_MODE=source)
         run: |
           make
           make ninit-test
-          sudo env SANE_WEAK_DEFAULT_CREDS=1 JOBS=$(nproc) sh ./scripts/build-rootfs.sh
+          sudo env BUSYBOX_MODE=source SANE_WEAK_DEFAULT_CREDS=1 JOBS=$(nproc) sh ./scripts/build-rootfs.sh
           test -s distro/initramfs.cpio.gz
 
       - name: Prebuilt busybox symlink regression (dangling /bin/sh)
@@ -195,6 +197,11 @@ jobs:
         run: make image
 
       - name: Run boot lifecycle suite
+        env:
+          # Pin the log directory so the suite and the artifact step agree on
+          # where the console transcripts are written. `runner` is only
+          # available at step level, never in job-level env.
+          LIFECYCLE_LOGDIR: ${{ runner.temp }}/sane-lifecycle-logs
         run: make test-lifecycle
 
       - name: Upload lifecycle console logs
@@ -202,7 +209,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: boot-lifecycle-logs
-          path: /tmp/sane-lifecycle-logs/
+          path: ${{ runner.temp }}/sane-lifecycle-logs/
           if-no-files-found: warn
 
   clawrza-packages:
