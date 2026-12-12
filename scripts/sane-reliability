@@ -403,11 +403,23 @@ write_manifest() {
 	# must abort the snapshot: a truncated manifest still passes sha256sum -c
 	# for the entries it kept, so installing it would silently lose state.
 	dir=$1
-	if ! (cd "$dir" && find . -type f ! -path ./manifest.sha256 -print0 | \
-		LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$dir/manifest.sha256"; then
+	wm_tmp=$(mktemp -d "${TMPDIR:-/tmp}/sane-manifest.XXXXXX") || {
 		rm -rf -- "$dir"
+		die "cannot create manifest temp dir"
+	}
+	# POSIX sh has no pipefail, so a failing find/sort stage would be hidden
+	# behind a successful xargs. Run the stages one by one and stop on the
+	# first failure.
+	(
+		cd "$dir" || exit 1
+		find . -type f ! -path ./manifest.sha256 -print0 > "$wm_tmp/list" || exit 1
+		LC_ALL=C sort -z "$wm_tmp/list" > "$wm_tmp/sorted" || exit 1
+		xargs -0 -r sha256sum < "$wm_tmp/sorted" || exit 1
+	) > "$dir/manifest.sha256" || {
+		rm -rf -- "$wm_tmp" "$dir"
 		die "cannot write manifest"
-	fi
+	}
+	rm -rf -- "$wm_tmp"
 	while IFS= read -r wm_line; do
 		[ -n "$wm_line" ] || continue
 		case "$wm_line" in
@@ -1103,13 +1115,14 @@ cmd_restore() {
 	rt_snaps="$rt_tmp/var/lib/sane/reliability/snapshots"
 	[ -d "$rt_snaps" ] || die "archive has no reliability snapshots"
 	# Post-extract tree verification after lock* strip: reject any non-regular/
-	# non-dir/non-symlink entries, setuid/setgid bits, or hardlinked regular files.
+	# non-dir/non-symlink entries, setuid/setgid bits on regular files, or
+	# hardlinked regular files.
 	# The whole alternative is parenthesized before -print: find applies -print
 	# only to the expression term it is attached to, so without the outer
 	# grouping the setuid and special-entry checks would never print (the
 	# default -print is suppressed by the explicit one).
 	rt_bad_tree=$(find "$rt_tmp" \
-		\( \( ! -type d ! -type f ! -type l \) -o -perm /6000 -o \( -type f -links +1 \) \) \
+		\( \( ! -type d ! -type f ! -type l \) -o \( -type f -a -perm /6000 \) -o \( -type f -links +1 \) \) \
 		-print)
 	[ -z "$rt_bad_tree" ] || die "unsafe extracted entry in archive"
 	# Reject absolute targets and symlink chains that leave the staging root

@@ -31,6 +31,14 @@ static int read_line_checked(FILE *f, char *buf, size_t size,
     while ((c = fgetc(f)) != EOF) {
         if (c == '\0' && has_nul) *has_nul = 1;
         if (c == '\n') break;   /* terminator: consumed, never stored */
+        if (c == '\r') {
+            /* A CR that belongs to a CRLF terminator is not content, so a
+               line of exactly size - 1 characters stays accepted. A lone CR
+               is ordinary content. */
+            int next = fgetc(f);
+            if (next == '\n') break;
+            if (next != EOF) ungetc(next, f);
+        }
         if (i < size - 1) {
             buf[i++] = (char)c;
         } else {
