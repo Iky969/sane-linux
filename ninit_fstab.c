@@ -14,6 +14,18 @@
 #ifndef MS_LAZYTIME
 #define MS_LAZYTIME (1U << 25)   /* kernel >= 4.0; missing in older glibc headers */
 #endif
+#ifndef MS_MANDLOCK
+#define MS_MANDLOCK (1U << 6)
+#endif
+#ifndef MS_NOSYMFOLLOW
+#define MS_NOSYMFOLLOW (1U << 8) /* kernel >= 5.10 */
+#endif
+#ifndef MS_SILENT
+#define MS_SILENT (1U << 15)
+#endif
+#ifndef MS_I_VERSION
+#define MS_I_VERSION (1U << 23)
+#endif
 
 /* Classify fstab options in a single pass (audit SANE-02, expanded
    following PR #2 review):
@@ -22,9 +34,9 @@
         suid, dev, async, atime, diratime) CLEAR opposing bits, and
         "user"/"users"/"owner"/"group" apply mount(8) implied flags —
         all processed left-to-right so later tokens take precedence.
-     2. Pure userspace fstab options (_netdev, nofail, x-*, comment=*, ...) ->
-        handled by mount(8)/systemd, NOT kernel: logged then ignored,
-        never passed along as filesystem data.
+     2. Pure userspace fstab options (_netdev, nofail, x- and X- prefixed,
+        comment=*, ...) -> handled by mount(8)/systemd, NOT kernel: logged
+        then ignored, never passed along as filesystem data.
      3. "noauto" -> entry is skipped entirely (*skip_reason = SKIP_NOAUTO),
         matching standard `mount -a` boot behavior.
      4. "bind"/"rbind" -> NOT supported: entry skipped with explicit reason
@@ -75,6 +87,20 @@ static unsigned long parse_mount_flags(char *opts, char *data, size_t datasz, in
         else if (!strcmp(tok, "strictatime")) { flags |= MS_STRICTATIME; flags &= ~(unsigned long)(MS_NOATIME | MS_RELATIME); }
         else if (!strcmp(tok, "nodiratime"))  flags |= MS_NODIRATIME;
         else if (!strcmp(tok, "lazytime"))    flags |= MS_LAZYTIME;
+        /* Negations/companions of the VFS flags above: mount(8) consumes
+           these, so forwarding them as filesystem data makes strict
+           filesystems reject the whole mount with EINVAL. */
+        else if (!strcmp(tok, "norelatime"))   flags &= ~(unsigned long)MS_RELATIME;
+        else if (!strcmp(tok, "nostrictatime")) flags &= ~(unsigned long)MS_STRICTATIME;
+        else if (!strcmp(tok, "nolazytime"))   flags &= ~(unsigned long)MS_LAZYTIME;
+        else if (!strcmp(tok, "mand"))         flags |= MS_MANDLOCK;
+        else if (!strcmp(tok, "nomand"))       flags &= ~(unsigned long)MS_MANDLOCK;
+        else if (!strcmp(tok, "iversion"))     flags |= MS_I_VERSION;
+        else if (!strcmp(tok, "noiversion"))   flags &= ~(unsigned long)MS_I_VERSION;
+        else if (!strcmp(tok, "silent"))       flags |= MS_SILENT;
+        else if (!strcmp(tok, "loud"))         flags &= ~(unsigned long)MS_SILENT;
+        else if (!strcmp(tok, "nosymfollow"))  flags |= MS_NOSYMFOLLOW;
+        else if (!strcmp(tok, "symfollow"))    flags &= ~(unsigned long)MS_NOSYMFOLLOW;
         else if (!strcmp(tok, "user") || !strcmp(tok, "users")) {
             /* mount(8): user/users implies noexec+nosuid+nodev
                (can be overridden by subsequent exec/suid/dev tokens). */
@@ -91,7 +117,8 @@ static unsigned long parse_mount_flags(char *opts, char *data, size_t datasz, in
         }
         else if (!strcmp(tok, "auto") || !strcmp(tok, "nouser") ||
                  !strcmp(tok, "_netdev") || !strcmp(tok, "nofail") ||
-                 !strncmp(tok, "x-", 2) || !strncmp(tok, "comment=", 8)) {
+                 !strncmp(tok, "x-", 2) || !strncmp(tok, "X-", 2) ||
+                 !strncmp(tok, "comment=", 8)) {
             init_log("fstab: option '%s' is userspace-only, ignored", tok);
         }
         else {
@@ -346,8 +373,22 @@ static void mount_fstab(void)
                      databuf[0] ? databuf : "-");
             /* Never record "/" (or "///" normalizing to "/") in g_seen_mnt[],
                otherwise prepare_filesystems() would call umount2("/", MNT_DETACH). */
-            if (!same_mountpoint(mnt, "/") && g_seen_cnt < MAX_SEEN_MNT)
-                snprintf(g_seen_mnt[g_seen_cnt++], MAX_LINE, "%s", mnt);
+            if (!same_mountpoint(mnt, "/")) {
+                if (g_seen_cnt < MAX_SEEN_MNT) {
+                    snprintf(g_seen_mnt[g_seen_cnt++], MAX_LINE, "%s", mnt);
+                } else {
+                    /* Fixed capacity (ninit_core.c): never drop the entry
+                       silently, shutdown would skip unmounting it and the
+                       final remount of '/' read-only could fail EBUSY. */
+                    static int overflow_logged = 0;
+                    if (!overflow_logged) {
+                        overflow_logged = 1;
+                        init_log("fstab: mount tracking table full (%d entries): "
+                                 "%s and later mounts will NOT be unmounted at shutdown",
+                                 MAX_SEEN_MNT, mnt);
+                    }
+                }
+            }
         }
     }
     fclose(f);
