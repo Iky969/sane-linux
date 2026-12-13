@@ -2805,6 +2805,42 @@ EOF
 }
 
 # -----------------------------------------------------------------------------
+# Regression SC2295: validate-source strips its prefix as a LITERAL string.
+# With an unquoted ${entry#$source_dir/x/} a source dir containing glob
+# characters made rel==entry, and the loop skipped every check (fail-open).
+# -----------------------------------------------------------------------------
+test_validate_source_glob_path() {
+    local tdir="$TEST_TMP/validate_source_glob"
+    local src="$tdir/gl*[ob]"
+    mkdir -p "$src/x/usr/bin" "$src/.META"
+    cat > "$src/.META/package" <<'EOF'
+name=vglob
+version=1.0.0
+arch=x86_64
+description=Glob source
+base=false
+EOF
+    printf 'payload\n' > "$src/x/usr/bin/tool"
+
+    # A valid payload under a glob-character root must be accepted.
+    if ! sh "$SPM_BIN" validate-source "$src" >/dev/null 2>"$tdir/err"; then
+        test_fail "X8 validate-source glob" "valid glob-root source rejected: $(cat "$tdir/err")"
+        return
+    fi
+
+    # ... and the per-entry symlink policy must still run there.
+    ln -s /etc/hostname "$src/x/usr/bin/hostlink"
+    if sh "$SPM_BIN" validate-source "$src" >/dev/null 2>&1; then
+        test_fail "X8 validate-source glob" \
+            "unsupported absolute symlink accepted under a glob-character source dir"
+        return
+    fi
+    rm -f "$src/x/usr/bin/hostlink"
+
+    test_pass "X8: validate-source treats a glob-character source dir literally"
+}
+
+# -----------------------------------------------------------------------------
 # Regression P0-1: Symlinked ./x and ./.META rejection across install & validate-source
 # -----------------------------------------------------------------------------
 test_p0_symlink_root_rejection() {
@@ -4291,6 +4327,7 @@ main() {
     test_doas_reject_privilege_changes
     test_doas_fresh_stays_unprivileged
     test_validate_source_readonly
+    test_validate_source_glob_path
     test_p0_symlink_root_rejection
     test_busybox_hardlink_and_nlink_rejection
     test_journal_sigkill_and_signal_safety

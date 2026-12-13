@@ -112,6 +112,18 @@ static unsigned long parse_mount_flags(char *opts, char *data, size_t datasz, in
             flags |= MS_NOSUID | MS_NODEV;
             init_log("fstab: option '%s' applies nosuid,nodev", tok);
         }
+        /* Mount propagation options are separate mount(2) calls in mount(8)
+           (MS_PRIVATE/MS_SHARED/MS_SLAVE/MS_UNBINDABLE/MS_MOVE), not VFS
+           flags and not filesystem data: forwarding them as data makes
+           strict filesystems reject the mount with EINVAL. ninit does not
+           implement propagation changes, so log and ignore them. */
+        else if (!strcmp(tok, "private") || !strcmp(tok, "rprivate") ||
+                 !strcmp(tok, "shared")  || !strcmp(tok, "rshared")  ||
+                 !strcmp(tok, "slave")   || !strcmp(tok, "rslave")   ||
+                 !strcmp(tok, "unbindable") || !strcmp(tok, "runbindable") ||
+                 !strcmp(tok, "move")) {
+            init_log("fstab: propagation option '%s' is not applied, ignored", tok);
+        }
         else if (!strcmp(tok, "noauto")) {
             if (skip_reason && *skip_reason == SKIP_NONE) *skip_reason = SKIP_NOAUTO;
         }
@@ -296,6 +308,7 @@ static void mount_fstab(void)
 
     char line[MAX_LINE];
     int overlong = 0, has_nul = 0;
+    int untracked = 0;
     while (read_line_checked(f, line, sizeof(line), &overlong, &has_nul)) {
         if (overlong) {
             init_log("fstab: line exceeds MAX_LINE (%d), skipped", MAX_LINE);
@@ -377,16 +390,15 @@ static void mount_fstab(void)
                 if (g_seen_cnt < MAX_SEEN_MNT) {
                     snprintf(g_seen_mnt[g_seen_cnt++], MAX_LINE, "%s", mnt);
                 } else {
-                    /* Fixed capacity (ninit_core.c): never drop the entry
+                    /* Fixed capacity (ninit_core.c): never drop an entry
                        silently, shutdown would skip unmounting it and the
-                       final remount of '/' read-only could fail EBUSY. */
-                    static int overflow_logged = 0;
-                    if (!overflow_logged) {
-                        overflow_logged = 1;
-                        init_log("fstab: mount tracking table full (%d entries): "
-                                 "%s and later mounts will NOT be unmounted at shutdown",
-                                 MAX_SEEN_MNT, mnt);
-                    }
+                       final remount of '/' read-only could fail EBUSY.
+                       Log every dropped mount: a one-shot static flag hid
+                       all overflows but the first. */
+                    untracked++;
+                    init_log("fstab: mount tracking table full (%d entries): "
+                             "%s NOT tracked (#%d), will not be unmounted at shutdown",
+                             MAX_SEEN_MNT, mnt, untracked);
                 }
             }
         }

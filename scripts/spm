@@ -2034,7 +2034,7 @@ cmd_validate_source() {
     local entry rel
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
-        rel="${entry#$source_dir/.META/}"
+        rel="${entry#"$source_dir"/.META/}"
         case "$rel" in
             *..*|*//*) die "Path traversal detected in .META entry: $rel" ;;
         esac
@@ -2049,8 +2049,10 @@ cmd_validate_source() {
     find -H "$source_dir/x" -mindepth 1 -print > "$VALIDATE_SOURCE_TMP"
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
-        rel="${entry#$source_dir/x/}"
-        [ "$rel" != "$entry" ] || continue
+        rel="${entry#"$source_dir"/x/}"
+        # The find prefix is exact, so a failed strip means the entry is not
+        # under x/: die instead of skipping every per-entry check (fail-open).
+        [ "$rel" != "$entry" ] || die "Source entry outside x/: $entry"
         case "$rel" in
             /*) die "Invalid source entry with leading slash: $rel" ;;
         esac
