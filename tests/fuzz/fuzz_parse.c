@@ -72,7 +72,7 @@ static int parse_count(const char *s, const char *what, int *out)
     char *end = NULL;
     errno = 0;
     long v = strtol(s, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || v < 0 || v > INT_MAX) {
+    if (errno != 0 || !end || end == s || *end != '\0' || v < 0 || v > INT_MAX) {
         fprintf(stderr, "FUZZ: invalid %s '%s'\n", what, s);
         return -1;
     }
@@ -856,6 +856,7 @@ static void save_repro(const char *buf, size_t len, const char *mode,
     if (!f) return;
     size_t wrote = fwrite(buf, 1, len, f);
     if (fclose(f) != 0 || wrote != len) {
+        remove(path);   /* a present repro must always be complete */
         fprintf(stderr, "FUZZ REPRO: failed to write %s\n", path);
         return;
     }
@@ -863,10 +864,13 @@ static void save_repro(const char *buf, size_t len, const char *mode,
     char meta[512];
     snprintf(meta, sizeof(meta), "%s.meta", path);
     f = fopen(meta, "w");
-    if (!f) return;
+    if (!f) { remove(path); return; }
     fprintf(f, "mode=%s seed=%u iteration=%d length=%zu\n", mode, seed, iter, len);
-    if (fclose(f) != 0)
+    if (fclose(f) != 0) {
+        remove(meta);
+        remove(path);
         fprintf(stderr, "FUZZ REPRO: failed to write %s\n", meta);
+    }
 }
 
 static unsigned int lcg_next(unsigned int r)

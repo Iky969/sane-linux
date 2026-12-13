@@ -195,7 +195,7 @@ run_case config "config: embedded NUL in overlong line" "$WORK/c_nul_long"
 # with missing fields before the option classifier ever runs, which would make
 # these cases pass without testing their labels.
 : > "$WORK/f_empty"
-printf 'tmpfs /mnt/mixed tmpfs rw,ro,noatime,user,bind,noauto,x-foo\n' > "$WORK/f_mixed"
+printf 'tmpfs /mnt/mixed tmpfs rw,ro,noatime,user,x-foo,size=1M\n' > "$WORK/f_mixed"
 printf 'tmpfs /mnt/defaults tmpfs defaults\n' > "$WORK/f_defaults"
 printf 'tmpfs /mnt/garbage tmpfs !!!,@@@,###,with space,tab\there,=,,,\n' > "$WORK/f_garbage"
 head -c 4096 /dev/zero | tr '\0' 'x' > "$WORK/f_long"; printf '\n' >> "$WORK/f_long"
