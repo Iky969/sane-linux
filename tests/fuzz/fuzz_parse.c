@@ -864,7 +864,11 @@ static void save_repro(const char *buf, size_t len, const char *mode,
     char meta[512];
     snprintf(meta, sizeof(meta), "%s.meta", path);
     f = fopen(meta, "w");
-    if (!f) { remove(path); return; }
+    if (!f) {
+        remove(path);
+        fprintf(stderr, "FUZZ REPRO: failed to write %s\n", meta);
+        return;
+    }
     fprintf(f, "mode=%s seed=%u iteration=%d length=%zu\n", mode, seed, iter, len);
     if (fclose(f) != 0) {
         remove(meta);
