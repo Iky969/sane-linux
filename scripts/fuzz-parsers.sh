@@ -31,7 +31,7 @@
 #   MUT_START=0            first token-mutation iteration (for replay)
 #   CORPUS_ITERS=64        byte-mutation iterations per corpus seed
 #   CORPUS_DIR=...         seed corpus (default tests/fuzz/corpus)
-#   FUZZ_REPRO=...         where the driver saves the current mutation input
+#   FUZZ_REPRO=...         where the driver saves the first failing mutation input
 #
 # Longer runs stay reproducible: raise MUT_ITERS/CORPUS_ITERS (optionally set
 # MUT_SEED) and a failure prints the exact seed/iteration to replay.
@@ -150,7 +150,9 @@ while [ "$_i" -lt 1000 ]; do
     printf 's%s:once:/bin/true:memory_max=1M:pids_max=2\n' "$_i" >> "$WORK/c_many"
     _i=$((_i + 1))
 done
-printf '\x00\x01\x02\xff\xfe\xfd\x7f' > "$WORK/c_hex"
+# POSIX printf has no \x escapes (dash prints them literally): use octal so
+# these cases really are raw bytes.
+printf '\000\001\002\377\376\375\177' > "$WORK/c_hex"
 printf 'svc:once:/bin/true' > "$WORK/c_nonewline"
 printf ':once:/bin/true\n' > "$WORK/c_emptyname"
 printf '..:once:/bin/true\n' > "$WORK/c_dotdot"
@@ -192,7 +194,7 @@ printf 'defaults\n' > "$WORK/f_defaults"
 printf '!!!,@@@,###,with space,tab\there,=,,,\n' > "$WORK/f_garbage"
 head -c 4096 /dev/zero | tr '\0' 'x' > "$WORK/f_long"; printf '\n' >> "$WORK/f_long"
 printf 'remount,bind,rbind,user,exec,suid,dev,nouser,auto,_netdev,nofail\n' > "$WORK/f_flags"
-printf '\x00\x01\xff\n' > "$WORK/f_hex"
+printf '\000\001\377\n' > "$WORK/f_hex"
 printf '/mnt//spa\\040ce///\n' > "$WORK/f_slashes"
 printf 'proc /proc proc defaults 0 0\ntmpfs /mnt/x tmpfs size=1M\n' > "$WORK/f_lines"
 printf '/dev/x /mnt//spa\\040ce tmpfs defaults\n/dev/y /mnt/spa\\040ce tmpfs defaults\n' > "$WORK/f_dup"
@@ -216,7 +218,7 @@ printf 'poweroff\nreboot\n' > "$WORK/i_multi"
 printf '\n\npoweroff\n\nreboot\n\n' > "$WORK/i_blank"
 printf 'poweroff' > "$WORK/i_nonewline"
 head -c 4096 /dev/zero | tr '\0' 'p' > "$WORK/i_long"; printf '\n' >> "$WORK/i_long"
-printf '\x00\x01\xffpoweroff\n' > "$WORK/i_hex"
+printf '\000\001\377poweroff\n' > "$WORK/i_hex"
 printf '  poweroff  \n\treboot\t\n' > "$WORK/i_spaces"
 { head -c 1023 /dev/zero | tr '\0' 'a'; printf '\n'; } > "$WORK/i_exact1024"
 { printf 'start '; head -c 1025 /dev/zero | tr '\0' 'x'; printf '\npoweroff\n'; } > "$WORK/i_prefix_overflow"
@@ -260,11 +262,18 @@ run_mutate "mutations: $MUT_ITERS deterministic iterations (seed $MUT_SEED start
     mutate "$MUT_SEED" "$MUT_ITERS" "$MUT_START"
 
 # ---- deterministic seed corpus + byte-level corpus mutations ----
+CORPUS_SEEDS=0
 run_corpus() {
     _rp_mode=$1
-    [ -d "$CORPUS_DIR/$_rp_mode" ] || return 0
+    if [ ! -d "$CORPUS_DIR/$_rp_mode" ]; then
+        # Never skip silently: a missing corpus directory would turn the
+        # whole corpus pass into a no-op that still reports PASS.
+        printf 'SKIP: no corpus directory for %s (%s)\n' "$_rp_mode" "$CORPUS_DIR/$_rp_mode"
+        return 0
+    fi
     for _rp_seed in "$CORPUS_DIR/$_rp_mode"/*; do
         [ -f "$_rp_seed" ] || continue
+        CORPUS_SEEDS=$((CORPUS_SEEDS + 1))
         _rp_name=${_rp_seed##*/}
         _rp_copy="$WORK/corpus-$_rp_mode-$_rp_name"
         cp "$_rp_seed" "$_rp_copy"
@@ -274,10 +283,15 @@ run_corpus() {
             mutate-file "$_rp_seed" "$MUT_SEED" "$CORPUS_ITERS"
     done
 }
-run_corpus config
-run_corpus fstab
-run_corpus initctl
-run_corpus readline
+if [ ! -d "$CORPUS_DIR" ]; then
+    fail "corpus" "CORPUS_DIR $CORPUS_DIR is not a directory"
+else
+    run_corpus config
+    run_corpus fstab
+    run_corpus initctl
+    run_corpus readline
+    [ "$CORPUS_SEEDS" -gt 0 ] || fail "corpus" "no seed files found under $CORPUS_DIR"
+fi
 
 # ---------------------------------------------------------------------------
 # 4. Report

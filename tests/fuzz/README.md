@@ -24,7 +24,7 @@ The default run is short and CI-friendly.
 | `MUT_START` | `0` | first token-mutation iteration (replay) |
 | `CORPUS_ITERS` | `64` | byte-mutation iterations per corpus seed |
 | `CORPUS_DIR` | `tests/fuzz/corpus` | seed corpus root |
-| `FUZZ_REPRO` | temp dir | where the driver saves the current mutation input |
+| `FUZZ_REPRO` | temp dir | where the driver saves the first failing mutation input |
 
 For a longer soak, raise the iteration counts, e.g.:
 
@@ -61,12 +61,15 @@ others:
 - fstab: mount/skip/duplicate decisions match a model of `mount_fstab()`, the
   root mountpoint is never recorded, `g_seen_mnt` is unique, and flag tokens
   never leak into the `data` argument.
-- initctl: output equals the reference model for every chunking (1..1024),
-  buffer size (2..`MAX_LINE`) and `max_cmds` (1/3/16); overlong lines are
-  discarded wholesale and never smuggle their tail; state-buffer canaries stay
-  intact.
-- readline: stored bytes, `overlong` and `has_nul` match the input exactly; an
-  overlong line cannot reappear as a phantom entry.
+- initctl: output equals the reference model across a representative matrix of
+  chunk sizes (1, 2, 3, 7, 37, 64, 1024), buffer sizes (2, 3, 16, 64,
+  `MAX_LINE`) and `max_cmds` (1/3/16); overlong lines are discarded wholesale
+  and never smuggle their tail; state-buffer canaries stay intact.
+- readline: stored bytes, `overlong` and `has_nul` match a byte-exact model of
+  the CRLF rule (a CRLF terminator is not content, a lone CR is), lines of
+  exactly `size - 1` bytes are accepted, `size < 2` consumes nothing, the
+  buffer canary behind `size` stays intact, and an overlong line is consumed
+  wholly (its tail cannot reappear as a phantom line).
 
 Violations print `FUZZ INVARIANT: ...` and fail the run.
 
@@ -79,7 +82,7 @@ seed through its mode and then byte-mutates it with `mutate-file`.
 corpus/
   config/    init.conf seeds (valid, edge cases, limits, binary/overlong)
   fstab/     full fstab lines (options, duplicates, escapes, binary)
-  initctl/   command streams (CRLF, overflow, NULs, unterminated tail)
+  initctl/   command streams (overflow, NULs, unterminated tail)
   readline/  mixed line lengths around MAX_LINE, NUL bytes
 ```
 
@@ -89,10 +92,9 @@ group/world-writable configuration files.
 
 ## Replaying a failure
 
-The driver writes the input it is about to execute to `$FUZZ_REPRO` (plus a
-`.meta` sidecar with mode/seed/iteration) before running it. On failure the
-script hex-dumps that file and prints the metadata, so a report can be replayed
-with:
+When an iteration violates an invariant the driver writes that iteration's
+input to `$FUZZ_REPRO` (plus a `.meta` sidecar with mode/seed/iteration), stops
+the mutation loop, and the script hex-dumps the file. Replay it with:
 
 ```sh
 MUT_SEED=<seed> MUT_START=<iteration> sh ./scripts/fuzz-parsers.sh

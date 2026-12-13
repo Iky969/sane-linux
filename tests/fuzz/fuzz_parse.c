@@ -20,8 +20,9 @@
  *
  * Every mode asserts invariants and prints "FUZZ INVARIANT: ..." and exits 1
  * on violation; sanitizer findings are reported by the runtime instead.
- * mutate modes write the current input to $FUZZ_REPRO (with a .meta sidecar)
- * before running it, so a failing iteration can be replayed exactly.
+ * The mutation loops write the input of the FIRST failing iteration to
+ * $FUZZ_REPRO (with a .meta sidecar) and stop there, so a failing iteration
+ * can be replayed exactly.
  */
 #define NINIT_FUZZ 1
 #ifndef _GNU_SOURCE
@@ -134,12 +135,19 @@ static int stub_chmod_calls;
 
 static void check_mount_data(const char *data)
 {
+    /* Every token parse_mount_flags() treats as a VFS flag or as a
+       userspace-only option: none of them may reach the filesystem data
+       argument, strict filesystem option parsers reject them with EINVAL.
+       Extended flags (mand, iversion, silent, nosymfollow, ...) are added
+       by the ninit-mount-fstab work; keep this list in sync with the
+       parser rather than ahead of it, or deterministic mutations fail on
+       tokens the parser still forwards as data. */
     static const char *const flag_tokens[] = {
         "defaults", "rw", "ro", "async", "sync", "atime", "noatime",
         "diratime", "nodiratime", "relatime", "strictatime", "lazytime",
         "exec", "noexec", "suid", "nosuid", "dev", "nodev", "remount",
         "bind", "rbind", "user", "users", "owner", "group", "noauto",
-        "auto", "nouser", "_netdev", "nofail"
+        "auto", "nouser", "_netdev", "nofail", "dirsync"
     };
     char copy[MAX_LINE];
 
@@ -567,37 +575,65 @@ static void run_readline(const char *data, size_t n, size_t size, const char *ct
     FILE *f = fmemopen((void *)data, n, "r");
     if (!f) { fuzz_fail("%s: fmemopen failed", ctx); return; }
 
+    if (size < 2) {
+        /* read_line_checked() refuses size < 2 outright: no line, no
+           consumption, flags reset. */
+        int overlong = 1, has_nul = 1;
+        CHECK(read_line_checked(f, buf, size, &overlong, &has_nul) == 0,
+              "%s: size=%zu returned a line", ctx, size);
+        CHECK(overlong == 0 && has_nul == 0,
+              "%s: size=%zu set flags (over=%d nul=%d)", ctx, size, overlong, has_nul);
+        CHECK(ftell(f) == 0, "%s: size=%zu consumed input", ctx, size);
+        fclose(f);
+        return;
+    }
+
+    /* Bytes past `size` are never written by read_line_checked(); the canary
+       catches any write past the caller-provided size inside the buffer. */
+    memset(buf, 0xcc, sizeof(buf));
+
     for (;;) {
         int overlong = 0, has_nul = 0;
         int got = read_line_checked(f, buf, size, &overlong, &has_nul);
         if (!got) break;
 
+        for (size_t k = size; k < sizeof(buf); k++) {
+            if ((unsigned char)buf[k] != 0xcc) {
+                CHECK(0, "%s: write past size=%zu (offset %zu)", ctx, size, k);
+                break;
+            }
+        }
+
+        /* Byte-exact model of read_line_checked(): a CR that belongs to a
+           CRLF terminator is consumed but not stored, a lone CR is content,
+           and a line of exactly size-1 content bytes is still accepted. */
         size_t end = pos;
         while (end < n && data[end] != '\n') end++;
         int has_nl = end < n;
-        size_t slice = (end - pos) + (has_nl ? 1 : 0);
-        int expect_over = size < 2 ? 1 : slice > size - 1;
-        int expect_nul = memchr(data + pos, 0, slice) != NULL;
+        size_t raw = end - pos;
+        int crlf = has_nl && raw > 0 && data[end - 1] == '\r';
+        size_t content = crlf ? raw - 1 : raw;
+        size_t consumed = has_nl ? raw + 1 : raw;
+        int expect_over = content > size - 1;
+        int expect_nul = memchr(data + pos, 0, consumed) != NULL;
 
         CHECK(overlong == expect_over,
-              "%s: overlong=%d, model expects %d (slice %zu, size %zu)",
-              ctx, overlong, expect_over, slice, size);
+              "%s: overlong=%d, model expects %d (content %zu, size %zu)",
+              ctx, overlong, expect_over, content, size);
         CHECK(has_nul == expect_nul,
               "%s: has_nul=%d, model expects %d", ctx, has_nul, expect_nul);
-        if (size >= 2) {
-            if (expect_over) {
-                CHECK(memcmp(buf, data + pos, size - 1) == 0,
-                      "%s: overlong prefix differs from input", ctx);
-                CHECK(buf[size - 1] == '\0',
-                      "%s: overlong line is not NUL-terminated", ctx);
-            } else {
-                CHECK(memcmp(buf, data + pos, slice) == 0,
-                      "%s: stored line differs from input at offset %zu", ctx, pos);
-                CHECK(buf[slice] == '\0',
-                      "%s: line is not NUL-terminated after %zu bytes", ctx, slice);
-            }
+        if (expect_over) {
+            CHECK(memcmp(buf, data + pos, size - 1) == 0,
+                  "%s: overlong prefix differs from input", ctx);
+            CHECK(buf[size - 1] == '\0',
+                  "%s: overlong line is not NUL-terminated", ctx);
+        } else {
+            CHECK(memcmp(buf, data + pos, content) == 0,
+                  "%s: stored line differs from input at offset %zu", ctx, pos);
+            CHECK(buf[content] == '\0',
+                  "%s: line is not NUL-terminated after %zu bytes", ctx, content);
         }
-        pos += slice;
+        pos += consumed;
     }
     CHECK(pos == n, "%s: consumed %zu of %zu bytes", ctx, pos, n);
     fclose(f);
@@ -666,6 +702,13 @@ static int independent_has_cycle(void)
     int indeg[MAX_SERVICES] = { 0 };
     int done[MAX_SERVICES] = { 0 };
 
+    /* The oracle indexes fixed-size arrays with num_services: never trust a
+       corrupt count (parse_config bug or future MAX_SERVICES change). */
+    if (num_services < 0 || num_services > MAX_SERVICES) {
+        CHECK(0, "cycle oracle: num_services=%d out of bounds", num_services);
+        return 0;
+    }
+
     memset(adj, 0, sizeof(adj));
     for (int i = 0; i < num_services; i++) {
         int off = 0;
@@ -693,6 +736,10 @@ static int independent_has_cycle(void)
 
 static void check_sorted_order(const char *ctx)
 {
+    if (num_services < 0 || num_services > MAX_SERVICES) {
+        CHECK(0, "%s: num_services=%d out of bounds", ctx, num_services);
+        return;
+    }
     for (int i = 0; i < num_services; i++) {
         int off = 0;
         char token[256];
@@ -720,6 +767,8 @@ static void run_config_file(const char *path)
     if (validate_dependencies() == 0) {
         char names[MAX_SERVICES][128];
         int n = num_services;
+        if (n < 0) n = 0;
+        if (n > MAX_SERVICES) n = MAX_SERVICES;
         for (int i = 0; i < n; i++)
             snprintf(names[i], sizeof(names[i]), "%s", services[i].name);
 
@@ -848,6 +897,11 @@ static void verify_readline(void)
         { "12345678", 8, 8 },       /* size bytes, no newline            */
         { "a\0b\nc\n", 6, 8 },      /* embedded NUL                      */
         { "abcdefg\0xy\n", 11, 8 }, /* NUL in the drained tail           */
+        { "1234567\r\n", 9, 8 },    /* size-1 content + CRLF: accepted    */
+        { "abc\r\n", 5, 4 },        /* CRLF terminator is not content     */
+        { "a\rb\n", 4, 8 },         /* a lone CR is content              */
+        { "\r\n", 2, 8 },           /* empty line via CRLF               */
+        { "abc\n", 4, 1 },          /* size < 2: no line, no consumption  */
         { "", 0, 2 },              /* empty input                       */
     };
 
@@ -1062,6 +1116,15 @@ static void verify_config_contracts(void)
         build_long_service(line, sizeof(line), MAX_LINE - 1);
         len = strlen(line);
         line[len++] = '\n';
+        /* Exactly MAX_LINE-1 content bytes is still accepted (size-1). */
+        CHECK(parse_text(line, len) == 1,
+              "verify: %zu-byte service line rejected", len);
+        reset_services();
+
+        /* One byte more than the reader accepts: discarded wholesale. */
+        build_long_service(line, sizeof(line), MAX_LINE);
+        len = strlen(line);
+        line[len++] = '\n';
         CHECK(parse_text(line, len) == 0,
               "verify: %zu-byte service line accepted", len);
         reset_services();
@@ -1120,7 +1183,9 @@ static void verify_mount_fstab(void)
         "tmpfs / tmpfs defaults\n"
         "bad line\n"
         "tmpfs relative tmpfs defaults\n"
-        "tmpfs /mnt/../etc tmpfs defaults\n";
+        "tmpfs /mnt/../etc tmpfs defaults\n"
+        "tmpfs defaults\n"          /* no mountpoint: skipped before classifier */
+        "tmpfs\n";                 /* no mountpoint/type: skipped as well      */
     static char path[256];
     const char *tmpdir = getenv("TMPDIR");
 
@@ -1521,9 +1586,15 @@ int main(int argc, char **argv)
 
         for (int it = start; it < start + iters; it++) {
             int len = 0;
+            int failures_before = g_failures;
             mutate_token_input(seed, it, buf, sizeof(buf), &len);
-            save_repro(buf, (size_t)len, "mutate", seed, it);
             run_all_bytes(buf, (size_t)len, tmp, 1);
+            if (g_failures > failures_before) {
+                /* First failing iteration: save exactly this input and stop,
+                   so $FUZZ_REPRO cannot be overwritten by a later one. */
+                save_repro(buf, (size_t)len, "mutate", seed, it);
+                break;
+            }
         }
         remove(tmp);
         return g_failures ? 1 : 0;
@@ -1540,9 +1611,13 @@ int main(int argc, char **argv)
 
         for (int it = 0; it < iters; it++) {
             int len = 0;
+            int failures_before = g_failures;
             mutate_file_input(seedbuf, seed_len, seed, it, buf, sizeof(buf), &len);
-            save_repro(buf, (size_t)len, "mutate-file", seed, it);
             run_all_bytes(buf, (size_t)len, tmp, 0);
+            if (g_failures > failures_before) {
+                save_repro(buf, (size_t)len, "mutate-file", seed, it);
+                break;
+            }
         }
         remove(tmp);
         return g_failures ? 1 : 0;
