@@ -57,7 +57,10 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/ninit-fuzz.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
 OUT="$WORK/case.out"
-export FUZZ_REPRO="$WORK/repro"
+# Keep the repro outside WORK: the EXIT trap deletes WORK, and a caller may
+# already have chosen a path to collect it.
+FUZZ_REPRO=${FUZZ_REPRO:-${TMPDIR:-/tmp}/ninit-fuzz-repro.$$}
+export FUZZ_REPRO
 
 PASS=0; FAIL=0
 pass() { printf 'PASS: %s\n' "$1"; PASS=$((PASS + 1)); }
@@ -188,17 +191,20 @@ run_case config "config: (uid_t)-1 / 4294967295 rejection" "$WORK/c_uidmax"
 run_case config "config: embedded NUL in overlong line" "$WORK/c_nul_long"
 
 # ---- /etc/fstab (mount_fstab with stubbed syscalls) ----
+# Complete records (dev, mountpoint, type, options): mount_fstab skips a line
+# with missing fields before the option classifier ever runs, which would make
+# these cases pass without testing their labels.
 : > "$WORK/f_empty"
-printf 'rw,ro,noatime,user,bind,noauto,x-foo\n' > "$WORK/f_mixed"
-printf 'defaults\n' > "$WORK/f_defaults"
-printf '!!!,@@@,###,with space,tab\there,=,,,\n' > "$WORK/f_garbage"
+printf 'tmpfs /mnt/mixed tmpfs rw,ro,noatime,user,bind,noauto,x-foo\n' > "$WORK/f_mixed"
+printf 'tmpfs /mnt/defaults tmpfs defaults\n' > "$WORK/f_defaults"
+printf 'tmpfs /mnt/garbage tmpfs !!!,@@@,###,with space,tab\there,=,,,\n' > "$WORK/f_garbage"
 head -c 4096 /dev/zero | tr '\0' 'x' > "$WORK/f_long"; printf '\n' >> "$WORK/f_long"
-printf 'remount,bind,rbind,user,exec,suid,dev,nouser,auto,_netdev,nofail\n' > "$WORK/f_flags"
+printf 'tmpfs /mnt/flags tmpfs remount,bind,rbind,user,exec,suid,dev,nouser,auto,_netdev,nofail\n' > "$WORK/f_flags"
 printf '\000\001\377\n' > "$WORK/f_hex"
-printf '/mnt//spa\\040ce///\n' > "$WORK/f_slashes"
+printf 'tmpfs /mnt//spa\\040ce/// tmpfs defaults\n' > "$WORK/f_slashes"
 printf 'proc /proc proc defaults 0 0\ntmpfs /mnt/x tmpfs size=1M\n' > "$WORK/f_lines"
 printf '/dev/x /mnt//spa\\040ce tmpfs defaults\n/dev/y /mnt/spa\\040ce tmpfs defaults\n' > "$WORK/f_dup"
-printf 'tmpfs /tmpfs noauto\ntmpfs /bind bind\ntmpfs /\n' > "$WORK/f_skip"
+printf 'tmpfs /mnt/skip-noauto tmpfs noauto\ntmpfs /mnt/skip-bind tmpfs bind\ntmpfs / tmpfs defaults\n' > "$WORK/f_skip"
 
 run_case fstab "fstab: empty options" "$WORK/f_empty"
 run_case fstab "fstab: mixed flags + userspace + data" "$WORK/f_mixed"

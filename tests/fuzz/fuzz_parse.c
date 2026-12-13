@@ -59,9 +59,26 @@ static const char *fuzz_fstab_path = "/nonexistent";
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 
-#define MUT_BUF     4096
+#define MUT_BUF     16384
 #define INITCTL_MAX 16
+
+/* Strict non-negative int: atoi() silently maps 'typo' to 0, which would run
+   zero mutations and still exit 0. */
+static int parse_count(const char *s, const char *what, int *out)
+{
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0 || v > INT_MAX) {
+        fprintf(stderr, "FUZZ: invalid %s '%s'\n", what, s);
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
 
 /* ========================================================================== */
 /* failure reporting                                                          */
@@ -108,9 +125,12 @@ static int has_dot_component(const char *path)
 static size_t read_file(const char *path, char *buf, size_t cap)
 {
     FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    if (!f) return (size_t)-1;
     size_t n = fread(buf, 1, cap - 1, f);
+    int err = ferror(f);
     fclose(f);
+    /* -1: unreadable input is not the same as empty input. */
+    if (err) return (size_t)-1;
     buf[n] = '\0';
     return n;
 }
@@ -446,6 +466,7 @@ static int run_initctl_case(const char *in, size_t n, size_t buf_size,
     int emitted = 0;
     int got_discarded = 0;
     int missing = 0;
+    size_t guard = 0;
 
     CHECK(buf_size >= 2 && buf_size <= MAX_LINE, "%s: bad buf_size %zu", ctx, buf_size);
     if (buf_size < 2 || buf_size > MAX_LINE) return 0;
@@ -514,6 +535,12 @@ static int run_initctl_case(const char *in, size_t n, size_t buf_size,
             if (used == 0 && ncmds == 0) break;
             off += used;
         } else if (ncmds == 0) {
+            break;
+        }
+        /* A parser that keeps reporting max_cmds without consuming bytes
+           would spin here forever: turn that into a visible failure. */
+        if (++guard > n + 64) {
+            fuzz_fail("%s: no progress after %zu iterations", ctx, guard);
             break;
         }
     }
@@ -596,6 +623,13 @@ static void run_readline(const char *data, size_t n, size_t size, const char *ct
         int overlong = 0, has_nul = 0;
         int got = read_line_checked(f, buf, size, &overlong, &has_nul);
         if (!got) break;
+        if (pos == n) {
+            /* Every byte is consumed: the model has hit EOF and expects no
+               more lines, so a spurious empty line must not pass the
+               zero-byte comparison below. */
+            fuzz_fail("%s: parser returned a line after EOF", ctx);
+            break;
+        }
 
         for (size_t k = size; k < sizeof(buf); k++) {
             if ((unsigned char)buf[k] != 0xcc) {
@@ -820,15 +854,19 @@ static void save_repro(const char *buf, size_t len, const char *mode,
 
     FILE *f = fopen(path, "wb");
     if (!f) return;
-    fwrite(buf, 1, len, f);
-    fclose(f);
+    size_t wrote = fwrite(buf, 1, len, f);
+    if (fclose(f) != 0 || wrote != len) {
+        fprintf(stderr, "FUZZ REPRO: failed to write %s\n", path);
+        return;
+    }
 
     char meta[512];
     snprintf(meta, sizeof(meta), "%s.meta", path);
     f = fopen(meta, "w");
     if (!f) return;
     fprintf(f, "mode=%s seed=%u iteration=%d length=%zu\n", mode, seed, iter, len);
-    fclose(f);
+    if (fclose(f) != 0)
+        fprintf(stderr, "FUZZ REPRO: failed to write %s\n", meta);
 }
 
 static unsigned int lcg_next(unsigned int r)
@@ -841,11 +879,15 @@ static unsigned int lcg_next(unsigned int r)
 /* ========================================================================== */
 static int parse_text(const char *text, size_t len)
 {
-    static char path[256];
+    static char path[4096];
     const char *tmpdir = getenv("TMPDIR");
 
     if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
-    snprintf(path, sizeof(path), "%s/ninit-fuzz-verify.%ld", tmpdir, (long)getpid());
+    int pn = snprintf(path, sizeof(path), "%s/ninit-fuzz-verify.%ld", tmpdir, (long)getpid());
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        fuzz_fail("verify: TMPDIR too long for a temp path");
+        return -1;
+    }
     if (write_temp_file(path, text, len) < 0) {
         fuzz_fail("verify: cannot write %s", path);
         return -1;
@@ -1534,11 +1576,15 @@ static void mutate_file_input(const char *seed, size_t seed_len, unsigned int ba
 
 static const char *temp_path(void)
 {
-    static char path[256];
+    static char path[4096];
     const char *tmpdir = getenv("TMPDIR");
 
     if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
-    snprintf(path, sizeof(path), "%s/ninit-fuzz-mutate.%ld", tmpdir, (long)getpid());
+    int pn = snprintf(path, sizeof(path), "%s/ninit-fuzz-mutate.%ld", tmpdir, (long)getpid());
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        fprintf(stderr, "FUZZ: TMPDIR too long for a temp path\n");
+        exit(2);
+    }
     return path;
 }
 
@@ -1564,6 +1610,7 @@ int main(int argc, char **argv)
     if (strcmp(mode, "readline") == 0) {
         static char buf[1 << 20];
         size_t n = read_file(path, buf, sizeof(buf));
+        if (n == (size_t)-1) { fprintf(stderr, "FUZZ: cannot read %s\n", path); return 2; }
         static const size_t sizes[] = { 2, 3, 7, 16, MAX_LINE };
         for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
             run_readline(buf, n, sizes[i], "readline");
@@ -1573,14 +1620,20 @@ int main(int argc, char **argv)
     if (strcmp(mode, "initctl") == 0) {
         static char buf[1 << 20];
         size_t n = read_file(path, buf, sizeof(buf));
+        if (n == (size_t)-1) { fprintf(stderr, "FUZZ: cannot read %s\n", path); return 2; }
         run_initctl_input(buf, n, "initctl", 1);
         return g_failures ? 1 : 0;
     }
 
     if (strcmp(mode, "mutate") == 0) {
         unsigned int seed = (unsigned int)strtoul(argv[2], NULL, 10);
-        int iters = argc > 3 ? atoi(argv[3]) : 1000;
-        int start = argc > 4 ? atoi(argv[4]) : 0;
+        int iters = 1000, start = 0;
+        if (argc > 3 && parse_count(argv[3], "iteration count", &iters) < 0) return 2;
+        if (argc > 4 && parse_count(argv[4], "start iteration", &start) < 0) return 2;
+        if (start > INT_MAX - iters) {
+            fprintf(stderr, "FUZZ: start+iterations overflows int\n");
+            return 2;
+        }
         char buf[MUT_BUF];
         const char *tmp = temp_path();
 
@@ -1603,9 +1656,11 @@ int main(int argc, char **argv)
     if (strcmp(mode, "mutate-file") == 0) {
         if (argc < 5) return 2;
         unsigned int seed = (unsigned int)strtoul(argv[3], NULL, 10);
-        int iters = atoi(argv[4]);
+        int iters = 0;
+        if (parse_count(argv[4], "iteration count", &iters) < 0) return 2;
         static char seedbuf[MUT_BUF];
         size_t seed_len = read_file(path, seedbuf, sizeof(seedbuf));
+        if (seed_len == (size_t)-1) { fprintf(stderr, "FUZZ: cannot read %s\n", path); return 2; }
         char buf[MUT_BUF];
         const char *tmp = temp_path();
 

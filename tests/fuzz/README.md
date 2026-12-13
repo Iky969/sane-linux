@@ -94,14 +94,29 @@ group/world-writable configuration files.
 
 When an iteration violates an invariant the driver writes that iteration's
 input to `$FUZZ_REPRO` (plus a `.meta` sidecar with mode/seed/iteration), stops
-the mutation loop, and the script hex-dumps the file. Replay it with:
+the mutation loop, and the script hex-dumps the file. The path defaults to
+`${TMPDIR:-/tmp}/ninit-fuzz-repro.<pid>` and may be preset by the caller (the
+script's EXIT trap only removes its own work directory).
+
+Build the driver the same way the script does, then replay the saved bytes:
 
 ```sh
-MUT_SEED=<seed> MUT_START=<iteration> sh ./scripts/fuzz-parsers.sh
+gcc -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+    tests/fuzz/fuzz_parse.c -o /tmp/fuzz_parse
+
+# meta says mode=mutate: replay the seed and the failing iteration
+FUZZ_REPRO=./repro /tmp/fuzz_parse mutate <seed> <iteration+1> 0
+
+# meta says mode=mutate-file: same seed file, seed and failing iteration
+FUZZ_REPRO=./repro /tmp/fuzz_parse mutate-file <corpus-file> <seed> <iteration+1>
 ```
 
-or by running the driver directly on the saved bytes with the mode from the
-metadata.
+`scripts/fuzz-parsers.sh` can also replay token mutations directly with
+`MUT_SEED=<seed> MUT_START=<iteration>`, but the driver invocation above is the
+exact replay and also covers the corpus modes.
+
+Seeds larger than `MUT_BUF - 1` bytes are truncated before mutation; the
+current corpus fits.
 
 ## Extending the harness
 
