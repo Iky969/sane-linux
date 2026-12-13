@@ -4087,6 +4087,158 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Regression: query must strip --root only on a real path boundary and must
+# treat a root containing glob characters literally (SC2295).
+# -----------------------------------------------------------------------------
+test_query_root_prefix_normalization() {
+    local tdir="$TEST_TMP/query_root_prefix"
+    local root="$tdir/root"
+    local root2="$tdir/root2"
+    local glob_root="$tdir/x*"
+    local pkg="$tdir/pkg-query-1.0.0-1-x86_64.spm.tar.xz"
+    mkdir -p "$root" "$root2" "$glob_root"
+
+    python_pkg_helper create_valid "$pkg" "pkg-query" "1.0.0" "false" \
+        "Query root normalization" "usr/bin/query-tool:echo query"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Query-root" "install into plain root failed"; return; }
+    "$SPM_BIN" init --root "$glob_root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$glob_root" >/dev/null 2>&1 \
+        || { test_fail "Query-root" "install into glob root failed"; return; }
+
+    # A sibling root that merely shares the string prefix must not be stripped.
+    local out rc=0
+    out="$("$SPM_BIN" query "$root2/usr/bin/query-tool" --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Query-root" "query for a path outside --root unexpectedly succeeded: $out"
+        return
+    fi
+    case "$out" in
+        *"/2/usr/bin/query-tool"*)
+            test_fail "Query-root" "sibling root prefix was stripped as if inside --root: $out"
+            return
+            ;;
+        *"$root2/usr/bin/query-tool"*) ;;
+        *)
+            test_fail "Query-root" "error did not report the full queried path: $out"
+            return
+            ;;
+    esac
+
+    # A root containing '*' must be matched literally, not as a glob.
+    rc=0
+    out="$("$SPM_BIN" query "$glob_root/usr/bin/query-tool" --root "$glob_root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -q "pkg-query"; then
+        test_fail "Query-root" "query under a glob-character root failed (rc=$rc): $out"
+        return
+    fi
+
+    test_pass "Query-root: --root stripped only on a path boundary and matched literally"
+}
+
+# -----------------------------------------------------------------------------
+# Regression: the /run/initctl ban must not be bypassed by non-canonical
+# spellings such as /run//initctl, /run/./initctl or run/initctl.
+# -----------------------------------------------------------------------------
+test_snippet_ipc_path_bypass() {
+    local tdir="$TEST_TMP/snippet_ipc"
+    local root="$tdir/root"
+    local bad="$tdir/bad.spm.tar.xz"
+    local ok="$tdir/ok.spm.tar.xz"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+
+    python_pkg_helper create_forbidden_service "$bad" "pkg-ipc-bad" "evil" \
+        "evil:once:/bin/dd if=/usr/share/evil/payload of=/run//initctl"
+    local rc=0 out
+    out="$("$SPM_BIN" install "$bad" --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Snippet-IPC" "snippet referencing /run//initctl was accepted: $out"
+        return
+    fi
+    if [ -e "$root/usr/share/ninit/services/evil.service" ]; then
+        test_fail "Snippet-IPC" "rejected snippet left a file on disk"
+        return
+    fi
+
+    # A harmless snippet must still be accepted (no over-rejection).
+    python_pkg_helper create_forbidden_service "$ok" "pkg-ipc-ok" "ok" \
+        "ok:once:/usr/bin/ok-tool"
+    "$SPM_BIN" install "$ok" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Snippet-IPC" "valid snippet was rejected"; return; }
+
+    test_pass "Snippet-IPC: initctl references rejected in non-canonical spellings"
+}
+
+# -----------------------------------------------------------------------------
+# Regression: rollback backup restore must quote the journal path when
+# stripping it (SC2295); a --root containing a bracket expression used to
+# leave the restored file at a bogus nested path.
+# -----------------------------------------------------------------------------
+test_rollback_glob_root_restore() {
+    local tdir="$TEST_TMP/rollback_glob_root"
+    local root="$tdir/ro[xy]ot"
+    local bin="$tdir/bin"
+    mkdir -p "$root" "$bin"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Rollback-glob" "init failed"; return; }
+
+    python_pkg_helper create_valid "$tdir/v1.spm.tar.xz" "glob-test" "1.0.0" "false" \
+        "Glob root v1" "usr/bin/tool:v1-content"
+    "$SPM_BIN" install "$tdir/v1.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Rollback-glob" "initial install failed"; return; }
+
+    python_pkg_helper create_valid "$tdir/v2.spm.tar.xz" "glob-test" "2.0.0" "false" \
+        "Glob root v2" "usr/bin/tool:v2-content"
+
+    local real_mv
+    real_mv="$(command -v mv)"
+    cat > "$bin/mv" <<'SHIM'
+#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+    "$SPM_ROOT"/var/lib/spm/staging/*) target=0 ;;
+    "$SPM_ROOT"/*) target=1 ;;
+    *) target=0 ;;
+esac
+marker="${SPM_FAIL_MARKER:-}"
+if [ "$target" = 1 ] && [ -n "$marker" ] && [ ! -f "$marker.done" ]; then
+    touch "$marker.done"
+    echo "injected mv failure" >&2
+    exit 1
+fi
+exec "$SPM_REAL_MV" "$@"
+SHIM
+    chmod +x "$bin/mv"
+
+    if PATH="$bin:$PATH" SPM_ROOT="$root" SPM_REAL_MV="$real_mv" \
+        SPM_FAIL_MARKER="$tdir/fail" \
+        "$SPM_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" >/dev/null 2>&1; then
+        test_fail "Rollback-glob" "upgrade unexpectedly succeeded after injected mv failure"
+        return
+    fi
+    if [ ! -f "$tdir/fail.done" ]; then
+        test_fail "Rollback-glob" "fault injection never fired; test would be vacuous"
+        return
+    fi
+
+    local content
+    content="$(cat "$root/usr/bin/tool" 2>/dev/null || true)"
+    if [ "$content" != "v1-content" ]; then
+        test_fail "Rollback-glob" "rollback did not restore the backed-up file: '$content'"
+        return
+    fi
+    if [ -e "$root$root" ]; then
+        test_fail "Rollback-glob" "rollback recreated the backup under a nested path: $root$root"
+        return
+    fi
+    test_pass "Rollback-glob: journal path stripped literally during rollback restore"
+}
+
+# -----------------------------------------------------------------------------
 # Main Runner
 # -----------------------------------------------------------------------------
 main() {
@@ -4144,6 +4296,9 @@ main() {
     test_journal_sigkill_and_signal_safety
     test_mv_ft_and_leaf_conflict
     test_cross_seam_compat_and_deps
+    test_query_root_prefix_normalization
+    test_snippet_ipc_path_bypass
+    test_rollback_glob_root_restore
 
     printf '\n==================================================\n'
     printf 'SPM Test Suite Summary: %d passed, %d failed\n' "$PASSED_COUNT" "$FAILED_COUNT"

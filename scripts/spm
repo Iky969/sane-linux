@@ -188,7 +188,7 @@ do_rollback() {
         else
             while IFS= read -r bfile || [ -n "$bfile" ]; do
                 [ -n "$bfile" ] || continue
-                local brel="${bfile#$rbackup/}"
+                local brel="${bfile#"$rbackup"/}"
                 local rdst="${TARGET_ROOT}/$brel"
                 if ! mkdir -p "$(dirname "$rdst")" 2>/dev/null || \
                    ! mv -fT "$bfile" "$rdst" 2>/dev/null; then
@@ -1058,6 +1058,15 @@ validate_service_snippets() {
             die "Invalid service snippet syntax in $sname: must match '<name>:(once|respawn):<cmd> [<args>...]'"
         fi
 
+        # The IPC control endpoint must never be referenced. The literal-path
+        # keyword check below cannot see non-canonical spellings such as
+        # /run//initctl, /run/./initctl or run/initctl, so ban the name itself.
+        case "$content" in
+            *initctl*)
+                die "Forbidden IPC path reference 'initctl' detected in service snippet: $sname"
+                ;;
+        esac
+
         # Check forbidden dangerous keywords
         for forbidden in "/run/initctl" "reboot" "poweroff" "halt" "kill" "signal"; do
             if printf '%s\n' "$content" | grep -qw "$forbidden"; then
@@ -1297,11 +1306,13 @@ cmd_query() {
     [ $# -ge 1 ] || die "Missing file path for 'query' subcommand"
     local query_path="$1"
 
-    # Normalize queried path
+    # Normalize queried path: strip the target root only on a real path
+    # boundary (not a mere string prefix), quoting it so a root containing
+    # glob characters is matched literally.
     if [ -n "$TARGET_ROOT" ]; then
         case "$query_path" in
-            "$TARGET_ROOT"*)
-                query_path="${query_path#$TARGET_ROOT}"
+            "$TARGET_ROOT"/*)
+                query_path="${query_path#"$TARGET_ROOT"}"
                 ;;
         esac
     fi
