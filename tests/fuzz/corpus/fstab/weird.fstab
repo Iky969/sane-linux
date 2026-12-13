@@ -1,0 +1,10 @@
+/dev/x /mnt//spa\040ce tmpfs defaults
+/dev/y /mnt/spa\040ce tmpfs defaults
+/dev/z / tmpfs defaults
+/dev/w /// tmpfs defaults
+/dev/v relative tmpfs defaults
+/dev/u /mnt/../etc tmpfs defaults
+incomplete line
+/dev/t /mnt/t tmpfs noauto
+/dev/s /mnt/s tmpfs bind
+/dev/r /mnt/r tmpfs remount,rbind
