@@ -945,6 +945,7 @@ static void verify_readline(void)
         { "1234567\n", 8, 8 },      /* exactly size bytes -> overlong    */
         { "1234567", 7, 8 },        /* exactly size-1, no newline        */
         { "12345678", 8, 8 },       /* size bytes, no newline            */
+        { "12345678\n", 9, 8 },     /* size content + LF -> overlong     */
         { "a\0b\nc\n", 6, 8 },      /* embedded NUL                      */
         { "abcdefg\0xy\n", 11, 8 }, /* NUL in the drained tail           */
         { "1234567\r\n", 9, 8 },    /* size-1 content + CRLF: accepted    */
@@ -1152,21 +1153,14 @@ static void verify_config_contracts(void)
         reset_services();
     }
 
-    /* Exact read_line_checked boundary for init.conf. */
+    /* Exact read_line_checked boundary for init.conf: MAX_LINE-1 content
+       bytes are accepted, one more is rejected. */
     {
         char line[MAX_LINE * 2];
-        build_long_service(line, sizeof(line), MAX_LINE - 2);
-        size_t len = strlen(line);
-        CHECK(len == MAX_LINE - 2, "verify: builder length %zu", len);
-        line[len++] = '\n';
-        CHECK(parse_text(line, len) == 1,
-              "verify: %zu-byte service line rejected", len);
-        reset_services();
-
         build_long_service(line, sizeof(line), MAX_LINE - 1);
-        len = strlen(line);
+        size_t len = strlen(line);
+        CHECK(len == MAX_LINE - 1, "verify: builder length %zu", len);
         line[len++] = '\n';
-        /* Exactly MAX_LINE-1 content bytes is still accepted (size-1). */
         CHECK(parse_text(line, len) == 1,
               "verify: %zu-byte service line rejected", len);
         reset_services();
