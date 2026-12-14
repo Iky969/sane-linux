@@ -164,10 +164,15 @@ static void check_mount_data(const char *data)
        tokens the parser still forwards as data. */
     static const char *const flag_tokens[] = {
         "defaults", "rw", "ro", "async", "sync", "atime", "noatime",
-        "diratime", "nodiratime", "relatime", "strictatime", "lazytime",
+        "diratime", "nodiratime", "relatime", "norelatime", "strictatime",
+        "nostrictatime", "lazytime", "nolazytime",
         "exec", "noexec", "suid", "nosuid", "dev", "nodev", "remount",
         "bind", "rbind", "user", "users", "owner", "group", "noauto",
-        "auto", "nouser", "_netdev", "nofail", "dirsync"
+        "auto", "nouser", "_netdev", "nofail", "dirsync",
+        "mand", "nomand", "iversion", "noiversion", "silent", "loud",
+        "nosymfollow", "symfollow",
+        "private", "rprivate", "shared", "rshared", "slave", "rslave",
+        "unbindable", "runbindable", "move"
     };
     char copy[MAX_LINE];
 
@@ -180,7 +185,9 @@ static void check_mount_data(const char *data)
         for (size_t i = 0; i < sizeof(flag_tokens) / sizeof(flag_tokens[0]); i++)
             CHECK(strcmp(tok, flag_tokens[i]) != 0,
                   "flag token '%s' leaked into mount data", tok);
-        CHECK(strncmp(tok, "x-", 2) != 0,
+        /* The parser ignores x-/X- prefixed tokens; both spellings must be
+           kept out of the mount data. */
+        CHECK(!((tok[0] == 'x' || tok[0] == 'X') && tok[1] == '-'),
               "userspace token '%s' leaked into mount data", tok);
         CHECK(strncmp(tok, "comment=", 8) != 0,
               "userspace token '%s' leaked into mount data", tok);
@@ -945,6 +952,7 @@ static void verify_readline(void)
         { "1234567\n", 8, 8 },      /* exactly size bytes -> overlong    */
         { "1234567", 7, 8 },        /* exactly size-1, no newline        */
         { "12345678", 8, 8 },       /* size bytes, no newline            */
+        { "12345678\n", 9, 8 },     /* size content + LF -> overlong     */
         { "a\0b\nc\n", 6, 8 },      /* embedded NUL                      */
         { "abcdefg\0xy\n", 11, 8 }, /* NUL in the drained tail           */
         { "1234567\r\n", 9, 8 },    /* size-1 content + CRLF: accepted    */
@@ -1152,21 +1160,14 @@ static void verify_config_contracts(void)
         reset_services();
     }
 
-    /* Exact read_line_checked boundary for init.conf. */
+    /* Exact read_line_checked boundary for init.conf: MAX_LINE-1 content
+       bytes are accepted, one more is rejected. */
     {
         char line[MAX_LINE * 2];
-        build_long_service(line, sizeof(line), MAX_LINE - 2);
-        size_t len = strlen(line);
-        CHECK(len == MAX_LINE - 2, "verify: builder length %zu", len);
-        line[len++] = '\n';
-        CHECK(parse_text(line, len) == 1,
-              "verify: %zu-byte service line rejected", len);
-        reset_services();
-
         build_long_service(line, sizeof(line), MAX_LINE - 1);
-        len = strlen(line);
+        size_t len = strlen(line);
+        CHECK(len == MAX_LINE - 1, "verify: builder length %zu", len);
         line[len++] = '\n';
-        /* Exactly MAX_LINE-1 content bytes is still accepted (size-1). */
         CHECK(parse_text(line, len) == 1,
               "verify: %zu-byte service line rejected", len);
         reset_services();
