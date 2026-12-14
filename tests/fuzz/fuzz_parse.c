@@ -164,10 +164,15 @@ static void check_mount_data(const char *data)
        tokens the parser still forwards as data. */
     static const char *const flag_tokens[] = {
         "defaults", "rw", "ro", "async", "sync", "atime", "noatime",
-        "diratime", "nodiratime", "relatime", "strictatime", "lazytime",
+        "diratime", "nodiratime", "relatime", "norelatime", "strictatime",
+        "nostrictatime", "lazytime", "nolazytime",
         "exec", "noexec", "suid", "nosuid", "dev", "nodev", "remount",
         "bind", "rbind", "user", "users", "owner", "group", "noauto",
-        "auto", "nouser", "_netdev", "nofail", "dirsync"
+        "auto", "nouser", "_netdev", "nofail", "dirsync",
+        "mand", "nomand", "iversion", "noiversion", "silent", "loud",
+        "nosymfollow", "symfollow",
+        "private", "rprivate", "shared", "rshared", "slave", "rslave",
+        "unbindable", "runbindable", "move"
     };
     char copy[MAX_LINE];
 
@@ -180,7 +185,9 @@ static void check_mount_data(const char *data)
         for (size_t i = 0; i < sizeof(flag_tokens) / sizeof(flag_tokens[0]); i++)
             CHECK(strcmp(tok, flag_tokens[i]) != 0,
                   "flag token '%s' leaked into mount data", tok);
-        CHECK(strncmp(tok, "x-", 2) != 0,
+        /* The parser ignores x-/X- prefixed tokens; both spellings must be
+           kept out of the mount data. */
+        CHECK(!((tok[0] == 'x' || tok[0] == 'X') && tok[1] == '-'),
               "userspace token '%s' leaked into mount data", tok);
         CHECK(strncmp(tok, "comment=", 8) != 0,
               "userspace token '%s' leaked into mount data", tok);

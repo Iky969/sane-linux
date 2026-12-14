@@ -537,7 +537,9 @@ done
 check "firstboot clears stale passwd temp files" sh -c \
 	"grep -q 'rm -f /etc/passwd+ /etc/shadow+' '$REPO_ROOT/scripts/sane-firstboot'"
 check "firstboot restores console echo on exit" sh -c \
-	"grep -q 'trap restore_echo EXIT HUP INT TERM' '$REPO_ROOT/scripts/sane-firstboot'"
+	"grep -q 'trap restore_echo EXIT' '$REPO_ROOT/scripts/sane-firstboot'"
+check "firstboot terminates on Ctrl-C after restoring echo" sh -c \
+	"grep -q 'restore_echo; exit 130' '$REPO_ROOT/scripts/sane-firstboot'"
 
 printf '\n--- first-free id allocation (X11) ---\n'
 # next_id must scan upward from 1000 for the first FREE id, not return
