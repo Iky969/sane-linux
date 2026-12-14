@@ -53,7 +53,13 @@ die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 note() { [ "$VERBOSE" -eq 1 ] && printf 'ok: %s\n' "$*"; return 0; }
 
 TMP_1='' TMP_2='' TMP_3='' TMP_4=''
+ECHO_OFF=0
 cleanup_temps() {
+	# A signal during a password read must not leave the terminal no-echo.
+	if [ "$ECHO_OFF" -eq 1 ]; then
+		stty echo 2>/dev/null || true
+		ECHO_OFF=0
+	fi
 	rm -f -- ${TMP_1:+"$TMP_1"} ${TMP_2:+"$TMP_2"} ${TMP_3:+"$TMP_3"} ${TMP_4:+"$TMP_4"} 2>/dev/null || true
 }
 trap cleanup_temps EXIT HUP INT TERM
@@ -299,6 +305,18 @@ write_atomic_text() {
 	TMP_1=''
 }
 
+append_lines() {
+	# append_lines FILE LINE... -- emit FILE followed by LINEs. awk terminates
+	# a final line that has no newline, so an appended record can never be
+	# merged into the last existing one (cat + printf would).
+	al_file=$1; shift
+	awk '{ print }' "$al_file" || return 1
+	while [ "$#" -gt 0 ]; do
+		printf '%s\n' "$1" || return 1
+		shift
+	done
+}
+
 ensure_base() {
 	ensure_etc
 	require_contained_rel "etc/passwd"
@@ -350,8 +368,18 @@ set_field() {
 	reject_symlink "$file"
 	dir=$(dirname "$file")
 	TMP_1=$(mktemp "$dir/.sane-accounts.XXXXXX") || die "cannot create temp file in $dir"
-	if ! chmod "$mode" "$TMP_1" || ! awk -v n="$name" -v f="$field" -v v="$value" \
-		'BEGIN{FS=OFS=":"} $1==n {$f=v} {print}' "$file" > "$TMP_1" || ! mv -fT -- "$TMP_1" "$file"; then
+	if ! chmod "$mode" "$TMP_1"; then
+		rm -f -- "$TMP_1"; TMP_1=''
+		die "cannot set mode on temp file in $dir"
+	fi
+	# Fail closed when NAME has no entry in FILE: silently rewriting nothing
+	# would report success for a password/lock change that never happened.
+	if ! awk -v n="$name" -v f="$field" -v v="$value" \
+		'BEGIN{FS=OFS=":"} $1==n {found=1; $f=v} {print} END{exit !found}' "$file" > "$TMP_1"; then
+		rm -f -- "$TMP_1"; TMP_1=''
+		die "no '$name' entry in $file"
+	fi
+	if ! mv -fT -- "$TMP_1" "$file"; then
 		rm -f -- "$TMP_1"; TMP_1=''
 		die "failed to rewrite $file"
 	fi
@@ -488,6 +516,12 @@ cmd_add_user() {
 	[ "$name" = "root" ] && die "refusing to add the reserved 'root' account"
 	ensure_base
 	user_exists "$name" && die "account already exists: $name"
+	# A stale shadow entry (e.g. from a partially failed del-user) would
+	# otherwise sit before the new record: the first match wins at login, so
+	# the supposedly locked new account would keep the old password.
+	if awk -F: -v n="$name" '$1==n {found=1} END{exit !found}' "$SHADOW"; then
+		die "stale shadow entry for '$name'; run 'recover' to repair the identity files"
+	fi
 
 	if [ -z "$uid" ]; then
 		uid=$(next_id "$PASSWD")
@@ -584,7 +618,7 @@ cmd_add_user() {
 		die "cannot set group temp mode"
 	fi
 	if [ "$created_group" -eq 1 ]; then
-		if ! { cat "$GROUP" && printf '%s:x:%s:\n' "$group" "$gid"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$GROUP"; then
+		if ! { append_lines "$GROUP" "$group:x:$gid:"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$GROUP"; then
 			rm -f -- "$TMP_1"; TMP_1=''; rmdir "$home" 2>/dev/null || true
 			die "failed to write group entry"
 		fi
@@ -601,15 +635,15 @@ cmd_add_user() {
 	TMP_1=''
 
 	TMP_1=$(mktemp "$ETC/.sane-accounts.XXXXXX") || { rollback_add; die "cannot create temp file"; }
-	if ! chmod 0644 "$TMP_1" || ! { cat "$PASSWD" && printf '%s:x:%s:%s:%s:/home/%s:/bin/sh\n' \
-		"$name" "$uid" "$gid" "$name" "$name"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$PASSWD"; then
+	if ! chmod 0644 "$TMP_1" || ! { append_lines "$PASSWD" \
+		"$name:x:$uid:$gid:$name:/home/$name:/bin/sh"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$PASSWD"; then
 		rm -f -- "$TMP_1"; TMP_1=''
 		rollback_add; die "failed to write passwd entry"
 	fi
 	TMP_1=''
 
 	TMP_1=$(mktemp "$ETC/.sane-accounts.XXXXXX") || { rollback_add; die "cannot create temp file"; }
-	if ! chmod 0600 "$TMP_1" || ! { cat "$SHADOW" && printf '%s:!:19700:0:99999:7:::\n' "$name"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$SHADOW"; then
+	if ! chmod 0600 "$TMP_1" || ! { append_lines "$SHADOW" "$name:!:19700:0:99999:7:::"; } > "$TMP_1" || ! mv -fT -- "$TMP_1" "$SHADOW"; then
 		rm -f -- "$TMP_1"; TMP_1=''
 		rollback_add; die "failed to write shadow entry"
 	fi
@@ -687,7 +721,18 @@ cmd_set_password() {
 	name=$1
 	# Read one line from stdin: keeps the secret out of argv and shell history.
 	password=
+	# A password typed on a terminal must never be echoed. The documented
+	# use is a pipe, where the terminal does not echo it in the first place.
+	if [ -t 0 ]; then
+		stty -echo 2>/dev/null || die "cannot disable terminal echo; pipe the password on stdin instead"
+		ECHO_OFF=1
+	fi
 	IFS= read -r password || true
+	if [ "$ECHO_OFF" -eq 1 ]; then
+		stty echo 2>/dev/null || true
+		ECHO_OFF=0
+		printf '\n' >&2
+	fi
 	ensure_base
 	user_exists "$name" || die "no such account: $name"
 	[ -n "$password" ] || die "refusing to set an empty password"
@@ -993,6 +1038,11 @@ cmd_validate() {
 		audit_fail "duplicate uid in passwd"
 	awk -F: '{if (seen[$1]++) {bad=1}} END{exit !bad}' "$PASSWD" && \
 		audit_fail "duplicate username in passwd"
+	# passwd is world-readable: an active password field there is exposed to
+	# offline cracking and bypasses the shadow checks below. Only the 'x'
+	# placeholder and lock markers ('*', '!...') are acceptable.
+	awk -F: '$2 != "x" && $2 != "*" && $2 !~ /^!/ {bad=1} END{exit !bad}' "$PASSWD" && \
+		audit_fail "passwd has an active password field (expected 'x' or a lock marker)"
 	awk -F: '$1=="root" && $3==0 {r=1} $1=="sane" && $3==1000 {s=1} END{exit !(r && s)}' "$PASSWD" || \
 		audit_fail "passwd missing baseline root(0) or sane(1000)"
 	awk -F: '{if (seen[$3]++) {bad=1}} END{exit !bad}' "$GROUP" && \
@@ -1159,9 +1209,15 @@ merge_passwd() {
 	# present, append when missing); every other line survives byte-for-byte.
 	TMP_1=$(mktemp "$ETC/.sane-accounts.XXXXXX") || die "cannot create temp file in $ETC"
 	if ! chmod 0644 "$TMP_1" || ! awk -F: '
+		BEGIN { OFS = ":" }
 		$1 == "root" { print "root:x:0:0:root:/root:/bin/sh"; r = 1; next }
 		$1 == "sane" { print "sane:x:1000:1000:S.A.N.E User:/home/sane:/bin/sh"; s = 1; next }
-		{ print }
+		{
+			# shadow is the only password store: never preserve an active
+			# hash (or an empty field) in world-readable passwd.
+			if ($2 != "x" && $2 != "*" && $2 !~ /^!/) $2 = "x"
+			print
+		}
 		END {
 			if (!r) print "root:x:0:0:root:/root:/bin/sh"
 			if (!s) print "sane:x:1000:1000:S.A.N.E User:/home/sane:/bin/sh"
@@ -1216,14 +1272,18 @@ rebuild_passwd() {
 	printf 'root:x:0:0:root:/root:/bin/sh\nsane:x:1000:1000:S.A.N.E User:/home/sane:/bin/sh\n' > "$TMP_1"
 	if [ -f "$PASSWD" ]; then
 		if ! awk -F: '
-			BEGIN { seen[0] = 1; seen[1000] = 1; names["root"] = 1; names["sane"] = 1 }
+			BEGIN { OFS = ":"; seen[0] = 1; seen[1000] = 1; names["root"] = 1; names["sane"] = 1 }
 			$1 == "root" || $1 == "sane" { next }
 			NF != 7 { next }
 			$3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ { next }
 			$3 + 0 < 1000 { next }
 			seen[$3]++ { next }
 			names[$1]++ { next }
-			{ print }
+			{
+				# Never restore an active hash (or empty field) into passwd.
+				if ($2 != "x" && $2 != "*" && $2 !~ /^!/) $2 = "x"
+				print
+			}
 		' "$PASSWD" >> "$TMP_1"; then
 			rm -f -- "$TMP_1"; TMP_1=''
 			die "failed to rebuild $PASSWD"

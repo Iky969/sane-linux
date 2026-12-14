@@ -536,6 +536,8 @@ done
 
 check "firstboot clears stale passwd temp files" sh -c \
 	"grep -q 'rm -f /etc/passwd+ /etc/shadow+' '$REPO_ROOT/scripts/sane-firstboot'"
+check "firstboot restores console echo on exit" sh -c \
+	"grep -q 'trap restore_echo EXIT HUP INT TERM' '$REPO_ROOT/scripts/sane-firstboot'"
 
 printf '\n--- first-free id allocation (X11) ---\n'
 # next_id must scan upward from 1000 for the first FREE id, not return
@@ -1645,6 +1647,125 @@ check "test creds file is mode 0600 under umask 0000" test "$(stat -c %a "$T_UMA
 check "passwd is mode 0644 under umask 0000" test "$(stat -c %a "$T_UMASK/etc/passwd")" = 644
 check "group is mode 0644 under umask 0000" test "$(stat -c %a "$T_UMASK/etc/group")" = 644
 rm -rf -- "$T_UMASK"
+
+printf '\n--- identity append with a missing final newline (M12) ---\n'
+# cat + printf merged the appended record into the last line when passwd,
+# group or shadow did not end with a newline, corrupting the identity files
+# while add-user still reported success.
+base
+for f in passwd group shadow; do
+	printf '%s' "$(cat "$T/etc/$f")" > "$T/etc/$f.new" && mv "$T/etc/$f.new" "$T/etc/$f"
+done
+check "setup: passwd has no final newline" \
+	sh -c "[ -n \"\$(tail -c 1 '$T/etc/passwd')\" ]"
+expect_ok "add-user succeeds on identity files without a final newline" \
+	sh "$ACCOUNTS" --root "$T" add-user newlineuser 1005 --skip-chown
+check "passwd keeps the root record intact after append" \
+	grep -qx 'root:x:0:0:root:/root:/bin/sh' "$T/etc/passwd"
+check "passwd appends the new account as its own record" \
+	grep -qx 'newlineuser:x:1005:1005:newlineuser:/home/newlineuser:/bin/sh' "$T/etc/passwd"
+check "passwd has no merged record" sh -c \
+	"awk -F: 'NF!=7{bad=1} END{exit bad}' '$T/etc/passwd'"
+check "group keeps the wheel record intact after append" \
+	grep -qx 'wheel:x:10:root,sane' "$T/etc/group"
+check "group appends the new group as its own record" \
+	grep -qx 'newlineuser:x:1005:' "$T/etc/group"
+check "shadow keeps the root record intact after append" \
+	grep -qx 'root:!:19700:0:99999:7:::' "$T/etc/shadow"
+check "shadow appends the new account as its own record" \
+	grep -qx 'newlineuser:!:19700:0:99999:7:::' "$T/etc/shadow"
+expect_ok "validate passes after newline-safe append" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
+printf '\n--- missing identity entry must fail closed (M12) ---\n'
+# set-password/lock/unlock used to rewrite nothing and still exit 0 when the
+# account existed in passwd but not in shadow.
+base
+expect_ok "missing-entry setup: add a user" \
+	sh "$ACCOUNTS" --root "$T" add-user ghost 1005 --skip-chown
+awk -F: '$1!="ghost"' "$T/etc/shadow" > "$T/etc/shadow.new" && mv "$T/etc/shadow.new" "$T/etc/shadow"
+expect_fail_msg "set-password fails when the shadow entry is missing" "no 'ghost' entry" \
+	set_pw ghost 'GhostPass123!'
+expect_fail_msg "lock fails when the shadow entry is missing" "no 'ghost' entry" \
+	sh "$ACCOUNTS" --root "$T" lock ghost
+check "failed set-password did not create a shadow entry" sh -c \
+	"! grep -q '^ghost:' '$T/etc/shadow'"
+
+printf '\n--- add-user must not inherit an orphan shadow entry (M12) ---\n'
+# Re-adding a name whose passwd line disappeared (partial del-user, manual
+# edit) used to append a second shadow entry. The first match wins at login,
+# so the new "locked" account kept the old password.
+base
+expect_ok "orphan setup: create alice" \
+	sh "$ACCOUNTS" --root "$T" add-user alice 1005 --skip-chown
+expect_ok "orphan setup: give alice a password" set_pw alice 'AliceOldPass1!'
+awk -F: '$1!="alice"' "$T/etc/passwd" > "$T/etc/passwd.new" && mv "$T/etc/passwd.new" "$T/etc/passwd"
+expect_fail_msg "add-user refuses a stale shadow entry" "stale shadow entry" \
+	sh "$ACCOUNTS" --root "$T" add-user alice 1005 --skip-chown
+expect_ok "recover clears the stale shadow entry" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "stale shadow entry is gone after recover" sh -c \
+	"! grep -q '^alice:' '$T/etc/shadow'"
+expect_ok "add-user succeeds after recover" \
+	sh "$ACCOUNTS" --root "$T" add-user alice 1005 --skip-chown
+check "re-added alice has exactly one locked shadow entry" sh -c \
+	"[ \$(grep -c '^alice:' '$T/etc/shadow') -eq 1 ] && grep -q '^alice:!:19700:' '$T/etc/shadow'"
+
+printf '\n--- active passwd password fields (M12) ---\n'
+# /etc/passwd is 0644: a hash there is exposed and bypasses the shadow
+# checks, and an empty field can mean passwordless login. validate must
+# reject both and recover must normalize them to 'x'.
+base
+printf 'evil::1005:1005:evil:/home/evil:/bin/sh\n' >> "$T/etc/passwd"
+expect_fail_msg "validate rejects an empty passwd password field" "active password field" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+expect_ok "recover normalizes the empty passwd field" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "empty passwd field is normalized to 'x'" \
+	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
+expect_ok "validate passes after empty-field normalization" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
+base
+printf 'evil:$6$abc$xyz:1005:1005:evil:/home/evil:/bin/sh\n' >> "$T/etc/passwd"
+expect_fail_msg "validate rejects a crypt hash in passwd" "active password field" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+expect_ok "recover normalizes the passwd hash" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "passwd hash is replaced by 'x'" \
+	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
+expect_ok "validate passes after hash normalization" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
+# The rebuild path (structural corruption) must not reintroduce the field.
+base
+printf 'evil::1005:1005:evil:/home/evil:/bin/sh\ngarbage\n' >> "$T/etc/passwd"
+expect_ok "recover rebuilds passwd with an active field present" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "rebuild normalizes the active field to 'x'" \
+	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
+expect_ok "validate passes after the rebuild normalization" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
+# Interactive set-password must not echo the typed password. script(1) is
+# needed to give the CLI a pty; skip the check when it is unavailable.
+if command -v script >/dev/null 2>&1; then
+	base
+	expect_ok "echo setup: add a user" \
+		sh "$ACCOUNTS" --root "$T" add-user echouser 1005 --skip-chown
+	ptyout=$( { sleep 1; printf 'EchoTestPass1!\n'; } | \
+		script -qec "sh '$ACCOUNTS' --root '$T' set-password echouser" /dev/null 2>&1 )
+	ptyrc=$?
+	check "interactive set-password succeeds on a pty" test "$ptyrc" -eq 0
+	case "$ptyout" in
+		*EchoTestPass1!*) fail "interactive set-password does not echo the password" ;;
+		*) pass "interactive set-password does not echo the password" ;;
+	esac
+	check "interactive set-password still stores a hash" sh -c \
+		"grep -q '^echouser:[\$]6[\$]' '$T/etc/shadow'"
+else
+	printf 'skip - interactive set-password echo test (script(1) not available)\n'
+fi
 
 printf '\nPhase A account tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
