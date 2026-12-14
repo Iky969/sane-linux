@@ -98,6 +98,14 @@ expect_fail "unlock of account without a password hash rejected" \
 	sh "$ACCOUNTS" --root "$T" unlock alice
 check "failed unlock leaves the locked hash unchanged" sh -c \
 	"grep -q '^alice:!:19700:0:99999:7:::$' '$T/etc/shadow'"
+# A missing shadow entry must fail closed, not report "already unlocked".
+cp "$T/etc/shadow" "$T/etc/shadow.saved"
+grep -v '^alice:' "$T/etc/shadow.saved" > "$T/etc/shadow"
+chmod 0600 "$T/etc/shadow"
+expect_fail "unlock of account without a shadow entry rejected" \
+	sh "$ACCOUNTS" --root "$T" unlock alice
+check "unlock did not fabricate a shadow entry" sh -c "! grep -q '^alice:' '$T/etc/shadow'"
+mv "$T/etc/shadow.saved" "$T/etc/shadow"
 expect_fail "duplicate account name rejected" sh "$ACCOUNTS" --root "$T" add-user alice --skip-chown
 expect_fail "duplicate uid rejected" sh "$ACCOUNTS" --root "$T" add-user bob 1005 --skip-chown
 expect_fail "reserved root account rejected" sh "$ACCOUNTS" --root "$T" add-user root --skip-chown
@@ -1738,6 +1746,19 @@ check "passwd hash is replaced by 'x'" \
 	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
 expect_ok "validate passes after hash normalization" \
 	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+
+# A '!' prefix does not make a hash safe: it is still a crackable credential in
+# world-readable passwd, while a bare lock marker must survive normalization.
+base
+printf 'evil:!$6$abc$xyz:1005:1005:evil:/home/evil:/bin/sh\nmarker:!:1006:1006:m:/home/m:/bin/sh\n' >> "$T/etc/passwd"
+expect_fail_msg "validate rejects a '!'-prefixed crypt hash in passwd" "active password field" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS validate
+expect_ok "recover normalizes the '!'-prefixed passwd hash" \
+	sh "$ACCOUNTS" --root "$T" $VFLAGS recover
+check "'!'-prefixed passwd hash is replaced by 'x'" \
+	grep -qx 'evil:x:1005:1005:evil:/home/evil:/bin/sh' "$T/etc/passwd"
+check "bare lock marker is preserved by recover" \
+	grep -qx 'marker:!:1006:1006:m:/home/m:/bin/sh' "$T/etc/passwd"
 
 # The rebuild path (structural corruption) must not reintroduce the field.
 base

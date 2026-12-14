@@ -62,7 +62,12 @@ cleanup_temps() {
 	fi
 	rm -f -- ${TMP_1:+"$TMP_1"} ${TMP_2:+"$TMP_2"} ${TMP_3:+"$TMP_3"} ${TMP_4:+"$TMP_4"} 2>/dev/null || true
 }
-trap cleanup_temps EXIT HUP INT TERM
+# Keep EXIT cleanup, but let signals terminate: a handler that only cleans up
+# and returns resumes the password read (with echo re-enabled) or the hash loop.
+trap cleanup_temps EXIT
+trap 'cleanup_temps; exit 129' HUP
+trap 'cleanup_temps; exit 130' INT
+trap 'cleanup_temps; exit 143' TERM
 
 atomic_mv_replace() {
 	amr_src=$1; amr_dst=$2
@@ -763,6 +768,11 @@ cmd_lock() {
 cmd_unlock() {
 	[ "$#" -eq 1 ] || die "usage: unlock NAME"
 	name=$1; ensure_base; user_exists "$name" || die "no such account: $name"
+	# A missing shadow entry must fail closed: field_of would return an empty
+	# string and the case below would report "already unlocked" for an account
+	# whose password state is unknown.
+	awk -F: -v n="$name" '$1==n {found=1} END{exit !found}' "$SHADOW" || \
+		die "no shadow entry for '$name'"
 	h=$(field_of "$SHADOW" "$name" 2)
 	case "$h" in
 		'!'*) ;;
@@ -1040,8 +1050,9 @@ cmd_validate() {
 		audit_fail "duplicate username in passwd"
 	# passwd is world-readable: an active password field there is exposed to
 	# offline cracking and bypasses the shadow checks below. Only the 'x'
-	# placeholder and lock markers ('*', '!...') are acceptable.
-	awk -F: '$2 != "x" && $2 != "*" && $2 !~ /^!/ {bad=1} END{exit !bad}' "$PASSWD" && \
+	# placeholder and lock markers with no credential material ('!', '!*', ...)
+	# are acceptable; '!$6$...' is still a crackable hash.
+	awk -F: '{m=$2; locked=(substr(m,1,1)=="!"); while (substr(m,1,1)=="!") m=substr(m,2); if ($2 != "x" && $2 != "*" && !(locked && (m == "" || m == "*"))) bad=1} END{exit !bad}' "$PASSWD" && \
 		audit_fail "passwd has an active password field (expected 'x' or a lock marker)"
 	awk -F: '$1=="root" && $3==0 {r=1} $1=="sane" && $3==1000 {s=1} END{exit !(r && s)}' "$PASSWD" || \
 		audit_fail "passwd missing baseline root(0) or sane(1000)"
@@ -1214,8 +1225,11 @@ merge_passwd() {
 		$1 == "sane" { print "sane:x:1000:1000:S.A.N.E User:/home/sane:/bin/sh"; s = 1; next }
 		{
 			# shadow is the only password store: never preserve an active
-			# hash (or an empty field) in world-readable passwd.
-			if ($2 != "x" && $2 != "*" && $2 !~ /^!/) $2 = "x"
+			# hash (or an empty field) in world-readable passwd. A lock
+			# marker may stay only when it carries no credential material.
+			m = $2; locked = (substr(m, 1, 1) == "!")
+			while (substr(m, 1, 1) == "!") m = substr(m, 2)
+			if ($2 != "x" && $2 != "*" && !(locked && (m == "" || m == "*"))) $2 = "x"
 			print
 		}
 		END {
@@ -1280,8 +1294,11 @@ rebuild_passwd() {
 			seen[$3]++ { next }
 			names[$1]++ { next }
 			{
-				# Never restore an active hash (or empty field) into passwd.
-				if ($2 != "x" && $2 != "*" && $2 !~ /^!/) $2 = "x"
+				# Never restore an active hash (or empty field) into passwd;
+				# lock markers survive only without credential material.
+				m = $2; locked = (substr(m, 1, 1) == "!")
+				while (substr(m, 1, 1) == "!") m = substr(m, 2)
+				if ($2 != "x" && $2 != "*" && !(locked && (m == "" || m == "*"))) $2 = "x"
 				print
 			}
 		' "$PASSWD" >> "$TMP_1"; then
