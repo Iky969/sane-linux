@@ -110,5 +110,11 @@
     "component": "musl libc startup objects",
     "license": "MIT",
     "source_ref": "https://musl.libc.org/releases/musl-1.2.5.tar.gz"
+  },
+  {
+    "path": "packages/dash/x/usr/bin/dash",
+    "component": "dash 0.5.13.6",
+    "license": "BSD-3-Clause",
+    "source_ref": "dash-0.5.13.6.tar.gz from gondor.apana.org.au (license text in licenses/dash.txt)"
   }
 ]

@@ -1,0 +1,7 @@
+name=dash
+version=0.5.13.6
+release=1
+arch=x86_64
+description=POSIX-compliant shell (Debian Almquist Shell)
+dependencies=musl
+base=false

@@ -34,6 +34,7 @@ packages/*/x/lib/ld-musl-*.so.*
 packages/*/x/lib/modules/
 packages/*/x/usr/bin/curl
 packages/*/x/usr/bin/doas
+packages/*/x/usr/bin/dash
 packages/*/x/usr/bin/limine
 packages/*/x/usr/bin/openssl
 packages/*/x/usr/bin/ocspcheck
