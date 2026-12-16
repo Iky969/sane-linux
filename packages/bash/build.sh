@@ -31,7 +31,8 @@ is_static_elf() {
         printf 'ERROR: %s is not a valid ELF binary\n' "$1" >&2
         return 1
     }
-    if ! readelf -h "$1" 2>/dev/null | grep -q 'Machine:.*X86-64'; then
+    # Force the C locale: localized binutils prints e.g. 'Машина:' instead of 'Machine:'.
+    if ! LC_ALL=C readelf -h "$1" 2>/dev/null | grep -q 'Machine:.*X86-64'; then
         printf 'ERROR: %s is not an x86-64 ELF binary\n' "$1" >&2
         return 1
     fi
@@ -105,7 +106,10 @@ make -j"$(nproc)"
 rm -rf "$PKG_DIR/x"
 mkdir -p "$PKG_DIR/x/usr/bin"
 install -m 0755 bash "$PKG_DIR/x/usr/bin/bash"
-strip "$PKG_DIR/x/usr/bin/bash" 2>/dev/null || true
+if ! strip "$PKG_DIR/x/usr/bin/bash"; then
+    printf 'ERROR: strip failed for bash payload\n' >&2
+    exit 1
+fi
 
 # 5. Verify static ELF without dynamic INTERP
 is_static_elf "$PKG_DIR/x/usr/bin/bash"
