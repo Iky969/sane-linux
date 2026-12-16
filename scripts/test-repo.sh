@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 PUBLISH="$REPO_ROOT/scripts/publish-repo.sh"
 FETCH="$REPO_ROOT/scripts/fetch-repo.sh"
 WORK="$(mktemp -d)"
+export SPM_REPO_STATE_DIR="$WORK/state"
 SERVER_PID=""
 cleanup() {
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
@@ -87,7 +88,7 @@ entry() { # name version depends file
     printf '{"name":"%s","version":"%s","release":"1","arch":"x86_64","base":"false","depends":"%s","sha256":"%064d","file":"packages/%s"}\n' \
         "$1" "$2" "$3" 0 "$4"
 }
-header() { printf '{\n"schema":1,\n"channel":"stable",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; }
+header() { printf '{\n"schema":1,\n"channel":"stable",\n"generation":1,\n"expires":"2099-01-01T00:00:00Z",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; }
 footer() { printf ']\n}\n'; }
 
 cp "$WORK/repo/index.json" "$WORK/index.json.bak"
@@ -146,6 +147,17 @@ PATH="$WORK/bin:$PATH" sh "$FETCH" -r "$URL" -k "$WORK/test.pub" --insecure --in
 first="$(head -n1 "$WORK/spm.log" 2>/dev/null)"
 [ "$first" = "install beta-1.0-1-x86_64.spm.tar.xz" ] && ok "--install order is dependency first" \
     || bad "--install order is dependency first (first=$first)"
+
+# Expired index (signed but past its expiry).
+{ printf '{\n"schema":1,\n"channel":"stable",\n"generation":1,\n"expires":"2000-01-01T00:00:00Z",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
+expect_fail "expired index" "expired" aaa
+
+# Rollback: a higher generation was already seen for this repository.
+{ header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
+mkdir -p "$SPM_REPO_STATE_DIR"
+printf '7\n' > "$SPM_REPO_STATE_DIR/$(printf '%s' "$URL" | sha256sum | cut -c1-16).generation"
+expect_fail "rollback rejected" "possible rollback" aaa
+rm -f "$SPM_REPO_STATE_DIR"/*.generation
 
 # S3 argument construction and immutable-object identity, with an aws shim
 # (no credentials, no network).
