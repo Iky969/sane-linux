@@ -14,6 +14,7 @@ and the written GPL source offer is in [`SOURCE-OFFER.md`](SOURCE-OFFER.md).
 | LibreSSL | 3.9.2 | ISC (includes OpenSSL-derived code) | <https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.9.2.tar.gz> |
 | curl | 8.11.0 | curl license (MIT/X derivative) | <https://curl.se/download/curl-8.11.0.tar.xz>, bundled text in [`licenses/curl.txt`](licenses/curl.txt) |
 | dash (POSIX shell payload) | 0.5.13.6 | BSD-3-Clause | <http://gondor.apana.org.au/~herbert/dash/files/dash-0.5.13.6.tar.gz>, bundled text in [`licenses/dash.txt`](licenses/dash.txt) |
+| bash (GNU shell payload) | 5.3 | GPL-3.0-or-later | <https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz>, bundled text in [`licenses/bash.txt`](licenses/bash.txt) |
 | wpa_supplicant | 2.10 | BSD-3-Clause (GPL-2.0 alternative) | <https://w1.fi/releases/wpa_supplicant-2.10.tar.gz> |
 | musl libc (headers and static objects) | 1.2.5 | MIT | <https://musl.libc.org/releases/musl-1.2.5.tar.gz> |
 | doas (OpenDoas) | 6.8.2 | ISC | <https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.gz> |
