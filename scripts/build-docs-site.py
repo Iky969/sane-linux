@@ -24,7 +24,7 @@ EXCLUDED_DIRS = {"archives"}
 SITE_TITLE = "SANE Linux Documentation"
 REPO_URL = "https://github.com/Iky969/sane-linux"
 
-HREF_RE = re.compile(r'href="([^"]+)"')
+HREF_RE = re.compile(r'href=(?:"([^"]+)"|\'([^\']+)\')')
 TITLE_RE = re.compile(r"^#\s+(.+)$", re.M)
 
 
@@ -158,7 +158,7 @@ def render_page(page: dict, pages: list[dict], markdown_module, domain: str | No
     body = markdown_module.markdown(
         page["text"], extensions=["tables", "fenced_code", "toc"]
     )
-    body = HREF_RE.sub(lambda m: f'href="{rewrite_href(m.group(1), page["rel"], known)}"', body)
+    body = HREF_RE.sub(lambda m: f'href="{rewrite_href(m.group(1) or m.group(2), page["rel"], known)}"', body)
     depth = len(page_url(page["rel"]).split("/")) - 1
     prefix = "../" * depth
     is_id = page["rel"].parts[0] == "id"
@@ -189,7 +189,15 @@ def main() -> int:
     if not out_dir.is_absolute():
         out_dir = REPO_ROOT / out_dir
     if out_dir.exists():
-        shutil.rmtree(out_dir)
+        resolved = out_dir.resolve()
+        if resolved in {Path("/"), Path.home().resolve(), REPO_ROOT.resolve()}:
+            print(f"error: refusing to delete {resolved}", file=sys.stderr)
+            return 1
+        if any(resolved.iterdir()) and not (resolved / "index.html").exists():
+            print(f"error: refusing to delete non-site directory {resolved} (no index.html marker)",
+                  file=sys.stderr)
+            return 1
+        shutil.rmtree(resolved)
     out_dir.mkdir(parents=True)
 
     pages = collect_pages()

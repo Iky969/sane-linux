@@ -14,7 +14,9 @@ permissions:
 
 concurrency:
   group: docs-pages
-  cancel-in-progress: true
+  # Queue deploys instead of cancelling a mid-flight one (matches the GitHub
+  # Pages starter workflow); the force-push to gh-pages stays atomic either way.
+  cancel-in-progress: false
 
 jobs:
   build-and-deploy:
