@@ -60,7 +60,7 @@ done
 URL="http://127.0.0.1:$PORT"
 
 # Positive: dependency order beta -> alpha, both downloaded.
-out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl" -k "$WORK/test.pub" alpha 2>&1)"
+out="$(sh "$FETCH" -r "$URL/" -d "$WORK/dl" -k "$WORK/test.pub" --insecure alpha 2>&1)"
 rc=$?
 if [ $rc -eq 0 ] && [ -f "$WORK/dl/alpha-1.0-1-x86_64.spm.tar.xz" ] && [ -f "$WORK/dl/beta-1.0-1-x86_64.spm.tar.xz" ]; then
     ok "fetch resolves dependencies and downloads packages"
@@ -74,7 +74,7 @@ first="$(printf '%s\n' "$out" | grep -oE '(alpha|beta) ' | head -n1)"
 # Negative helper: run fetch expecting failure with a message pattern.
 expect_fail() {
     label=$1 pattern=$2; shift 2
-    out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl-neg" -k "$WORK/test.pub" "$@" 2>&1)"
+    out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl-neg" -k "$WORK/test.pub" --insecure "$@" 2>&1)"
     rc=$?
     if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q "$pattern"; then
         ok "$label fails closed"
@@ -118,6 +118,76 @@ expect_fail "duplicate package name" "version conflict" aaa
 # Malformed index (signed but incomplete).
 printf '{\n"schema":1,\n"packages":[\n]\n}\n' > "$WORK/repo/index.json"; sign
 expect_fail "malformed index" "incomplete index document" aaa
+
+# Channel mismatch (signed index advertises another channel).
+{ printf '{\n"schema":1,\n"channel":"testing",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
+expect_fail "channel mismatch" "does not match expected" aaa
+
+# Cleartext http is refused unless --insecure is explicit.
+out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl-http" -k "$WORK/test.pub" aaa 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q "refusing plain http"; then
+    ok "plain http refused without --insecure"
+else
+    bad "plain http refused without --insecure (rc=$rc) $out"
+fi
+
+# --install path: a shim spm records the order instead of touching the system.
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/spm" <<SHIM
+#!/bin/sh
+echo "install \$(basename "\$2")" >> "$WORK/spm.log"
+SHIM
+chmod 0755 "$WORK/bin/spm"
+cp "$WORK/index.json.bak" "$WORK/repo/index.json"
+cp "$WORK/index.json.sig.bak" "$WORK/repo/index.json.sig"
+: > "$WORK/spm.log"
+PATH="$WORK/bin:$PATH" sh "$FETCH" -r "$URL" -k "$WORK/test.pub" --insecure --install alpha >/dev/null 2>&1 \
+    && ok "--install runs spm for each package" || bad "--install runs spm for each package"
+first="$(head -n1 "$WORK/spm.log" 2>/dev/null)"
+[ "$first" = "install beta-1.0-1-x86_64.spm.tar.xz" ] && ok "--install order is dependency first" \
+    || bad "--install order is dependency first (first=$first)"
+
+# S3 argument construction and immutable-object identity, with an aws shim
+# (no credentials, no network).
+mkdir -p "$WORK/aws-bin" "$WORK/s3-local"
+cp "$WORK/index.json.bak" "$WORK/s3-local/index.json"
+cp "$WORK/index.json.sig.bak" "$WORK/s3-local/index.json.sig"
+cat > "$WORK/aws-bin/aws" <<SHIM
+#!/bin/sh
+printf '%s\n' "\$*" >> "$WORK/aws.log"
+case "\$1 \$2" in
+    "s3api head-object") exit "\${FAKE_HEAD_EXISTS:-1}" ;;
+    "s3api copy-object"|"s3 rm") exit 0 ;;
+    "s3 cp")
+        case "\$3" in
+            s3://*index.json.sig) cp "$WORK/s3-local/index.json.sig" "\$4" ;;
+            s3://*index.json) cp "$WORK/s3-local/index.json" "\$4" ;;
+            s3://*packages/*) [ -n "\${FAKE_REMOTE_PKG:-}" ] && cp "\$FAKE_REMOTE_PKG" "\$4"; exit 0 ;;
+            *) exit 0 ;;
+        esac
+        exit 0 ;;
+esac
+exit 0
+SHIM
+chmod 0755 "$WORK/aws-bin/aws"
+: > "$WORK/aws.log"
+PATH="$WORK/aws-bin:$PATH" bash "$PUBLISH" --packages "$WORK/pkgs" --out "$WORK/repo-prefix" \
+    --key "$WORK/test.key" --pubkey "$WORK/test.pub" --s3 s3://testbucket/testprefix >/dev/null 2>&1 \
+    && ok "publish accepts s3://bucket/prefix" || bad "publish accepts s3://bucket/prefix"
+if grep -q -- "--bucket testbucket --key testprefix/packages/" "$WORK/aws.log" && \
+   grep -q -- "--bucket testbucket --copy-source testbucket/testprefix/index.json.tmp --key testprefix/index.json" "$WORK/aws.log"; then
+    ok "s3 prefix applied to bucket and keys separately"
+else
+    bad "s3 prefix applied to bucket and keys separately"
+fi
+printf 'garbage' > "$WORK/garbage.bin"
+FAKE_HEAD_EXISTS=0 FAKE_REMOTE_PKG="$WORK/garbage.bin" PATH="$WORK/aws-bin:$PATH" \
+    bash "$PUBLISH" --packages "$WORK/pkgs" --out "$WORK/repo-prefix" --key "$WORK/test.key" \
+    --pubkey "$WORK/test.pub" --s3 s3://testbucket/testprefix > "$WORK/s3-mismatch.log" 2>&1 \
+    && bad "existing s3 object with different content aborts" \
+    || ok "existing s3 object with different content aborts"
+grep -q "already exists in S3 with different content" "$WORK/s3-mismatch.log" \
+    && ok "s3 mismatch error is explicit" || bad "s3 mismatch error is explicit"
 
 printf '\nRepo tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

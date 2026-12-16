@@ -34,10 +34,13 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison shellcheck openssl cppcheck curl xz-utils
+          sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison shellcheck openssl cppcheck curl xz-utils minisign
 
       - name: Fetch prebuilt package payloads
         run: make prebuilt
+
+      - name: Repository client tests (signed index, fail-closed fetch)
+        run: make test-repo
 
       - name: Static analysis (cppcheck)
         run: |

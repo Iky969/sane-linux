@@ -199,7 +199,7 @@ test-build-rootfs: prebuilt
 test-spm: prebuilt
 	bash ./scripts/test-spm.sh
 
-test-repo: prebuilt
+test-repo:
 	sh ./scripts/test-repo.sh
 
 image: packages
