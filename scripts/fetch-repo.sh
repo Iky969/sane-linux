@@ -121,12 +121,50 @@ if [ "$verified" -ne 1 ]; then
     exit 1
 fi
 
+
 # 3. Parse and validate the signed index, then resolve the dependency order.
 ORDER="$TMP/order"
 awk -v roots="$*" -v expected_channel="$CHANNEL" \
     -f "$SCRIPT_DIR/repo/index-validate.awk" "$TMP/index.json" > "$ORDER" || { printf 'ERROR: index validation failed\n' >&2; exit 1; }
 
 [ -s "$ORDER" ] || { printf 'ERROR: resolver produced no packages\n' >&2; exit 1; }
+
+# 2b. Freshness and rollback protection (policy, only on a verified index).
+generation="$(sed -n 's/^"generation":\([1-9][0-9]*\),$/\1/p' "$TMP/index.json" | head -n1)"
+expires="$(sed -n 's/^"expires":"\([0-9T:Z-]*\)",$/\1/p' "$TMP/index.json" | head -n1)"
+if [ -z "$generation" ] || [ -z "$expires" ]; then
+    printf 'ERROR: index has no generation/expires\n' >&2
+    exit 1
+fi
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# ISO-8601 UTC timestamps compare lexicographically.
+if awk -v n="$now" -v e="$expires" 'BEGIN { exit !(n > e) }'; then
+    printf 'ERROR: repository index expired at %s (now %s)\n' "$expires" "$now" >&2
+    exit 1
+fi
+STATE_DIR="${SPM_REPO_STATE_DIR:-}"
+if [ -z "$STATE_DIR" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+        STATE_DIR=/var/lib/spm/repo-state
+    else
+        STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/sane-repo"
+    fi
+fi
+mkdir -p "$STATE_DIR" || { printf 'ERROR: cannot create state dir %s\n' "$STATE_DIR" >&2; exit 1; }
+STATE_FILE="$STATE_DIR/$(printf '%s' "$REPO_URL" | sha256sum | cut -c1-16).generation"
+if [ -f "$STATE_FILE" ]; then
+    last_generation="$(cat "$STATE_FILE")"
+    case "$last_generation" in
+        ""|*[!0-9]*) printf 'ERROR: corrupt generation state %s\n' "$STATE_FILE" >&2; exit 1 ;;
+    esac
+    if [ "$generation" -lt "$last_generation" ]; then
+        printf 'ERROR: possible rollback: index generation %s is older than last seen %s\n' \
+            "$generation" "$last_generation" >&2
+        exit 1
+    fi
+fi
+printf '%s\n' "$generation" > "$STATE_FILE.new"
+mv -f "$STATE_FILE.new" "$STATE_FILE"
 
 # 4. Download every package into private staging and verify it against the
 # signed index. Verified files are only exposed after the whole set is good,

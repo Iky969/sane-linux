@@ -1,5 +1,8 @@
 # Strict validator/parser for the SANE repository index.json.
 #
+# Document shape: schema, channel, generation (monotonic counter), expires,
+# generated, then the packages array.
+#
 # One package object per line, fixed key order, no spaces:
 #   {"name":"..","version":"..","release":"..","arch":"..","base":"..",
 #    "depends":"a,b","sha256":"..","file":"packages/.."}
@@ -35,6 +38,16 @@ NR == 1 { if ($0 != "{") fail("first line is not an opening brace"); next }
     channel = value(substr($0, 1, length($0) - 1), "channel")
     if (channel != expected_channel) fail("channel " channel " does not match expected " expected_channel)
     channel_seen = 1; next
+}
+/^"generation":/ {
+    if (gen_counter_seen) fail("duplicate generation field")
+    if ($0 !~ /^"generation":[1-9][0-9]*,$/) fail("invalid generation field")
+    gen_counter_seen = 1; next
+}
+/^"expires":/ {
+    if (expires_seen) fail("duplicate expires field")
+    if ($0 !~ /^"expires":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z",$/) fail("invalid expires field")
+    expires_seen = 1; next
 }
 /^"generated":/ {
     if (gen_seen) fail("duplicate generated field")
@@ -86,7 +99,7 @@ function visit(name, path,    i, d, list, nd) {
 }
 END {
     if (failed) exit 1
-    if (!schema_seen || !channel_seen || !gen_seen || !pkgs_seen || !pk_end || !closed)
+    if (!schema_seen || !channel_seen || !gen_counter_seen || !expires_seen || !gen_seen || !pkgs_seen || !pk_end || !closed)
         fail("incomplete index document")
     if (nr == 0) fail("index contains no packages")
     n = split(roots, want, " ")

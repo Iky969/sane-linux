@@ -7,7 +7,8 @@
 #
 # Usage:
 #   scripts/publish-repo.sh [--packages DIR] [--out DIR] [--s3 s3://bucket[/prefix]]
-#                           [--channel stable] [--key ~/.config/sane/minisign.key]
+#                           [--channel stable] [--generation N] [--expires-days 90]
+#                           [--key ~/.config/sane/minisign.key]
 #                           [--pubkey scripts/repo/minisign.pub]
 #
 # The signing key never enters the repository. The matching public key is
@@ -19,6 +20,8 @@ PACKAGES_DIR="$REPO_ROOT/distro/packages"
 OUT_DIR="$REPO_ROOT/distro/repo"
 S3_TARGET=""
 CHANNEL="stable"
+GENERATION=""
+EXPIRES_DAYS=90
 SIGNING_KEY="${SIGNING_KEY:-$HOME/.config/sane/minisign.key}"
 PUBKEY="$REPO_ROOT/scripts/repo/minisign.pub"
 
@@ -28,6 +31,8 @@ while [ $# -gt 0 ]; do
         --out) OUT_DIR="$2"; shift 2 ;;
         --s3) S3_TARGET="$2"; shift 2 ;;
         --channel) CHANNEL="$2"; shift 2 ;;
+        --generation) GENERATION="$2"; shift 2 ;;
+        --expires-days) EXPIRES_DAYS="$2"; shift 2 ;;
         --key) SIGNING_KEY="$2"; shift 2 ;;
         --pubkey) PUBKEY="$2"; shift 2 ;;
         -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
@@ -38,6 +43,16 @@ done
 case "$CHANNEL" in
     ""|*[!a-z0-9-]*) printf 'ERROR: invalid channel: %s\n' "$CHANNEL" >&2; exit 1 ;;
 esac
+
+bucket=""
+key_prefix=""
+if [ -n "$S3_TARGET" ]; then
+    s3_target="${S3_TARGET%/}"
+    s3_path="${s3_target#s3://}"
+    bucket="${s3_path%%/*}"
+    [ "$s3_path" != "$bucket" ] && key_prefix="${s3_path#*/}/"
+    [ -n "$bucket" ] || { printf 'ERROR: invalid --s3 target: %s\n' "$S3_TARGET" >&2; exit 1; }
+fi
 
 command -v minisign >/dev/null 2>&1 || { printf 'ERROR: minisign is required\n' >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { printf 'ERROR: tar is required\n' >&2; exit 1; }
@@ -106,6 +121,36 @@ if [ -n "$duplicates" ]; then
     exit 1
 fi
 
+# 2b. Monotonic generation + expiry: the client refuses an older generation than
+#     the last one it saw, so a compromised mirror cannot serve a stale (still
+#     correctly signed) index, and an abandoned mirror stops being trusted.
+previous_generation=0
+if [ -n "$S3_TARGET" ]; then
+    command -v aws >/dev/null 2>&1 || { printf 'ERROR: aws CLI is required for --s3\n' >&2; exit 1; }
+    if aws s3 cp "s3://$bucket/${key_prefix}index.json" "$STAGE/previous-index.json" --only-show-errors 2>/dev/null; then
+        previous_generation="$(sed -n 's/^"generation":\([0-9][0-9]*\),$/\1/p' "$STAGE/previous-index.json" | head -n1)"
+        previous_generation="${previous_generation:-0}"
+    fi
+elif [ -f "$OUT_DIR/index.json" ]; then
+    previous_generation="$(sed -n 's/^"generation":\([0-9][0-9]*\),$/\1/p' "$OUT_DIR/index.json" | head -n1)"
+    previous_generation="${previous_generation:-0}"
+fi
+if [ -n "$GENERATION" ]; then
+    case "$GENERATION" in
+        ""|*[!0-9]*) printf 'ERROR: --generation must be a positive integer\n' >&2; exit 1 ;;
+    esac
+    if [ "$GENERATION" -le "$previous_generation" ]; then
+        printf 'ERROR: --generation %s must be greater than the published %s\n' "$GENERATION" "$previous_generation" >&2
+        exit 1
+    fi
+else
+    GENERATION=$((previous_generation + 1))
+fi
+case "$EXPIRES_DAYS" in
+    ""|*[!0-9]*) printf 'ERROR: --expires-days must be a positive integer\n' >&2; exit 1 ;;
+esac
+expires="$(date -u -d "+$EXPIRES_DAYS days" +%Y-%m-%dT%H:%M:%SZ)"
+
 # 3. Write the canonical index (one package object per line, fixed key order:
 #    fetch-repo.sh parses it in the field with awk, so keep the shape stable).
 generated="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -113,6 +158,8 @@ generated="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '{\n'
     printf '"schema":1,\n'
     printf '"channel":"%s",\n' "$CHANNEL"
+    printf '"generation":%s,\n' "$GENERATION"
+    printf '"expires":"%s",\n' "$expires"
     printf '"generated":"%s",\n' "$generated"
     printf '"packages":[\n'
     # Commas between array elements only (each entry ends with a newline).
@@ -145,13 +192,6 @@ printf 'Published %d package(s) to %s (channel %s)\n' "$count" "$OUT_DIR" "$CHAN
 # 7. Optional S3 upload: packages first, then index+sig as a verified pair.
 if [ -n "$S3_TARGET" ]; then
     command -v aws >/dev/null 2>&1 || { printf 'ERROR: aws CLI is required for --s3\n' >&2; exit 1; }
-    s3="${S3_TARGET%/}"
-    s3="${s3#s3://}"
-    bucket="${s3%%/*}"
-    key_prefix=""
-    [ "$s3" != "$bucket" ] && key_prefix="${s3#*/}/"
-    [ -n "$bucket" ] || { printf 'ERROR: invalid --s3 target: %s\n' "$S3_TARGET" >&2; exit 1; }
-
     verify_remote_pair() {
         verify_dir="$STAGE/verify"
         rm -rf "$verify_dir"
