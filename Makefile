@@ -199,6 +199,9 @@ test-build-rootfs: prebuilt
 test-spm: prebuilt
 	bash ./scripts/test-spm.sh
 
+test-repo: prebuilt
+	sh ./scripts/test-repo.sh
+
 image: packages
 	sudo bash ./scripts/make-image.sh
 
@@ -224,4 +227,4 @@ test-lifecycle:
 test-installer installer-test: packages
 	sudo bash ./scripts/test-installer.sh
 
-.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan static-pie
+.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm test-repo image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan static-pie
