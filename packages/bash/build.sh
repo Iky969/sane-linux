@@ -89,6 +89,10 @@ cd "$SRC_DIR"
 # 3. Configure and compile statically against musl. Readline and termcap are
 # the copies bundled with bash, so no external ncurses/readline package is
 # needed; /bin/sh stays BusyBox.
+command -v musl-gcc >/dev/null 2>&1 || {
+    printf 'ERROR: musl-gcc is required for the static musl build\n' >&2
+    exit 1
+}
 CC="musl-gcc -static" LDFLAGS="-static" ./configure \
     --prefix=/usr \
     --bindir=/usr/bin \
