@@ -1,0 +1,164 @@
+#!/bin/sh
+# Fetch packages from the SANE package repository and optionally install them.
+#
+# Security order (never skip a step):
+#   1. download index.json + index.json.sig
+#   2. verify the signature with the trusted public key
+#   3. only then parse and validate the index
+#   4. download packages into private per-run staging, verify SHA-256
+#      against the signed index
+#   5. hand the verified files to spm
+#
+# POSIX sh + awk only (runs on the BusyBox installer); minisign must be present
+# or the script fails closed - it never falls back to unverified data.
+#
+# Usage: fetch-repo.sh [-r REPO_URL] [-d DEST_DIR] [-k PUBKEY] [-c CHANNEL]
+#                      [--insecure] [--install] PKG...
+set -eu
+
+REPO_URL="https://spm-repo-sane.s3.ap-southeast-2.amazonaws.com"
+DEST_DIR=""
+PUBKEY=""
+CHANNEL="stable"
+INSECURE=0
+DO_INSTALL=0
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+
+usage() { sed -n '2,17p' "$0"; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -r|-d|-k|-c)
+            [ $# -ge 2 ] || { printf 'ERROR: option %s requires a value\n' "$1" >&2; usage >&2; exit 1; }
+            case "$1" in
+                -r) REPO_URL="$2" ;;
+                -d) DEST_DIR="$2" ;;
+                -k) PUBKEY="$2" ;;
+                -c) CHANNEL="$2" ;;
+            esac
+            shift 2 ;;
+        --insecure) INSECURE=1; shift ;;
+        --install) DO_INSTALL=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) printf 'ERROR: unknown option: %s\n' "$1" >&2; exit 1 ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || { printf 'ERROR: no package names given\n' >&2; exit 1; }
+
+REPO_URL="${REPO_URL%/}"
+case "$REPO_URL" in
+    https://*) ;;
+    http://*)
+        # Cleartext can be downgraded by anyone on the path: only for local tests.
+        [ "$INSECURE" -eq 1 ] || {
+            printf 'ERROR: refusing plain http:// for %s (use --insecure for local tests)\n' "$REPO_URL" >&2
+            exit 1
+        } ;;
+    *) printf 'ERROR: unsupported repository URL: %s\n' "$REPO_URL" >&2; exit 1 ;;
+esac
+case "$CHANNEL" in
+    *[!a-z0-9-]*) printf 'ERROR: invalid channel: %s\n' "$CHANNEL" >&2; exit 1 ;;
+esac
+
+if [ -z "$PUBKEY" ]; then
+    if [ -f "$SCRIPT_DIR/repo/minisign.pub" ]; then
+        PUBKEY="$SCRIPT_DIR/repo/minisign.pub"
+    else
+        printf 'ERROR: public key not found (scripts/repo/minisign.pub); use -k\n' >&2
+        exit 1
+    fi
+fi
+[ -f "$PUBKEY" ] || { printf 'ERROR: public key not found: %s\n' "$PUBKEY" >&2; exit 1; }
+
+# Fail closed: without a verifier we must not consume the index at all.
+command -v minisign >/dev/null 2>&1 || {
+    printf 'ERROR: minisign is required to verify the repository index\n' >&2
+    printf '       (refusing to continue without signature verification)\n' >&2
+    exit 1
+}
+if command -v curl >/dev/null 2>&1; then
+    fetch() { curl -fsS --retry 2 --connect-timeout 15 -o "$2" "$1"; }
+elif command -v wget >/dev/null 2>&1; then
+    fetch() { wget -q -O "$2" "$1"; }
+else
+    printf 'ERROR: curl or wget is required\n' >&2
+    exit 1
+fi
+
+TMP="$(mktemp -d)"
+DEST_CREATED=0
+cleanup() {
+    rm -rf "$TMP"
+    # A directory we created ourselves is scratch space, not a deliverable.
+    if [ "$DEST_CREATED" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ]; then
+        rm -rf "$DEST_DIR"
+    fi
+}
+trap cleanup EXIT
+# Cleanup stays on EXIT; the signal handlers must not return into the main flow.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 1-2. Download the index and verify its signature before looking inside it.
+# The index/signature pair can briefly mismatch while a publisher switches it;
+# retry a few times before treating it as an attack.
+printf 'Fetching index from %s\n' "$REPO_URL"
+verified=0
+attempt=0
+while [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt + 1))
+    fetch "$REPO_URL/index.json" "$TMP/index.json"
+    fetch "$REPO_URL/index.json.sig" "$TMP/index.json.sig"
+    if minisign -V -m "$TMP/index.json" -x "$TMP/index.json.sig" -p "$PUBKEY" >/dev/null 2>&1; then
+        verified=1
+        break
+    fi
+    [ "$attempt" -lt 3 ] && sleep 2
+done
+if [ "$verified" -ne 1 ]; then
+    printf 'ERROR: repository index signature verification FAILED\n' >&2
+    exit 1
+fi
+
+# 3. Parse and validate the signed index, then resolve the dependency order.
+ORDER="$TMP/order"
+awk -v roots="$*" -v expected_channel="$CHANNEL" \
+    -f "$SCRIPT_DIR/repo/index-validate.awk" "$TMP/index.json" > "$ORDER" || { printf 'ERROR: index validation failed\n' >&2; exit 1; }
+
+[ -s "$ORDER" ] || { printf 'ERROR: resolver produced no packages\n' >&2; exit 1; }
+
+# 4. Download every package into private staging and verify it against the
+# signed index. Verified files are only exposed after the whole set is good,
+# so a second fetch sharing -d cannot swap a file between check and use.
+DL_DIR="$TMP/downloads"
+mkdir -p "$DL_DIR"
+while IFS="$(printf '\t')" read -r name file sha version; do
+    printf '  %-16s %-8s %s\n' "$name" "$version" "$(basename "$file")"
+    fetch "$REPO_URL/$file" "$DL_DIR/$(basename "$file")"
+    actual="$(sha256sum "$DL_DIR/$(basename "$file")" | cut -d' ' -f1)"
+    if [ "$actual" != "$sha" ]; then
+        printf 'ERROR: SHA-256 mismatch for %s\nExpected: %s\nGot:      %s\n' "$file" "$sha" "$actual" >&2
+        exit 1
+    fi
+done < "$ORDER"
+
+# Verified set: publish it to DEST_DIR only now (or keep it private for install).
+if [ -z "$DEST_DIR" ] && [ "$DO_INSTALL" -eq 0 ]; then
+    DEST_DIR="$(mktemp -d)"
+    DEST_CREATED=1
+fi
+if [ -n "$DEST_DIR" ]; then
+    mkdir -p "$DEST_DIR"
+    cp -f "$DL_DIR"/* "$DEST_DIR/"
+fi
+
+# 5. Optional install in dependency order (spm keeps doing its own checks).
+if [ "$DO_INSTALL" -eq 1 ]; then
+    command -v spm >/dev/null 2>&1 || { printf 'ERROR: spm not found in PATH\n' >&2; exit 1; }
+    while IFS="$(printf '\t')" read -r name file sha version; do
+        printf 'Installing %s %s\n' "$name" "$version"
+        spm install "$DL_DIR/$(basename "$file")"
+    done < "$ORDER"
+fi
+printf 'Done: %d package(s) verified in %s\n' "$(wc -l < "$ORDER")" "${DEST_DIR:-private staging}"
