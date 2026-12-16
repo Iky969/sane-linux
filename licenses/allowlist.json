@@ -116,5 +116,11 @@
     "component": "dash 0.5.13.6",
     "license": "BSD-3-Clause",
     "source_ref": "dash-0.5.13.6.tar.gz from gondor.apana.org.au (license text in licenses/dash.txt)"
+  },
+  {
+    "path": "packages/bash/x/usr/bin/bash",
+    "component": "bash 5.3",
+    "license": "GPL-3.0-or-later",
+    "source_ref": "bash-5.3.tar.gz from ftp.gnu.org (license text in licenses/bash.txt)"
   }
 ]

@@ -1,0 +1,7 @@
+name=bash
+version=5.3
+release=1
+arch=x86_64
+description=GNU Bourne-Again SHell (static musl build)
+dependencies=musl
+base=false
