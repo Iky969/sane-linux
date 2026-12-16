@@ -144,10 +144,10 @@ if [ -n "$GENERATION" ]; then
         exit 1
     fi
 else
-    GENERATION=$((previous_generation + 1))
+    GENERATION=$((10#$previous_generation + 1))
 fi
 case "$EXPIRES_DAYS" in
-    ""|*[!0-9]*) printf 'ERROR: --expires-days must be a positive integer\n' >&2; exit 1 ;;
+    ""|0|*[!0-9]*) printf 'ERROR: --expires-days must be a positive integer\n' >&2; exit 1 ;;
 esac
 expires="$(date -u -d "+$EXPIRES_DAYS days" +%Y-%m-%dT%H:%M:%SZ)"
 
