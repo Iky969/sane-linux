@@ -126,7 +126,6 @@ CC="musl-gcc -static" ./configure \
     --with-termlib \
     --disable-stripping \
     --without-manpages \
-    --without-progs \
     --with-default-terminfo-dir=/usr/share/terminfo \
     --with-terminfo-dirs=/usr/share/terminfo
 make -j"$(nproc)"
@@ -145,6 +144,12 @@ ln -sfn /usr/include/linux "$KHEADERS/linux"
 for asm in /usr/include/x86_64-linux-gnu/asm /usr/include/asm; do
     if [ -d "$asm" ]; then ln -sfn "$asm" "$KHEADERS/asm"; break; fi
 done
+# Host pkg-config would hand configure the host's -ltinfo instead of our
+# private libtinfow.a (and could mix host ncurses into a musl-static binary):
+# point it at the private prefix and give the flags explicitly.
+PKG_CONFIG_LIBDIR="$NCURSES_PREFIX/lib/pkgconfig" \
+NCURSESW_CFLAGS="-I$NCURSES_PREFIX/include/ncursesw" \
+NCURSESW_LIBS="-lncursesw -ltinfow" \
 CC="musl-gcc -static" \
 CPPFLAGS="-I$NCURSES_PREFIX/include/ncursesw -I$NCURSES_PREFIX/include -I$KHEADERS" \
 LDFLAGS="-static -L$NCURSES_PREFIX/lib" \
@@ -167,14 +172,14 @@ is_static_elf "$PKG_DIR/x/usr/bin/nano"
 # 3b. Terminal database: ncurses resolves $TERM from /usr/share/terminfo and a
 #     minimal image has none, so the editor cannot start interactively.
 TERMINFO_ENTRIES="ansi dumb linux screen screen-256color tmux tmux-256color vt100 xterm xterm-256color"
-command -v tic >/dev/null 2>&1 || {
-    printf 'ERROR: tic (ncurses-bin) is required to build the terminfo database\n' >&2
-    exit 1
-}
+# Use the tic built from the pinned ncurses source: the host's tic version
+# would leak into the terminfo payload and make the pin host-dependent.
+TIC="$NCURSES_SRC/progs/tic"
+[ -x "$TIC" ] || { printf 'ERROR: tic was not built from the pinned ncurses source\n' >&2; exit 1; }
 TERMINFO_STAGE="$BUILD_ROOT/terminfo-stage"
 rm -rf "$TERMINFO_STAGE"
 mkdir -p "$TERMINFO_STAGE"
-tic -x -o "$TERMINFO_STAGE" "$NCURSES_SRC/misc/terminfo.src"
+"$TIC" -x -o "$TERMINFO_STAGE" "$NCURSES_SRC/misc/terminfo.src"
 for entry in $TERMINFO_ENTRIES; do
     src_entry="$(find "$TERMINFO_STAGE" -type f -name "$entry" | head -n1)"
     [ -n "$src_entry" ] || { printf 'ERROR: terminfo entry %s not found\n' "$entry" >&2; exit 1; }
