@@ -64,7 +64,7 @@ payload_tree_sha256() {
     (
         cd "$tree"
         {
-            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
             find . -type l -printf 'L %p -> %l\n' | LC_ALL=C sort
             find . -type d -printf 'D %p\n' | LC_ALL=C sort
         } | sha256sum | cut -d' ' -f1
@@ -111,7 +111,7 @@ fetch_verified() {
         printf 'Downloading %s...\n' "$url"
         # Private temp name: concurrent builds must not clobber each other's download.
         part="$(mktemp "${tarball}.part.XXXXXX")"
-        if ! curl -fSL --retry 3 --connect-timeout 15 -o "$part" "$url"; then
+        if ! curl -fSL --retry 3 --connect-timeout 15 --max-time 600 -o "$part" "$url"; then
             rm -f "$part"
             return 1
         fi
