@@ -21,10 +21,11 @@ NCURSES_URL="https://ftp.gnu.org/gnu/ncurses/ncurses-$NCURSES_VERSION.tar.gz"
 NANO_URL="https://www.nano-editor.org/dist/latest/nano-$NANO_VERSION.tar.xz"
 EXPECTED_NCURSES_SHA256="355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11"
 EXPECTED_NANO_SHA256="a9affc52c9596ee0682bcdd4ceb3c0b235eb221d83d733dfd9b0dff45897cb0d"
-# Hash of the locally built payload; the prebuilt branch must not package an
-# arbitrary blob (a stale or tampered binary would get a self-consistent
-# .META/sha256 and every downstream check would vouch for it).
-EXPECTED_PAYLOAD_SHA256="3944d2bb01693aa289717082f8a11e069c5ecde8ce5c39bc13df64f2134da5dc"
+# Hash of the whole payload tree (file digests, symlink targets and directory
+# entries). Checked on the prebuilt path AND after a rebuild: neither an
+# arbitrary blob nor drifted build output may be packaged just because its
+# .META/sha256 is self-consistent.
+EXPECTED_PAYLOAD_SHA256="cb5645ee99f0856fb1f5028c9f87a75d14da64fe22b9f0112d25b7873e495285"
 
 mkdir -p "$OUT_DIR"
 # Later steps cd into the source tree: a relative output path would then land
@@ -52,6 +53,20 @@ is_static_elf() {
     return 0
 }
 
+# Deterministic aggregate hash of a payload tree: any added, removed or
+# changed entry (including a retargeted symlink) changes it.
+payload_tree_sha256() {
+    local tree="$1"
+    (
+        cd "$tree"
+        {
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+            find . -type l -printf 'L %p -> %l\n' | LC_ALL=C sort
+            find . -type d -printf 'D %p\n' | LC_ALL=C sort
+        } | sha256sum | cut -d' ' -f1
+    )
+}
+
 fetch_verified() {
     url="$1" tarball="$2" expected="$3"
     if [ -f "$tarball" ]; then
@@ -63,23 +78,28 @@ fetch_verified() {
     fi
     if [ ! -f "$tarball" ]; then
         printf 'Downloading %s...\n' "$url"
-        curl -fSL --retry 3 --connect-timeout 15 -o "$tarball.part" "$url"
-        mv "$tarball.part" "$tarball"
-        actual="$(sha256sum "$tarball" | cut -d' ' -f1)"
-        if [ "$actual" != "$expected" ]; then
-            printf 'ERROR: Checksum mismatch for %s\nExpected: %s\nGot: %s\n' "$tarball" "$expected" "$actual" >&2
-            rm -f "$tarball"
+        # Private temp name: concurrent builds must not clobber each other's download.
+        part="$(mktemp "${tarball}.part.XXXXXX")"
+        if ! curl -fSL --retry 3 --connect-timeout 15 -o "$part" "$url"; then
+            rm -f "$part"
             exit 1
         fi
+        actual="$(sha256sum "$part" | cut -d' ' -f1)"
+        if [ "$actual" != "$expected" ]; then
+            printf 'ERROR: Checksum mismatch for %s\nExpected: %s\nGot: %s\n' "$url" "$expected" "$actual" >&2
+            rm -f "$part"
+            exit 1
+        fi
+        mv -f "$part" "$tarball"
     fi
 }
 
 if [ -x "$PKG_DIR/x/usr/bin/nano" ] && [ "${REBUILD:-0}" != "1" ]; then
     printf 'Using prebuilt nano payload in %s/x\n' "$PKG_DIR"
     is_static_elf "$PKG_DIR/x/usr/bin/nano"
-    actual_payload_sha256="$(sha256sum "$PKG_DIR/x/usr/bin/nano" | cut -d' ' -f1)"
+    actual_payload_sha256="$(payload_tree_sha256 "$PKG_DIR/x")"
     if [ "$actual_payload_sha256" != "$EXPECTED_PAYLOAD_SHA256" ]; then
-        printf 'ERROR: prebuilt payload %s/x/usr/bin/nano sha256 mismatch\nExpected: %s\nGot: %s\nRerun with REBUILD=1 to rebuild it from the pinned sources.\n' \
+        printf 'ERROR: prebuilt payload %s/x tree sha256 mismatch\nExpected: %s\nGot: %s\nRerun with REBUILD=1 to rebuild it from the pinned sources.\n' \
             "$PKG_DIR" "$EXPECTED_PAYLOAD_SHA256" "$actual_payload_sha256" >&2
         exit 1
     fi
@@ -142,9 +162,35 @@ if ! strip "$PKG_DIR/x/usr/bin/nano"; then
     printf 'ERROR: strip failed for nano payload\n' >&2
     exit 1
 fi
-
-# 4. Verify static ELF without dynamic INTERP
 is_static_elf "$PKG_DIR/x/usr/bin/nano"
+
+# 3b. Terminal database: ncurses resolves $TERM from /usr/share/terminfo and a
+#     minimal image has none, so the editor cannot start interactively.
+TERMINFO_ENTRIES="ansi dumb linux screen screen-256color tmux tmux-256color vt100 xterm xterm-256color"
+command -v tic >/dev/null 2>&1 || {
+    printf 'ERROR: tic (ncurses-bin) is required to build the terminfo database\n' >&2
+    exit 1
+}
+TERMINFO_STAGE="$BUILD_ROOT/terminfo-stage"
+rm -rf "$TERMINFO_STAGE"
+mkdir -p "$TERMINFO_STAGE"
+tic -x -o "$TERMINFO_STAGE" "$NCURSES_SRC/misc/terminfo.src" 2>/dev/null || true
+for entry in $TERMINFO_ENTRIES; do
+    src_entry="$(find "$TERMINFO_STAGE" -type f -name "$entry" | head -n1)"
+    [ -n "$src_entry" ] || { printf 'ERROR: terminfo entry %s not found\n' "$entry" >&2; exit 1; }
+    rel="${src_entry#"$TERMINFO_STAGE"/}"
+    mkdir -p "$PKG_DIR/x/usr/share/terminfo/$(dirname "$rel")"
+    cp "$src_entry" "$PKG_DIR/x/usr/share/terminfo/$rel"
+done
+
+# 4. A rebuild must match the pin too: a drifted toolchain or source must not
+#    silently ship different bytes behind a self-consistent .META/sha256.
+actual_payload_sha256="$(payload_tree_sha256 "$PKG_DIR/x")"
+if [ "$actual_payload_sha256" != "$EXPECTED_PAYLOAD_SHA256" ]; then
+    printf 'ERROR: rebuilt payload %s/x tree sha256 mismatch\nExpected: %s\nGot: %s\nUpdate EXPECTED_PAYLOAD_SHA256 only for a deliberate source or flags change.\n' \
+        "$PKG_DIR" "$EXPECTED_PAYLOAD_SHA256" "$actual_payload_sha256" >&2
+    exit 1
+fi
 
 # 5. Package
 "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR"
