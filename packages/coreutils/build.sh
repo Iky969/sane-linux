@@ -15,7 +15,7 @@ EXPECTED_SHA256="a480198559733e9b3da999e90543ac6f888a2caa544d8d664c5a1f17e528e21
 # Hash of the installed payload tree. The prebuilt branch must not package an
 # arbitrary blob: a stale or tampered tree would get a self-consistent
 # .META/sha256 and every downstream check would vouch for it.
-EXPECTED_PAYLOAD_SHA256="8bff9eb41342ec50faab561768534f58deffd26007394d539457845dcc80163e"
+EXPECTED_PAYLOAD_SHA256="98bfa517a72b348c8c2b786670c9ee4ea4d16de778d8aed3c6881ed1e0723760"
 
 mkdir -p "$OUT_DIR"
 # Later steps cd into the source tree: a relative output path would then land
@@ -23,6 +23,10 @@ mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 
 is_static_elf() {
+    [ -x "$1" ] || {
+        printf 'ERROR: payload program is not executable: %s\n' "$1" >&2
+        return 1
+    }
     command -v readelf >/dev/null 2>&1 || {
         printf 'ERROR: readelf is required for static ELF verification\n' >&2
         return 1
@@ -43,13 +47,18 @@ is_static_elf() {
     return 0
 }
 
-# Deterministic aggregate hash of a payload tree: sorted per-file sha256
-# digests, hashed once more. Any added, removed or changed file changes it.
+# Deterministic aggregate hash of a payload tree: a manifest of file digests,
+# symlink targets and directory entries, hashed once more. Any added, removed
+# or changed entry (including a retargeted symlink) changes it.
 payload_tree_sha256() {
     local tree="$1"
     (
         cd "$tree"
-        find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+        {
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+            find . -type l -printf 'L %p -> %l\n' | LC_ALL=C sort
+            find . -type d -printf 'D %p\n' | LC_ALL=C sort
+        } | sha256sum | cut -d' ' -f1
     )
 }
 
@@ -107,7 +116,7 @@ command -v musl-gcc >/dev/null 2>&1 || {
     printf 'ERROR: musl-gcc is required for the static musl build\n' >&2
     exit 1
 }
-CPPFLAGS="-idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu" \
+CPPFLAGS="${CPPFLAGS:+$CPPFLAGS }-idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu" \
     CC="musl-gcc -static" LDFLAGS="-static" ./configure \
     --prefix=/usr \
     --bindir=/usr/bin \
@@ -138,5 +147,14 @@ while IFS= read -r -d '' bin; do
     is_static_elf "$bin"
 done < <(find "$PKG_DIR/x/usr/bin" -type f -print0)
 
-# 6. Package
+# 6. The freshly built tree must match the pin too: REBUILD=1 must not silently
+# package a drifted toolchain or an unintended source/flags change.
+actual_payload_sha256="$(payload_tree_sha256 "$PKG_DIR/x")"
+if [ "$actual_payload_sha256" != "$EXPECTED_PAYLOAD_SHA256" ]; then
+    printf 'ERROR: rebuilt payload %s/x tree sha256 mismatch\nExpected: %s\nGot: %s\nUpdate EXPECTED_PAYLOAD_SHA256 only for a deliberate source or flags change.\n' \
+        "$PKG_DIR" "$EXPECTED_PAYLOAD_SHA256" "$actual_payload_sha256" >&2
+    exit 1
+fi
+
+# 7. Package
 "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR"
