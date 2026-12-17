@@ -16,6 +16,7 @@ and the written GPL source offer is in [`SOURCE-OFFER.md`](SOURCE-OFFER.md).
 | dash (POSIX shell payload) | 0.5.13.6 | BSD-3-Clause | <http://gondor.apana.org.au/~herbert/dash/files/dash-0.5.13.6.tar.gz>, bundled text in [`licenses/dash.txt`](licenses/dash.txt) |
 | bash (GNU shell payload) | 5.3 | GPL-3.0-or-later | <https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz>, bundled text in [`licenses/bash.txt`](licenses/bash.txt) |
 | coreutils (GNU core utilities payload) | 9.12 | GPL-3.0-or-later | <https://ftp.gnu.org/gnu/coreutils/coreutils-9.12.tar.xz>, bundled text in [`licenses/coreutils.txt`](licenses/coreutils.txt) |
+| man-pages (manual pages) | 6.20 | Mixed: LGPL-3.0-only WITH LGPL-3.0-linking-exception (project) plus per-page licenses (GPL-1.0-or-later, GPL-2.0-only, GPL-2.0-or-later, GPL-3.0-or-later, LGPL-3.0-or-later, BSD-2-Clause, BSD-3-Clause, BSD-4-Clause-UC, MIT, Linux-man-pages-copyleft) | <https://www.kernel.org/pub/linux/docs/man-pages/man-pages-6.20.tar.xz>, bundled texts in [`licenses/man-pages.txt`](licenses/man-pages.txt) |
 | wpa_supplicant | 2.10 | BSD-3-Clause (GPL-2.0 alternative) | <https://w1.fi/releases/wpa_supplicant-2.10.tar.gz> |
 | musl libc (headers and static objects) | 1.2.5 | MIT | <https://musl.libc.org/releases/musl-1.2.5.tar.gz> |
 | doas (OpenDoas) | 6.8.2 | ISC | <https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.gz> |

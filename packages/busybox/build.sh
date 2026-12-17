@@ -77,7 +77,7 @@ fi
 BIN_APPLETS=(
     ash cat chmod chown cp cut date dd df dirname dmesg du echo env expr
     false find grep gzip head hostname id kill ln login ls mkdir mknod more mount mountpoint mv cttyhack
-    od printf ps pwd readlink realpath rm rmdir sed seq sha256sum sh sleep sort stat stty awk mktemp
+    od printf ps pwd readlink realpath rm rmdir sed seq sha256sum sh sleep sort stat stty awk mktemp flock basename cmp comm
     sync tail tar tee touch tr true umount uname uniq wc wget whoami xargs
 )
 

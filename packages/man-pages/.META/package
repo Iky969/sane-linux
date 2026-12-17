@@ -1,0 +1,6 @@
+name=man-pages
+version=6.20
+release=1
+arch=all
+description=Linux man-pages: manual pages for syscalls, libc and tools
+base=false

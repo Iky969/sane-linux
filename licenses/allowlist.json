@@ -129,5 +129,12 @@
     "component": "GNU coreutils 9.12",
     "license": "GPL-3.0-or-later",
     "source_ref": "coreutils-9.12.tar.xz from ftp.gnu.org (license text in licenses/coreutils.txt)"
+  },
+  {
+    "path": "packages/man-pages/x/**",
+    "match": "glob",
+    "component": "man-pages 6.20",
+    "license": "Multiple: LGPL-3.0-only WITH LGPL-3.0-linking-exception (project) and per-page licenses (GPL, LGPL, BSD, MIT, Linux-man-pages-copyleft)",
+    "source_ref": "man-pages-6.20.tar.xz from kernel.org (all upstream license texts bundled in licenses/man-pages.txt)"
   }
 ]
