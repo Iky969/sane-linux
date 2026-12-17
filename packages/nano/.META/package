@@ -1,6 +1,6 @@
 name=nano
 version=9.3
-release=1
+release=2
 arch=x86_64
 description=Small and friendly text editor (static, bundled ncurses)
 dependencies=musl
