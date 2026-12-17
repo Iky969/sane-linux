@@ -1,0 +1,7 @@
+name=logrotate
+version=3.22.0
+release=1
+arch=x86_64
+description=Log rotation utility (static musl build, bundled popt)
+dependencies=musl
+base=false
