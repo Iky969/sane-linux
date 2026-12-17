@@ -1,0 +1,7 @@
+name=coreutils
+version=9.12
+release=1
+arch=x86_64
+description=GNU core utilities (static musl build)
+dependencies=musl
+base=false

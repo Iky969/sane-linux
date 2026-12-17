@@ -122,5 +122,12 @@
     "component": "bash 5.3",
     "license": "GPL-3.0-or-later",
     "source_ref": "bash-5.3.tar.gz from ftp.gnu.org (license text in licenses/bash.txt)"
+  },
+  {
+    "path": "packages/coreutils/x/usr/bin/*",
+    "match": "glob",
+    "component": "GNU coreutils 9.12",
+    "license": "GPL-3.0-or-later",
+    "source_ref": "coreutils-9.12.tar.xz from ftp.gnu.org (license text in licenses/coreutils.txt)"
   }
 ]
