@@ -116,6 +116,11 @@ command -v musl-gcc >/dev/null 2>&1 || {
     printf 'ERROR: musl-gcc is required for the static musl build\n' >&2
     exit 1
 }
+# coreutils' configure refuses to run as root unless this is set; root
+# builds are normal in CI containers and in this build host.
+if [ "$(id -u)" -eq 0 ]; then
+    export FORCE_UNSAFE_CONFIGURE=1
+fi
 CPPFLAGS="${CPPFLAGS:+$CPPFLAGS }-idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu" \
     CC="musl-gcc -static" LDFLAGS="-static" ./configure \
     --prefix=/usr \
