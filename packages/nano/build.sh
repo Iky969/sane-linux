@@ -174,7 +174,7 @@ command -v tic >/dev/null 2>&1 || {
 TERMINFO_STAGE="$BUILD_ROOT/terminfo-stage"
 rm -rf "$TERMINFO_STAGE"
 mkdir -p "$TERMINFO_STAGE"
-tic -x -o "$TERMINFO_STAGE" "$NCURSES_SRC/misc/terminfo.src" 2>/dev/null || true
+tic -x -o "$TERMINFO_STAGE" "$NCURSES_SRC/misc/terminfo.src"
 for entry in $TERMINFO_ENTRIES; do
     src_entry="$(find "$TERMINFO_STAGE" -type f -name "$entry" | head -n1)"
     [ -n "$src_entry" ] || { printf 'ERROR: terminfo entry %s not found\n' "$entry" >&2; exit 1; }
