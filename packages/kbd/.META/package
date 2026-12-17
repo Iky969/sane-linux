@@ -1,0 +1,7 @@
+name=kbd
+version=2.9.0
+release=1
+arch=x86_64
+description=Linux console tools (loadkeys, setfont, ...) (static musl build)
+dependencies=musl
+base=false
