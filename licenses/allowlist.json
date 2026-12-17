@@ -136,5 +136,11 @@
     "component": "man-pages 6.20",
     "license": "Multiple: LGPL-3.0-only WITH LGPL-3.0-linking-exception (project) and per-page licenses (GPL, LGPL, BSD, MIT, Linux-man-pages-copyleft)",
     "source_ref": "man-pages-6.20.tar.xz from kernel.org (all upstream license texts bundled in licenses/man-pages.txt)"
+  },
+  {
+    "path": "packages/nano/x/usr/bin/nano",
+    "component": "nano 9.3 (bundled ncurses 6.6)",
+    "license": "GPL-3.0-or-later (nano) + MIT-like (ncurses)",
+    "source_ref": "nano-9.3.tar.xz from nano-editor.org and ncurses-6.6.tar.gz from ftp.gnu.org (license texts in licenses/nano.txt and licenses/ncurses.txt)"
   }
 ]

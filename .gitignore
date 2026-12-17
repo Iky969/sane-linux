@@ -36,6 +36,7 @@ packages/*/x/usr/bin/curl
 packages/*/x/usr/bin/doas
 packages/*/x/usr/bin/dash
 packages/*/x/usr/bin/spm
+packages/*/x/usr/bin/nano
 packages/*/x/usr/bin/bash
 packages/coreutils/x/
 packages/man-pages/x/
