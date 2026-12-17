@@ -149,11 +149,5 @@
     "component": "kbd 2.9.0",
     "license": "GPL-2.0-or-later",
     "source_ref": "kbd-2.9.0.tar.xz from kernel.org (license text in licenses/kbd.txt)"
-  },
-  {
-    "path": "packages/logrotate/x/usr/sbin/logrotate",
-    "component": "logrotate 3.22.0 (bundled popt 1.19)",
-    "license": "GPL-2.0-or-later (logrotate) + MIT (popt)",
-    "source_ref": "logrotate-3.22.0.tar.xz from github.com/logrotate/logrotate and popt-1.19.tar.gz from ftp.osuosl.org (license texts in licenses/logrotate.txt and licenses/popt.txt)"
   }
 ]
