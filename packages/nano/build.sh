@@ -80,8 +80,12 @@ verify_payload() {
     }
     is_static_elf "$PKG_DIR/x/usr/bin/nano" || return 1
     # Nothing but the editor and its terminal database may be packaged.
-    unexpected="$(cd "$PKG_DIR/x" && find . -type f \
-        ! -path './usr/bin/nano' ! -path './usr/share/terminfo/*' -print)"
+    # Only the editor, its terminal database, and plain directories may ship:
+    # find -type f would silently ignore an extra symlink or socket.
+    unexpected="$(cd "$PKG_DIR/x" && {
+        find . -type f ! -path './usr/bin/nano' ! -path './usr/share/terminfo/*' -print
+        find . ! -type f ! -type d -print
+    })"
     if [ -n "$unexpected" ]; then
         printf 'ERROR: unexpected files in payload:\n%s\n' "$unexpected" >&2
         return 1
