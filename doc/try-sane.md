@@ -17,7 +17,7 @@ root ext4, bootloader Limine BIOS/UEFI.
 ## 2. Boot di QEMU
 
 ```sh
-qemu-system-x86_64 -M q35 -m 1024 -smp 2 -nographic -no-reboot \
+qemu-system-x86_64 -M q35 -m 1024 -smp 2 -nographic \
   -drive file=distro/sane.img,format=raw,if=virtio \
   -netdev user,id=n0 -device e1000,netdev=n0
 ```
@@ -59,7 +59,8 @@ spm remove nano
 
 `spm` memverifikasi checksum paket dari `.META` di dalam arsip; verifikasi
 tanda tangan index repo (minisign) belum tersedia di image - lihat
-`s3-repo-installer-plan.md`.
+`SECURITY.md` (checksum internal tidak mengautentikasi paket; tanda tangan
+masih ditunda).
 
 ## 6. Shutdown / reboot
 
