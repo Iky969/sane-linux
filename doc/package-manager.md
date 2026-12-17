@@ -392,16 +392,18 @@ spm install ./nano-9.3-2-x86_64.spm.tar.xz
 spm list                                  # what is installed
 spm info nano                             # metadata for one package
 spm query /usr/bin/nano                   # which package owns a path
-nano /etc/hostname
+nano --version                            # proves the installed package runs
 
 spm remove nano                           # uninstall (blocked if others depend on it)
 ```
+
+Versions in the examples are the ones published when this document was written; the signed index always lists the current ones. `fetch-repo.sh` is POSIX `sh`, while `publish-repo.sh` needs `bash`.
 
 `spm remove` refuses to remove a package that another installed package still depends on, and refuses to remove `base=true` packages without `--force`.
 
 ### 8.2 Online repository (companion, not part of `spm`)
 
-The S.A.N.E package repository is a plain HTTPS object store (currently `s3://spm-repo-sane`) holding immutable `packages/<name>-<version>-<release>-<arch>.spm.tar.xz` files plus a signed `index.json`. The companion scripts in this repository are:
+The S.A.N.E package repository is a plain object store (currently `s3://spm-repo-sane`, served over HTTPS) holding immutable `packages/<name>-<version>-<release>-<arch>.spm.tar.xz` files plus a signed `index.json`. The companion scripts in this repository are:
 
 ```sh
 # client: verify the signature first, then resolve, download and optional install
@@ -412,7 +414,7 @@ sh scripts/fetch-repo.sh --install nano     # resolve + download + spm install
 bash scripts/publish-repo.sh --s3 s3://spm-repo-sane
 ```
 
-Client order is fixed: download index + signature, verify the signature with the embedded public key, only then parse/validate the index, then download packages and check each SHA-256 against the signed index. The installer additionally refuses expired indexes and generations older than the last one it accepted. Without `minisign` the client refuses to run rather than proceeding unverified.
+Client order is fixed: download index + signature, verify the signature with the minisign public key shipped with the client (`scripts/repo/minisign.pub`), only then parse/validate the index, then download packages and check each SHA-256 against the signed index. The installer additionally refuses expired indexes and generations older than the last one it accepted. Without `minisign` the client refuses to run rather than proceeding unverified.
 
 ### 8.3 What `spm` does not do (yet)
 
