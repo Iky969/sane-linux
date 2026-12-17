@@ -25,6 +25,7 @@ PACKAGES=(
     curl
     doas
     wpa-supplicant
+    spm
 )
 
 printf '=== Building S.A.N.E Distro Packages ===\n'
