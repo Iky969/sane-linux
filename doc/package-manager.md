@@ -356,3 +356,69 @@ flowchart TD
 | **Mid-Install I/O or DB Failure** | Unified rollback journal snapshotting database state and replaced files. Restores both filesystem (regular files and symlinks via `find \( -type f -o -type l \)`) and database on any error. | Stage 5 & 6 (Rollback handler) |
 | **Supply-Chain Service Hijack** | Ban on executable hooks, restriction to single-line declarative `type:command` service definitions, regex verification, and keyword filtering. | Stage 4 (Staging verification) |
 | **Accidental System Destruction** | Strict bottom-up file removal with `rm -f -- "$path"`. Pruning of directories exclusively via `rmdir` on empty nodes. Zero `rm -rf` on rootfs paths. | Stage 1 (Removal) |
+
+---
+
+## 8. Model vs. Conventional Package Managers
+
+`spm` is deliberately a different shape from `apt`/`dpkg`, `pacman` or `apk`:
+
+| Aspect | `spm` (S.A.N.E) | `apt` + `dpkg` | `pacman` | `apk` |
+|---|---|---|---|---|
+| Database | flat files under `/var/lib/spm/` | dpkg status + apt lists | local/sync DBs | Berkeley DB / sqlite |
+| Repository client | out of core (companion `fetch-repo.sh`) | built in | built in | built in |
+| Trust anchor | minisign signature over one index + per-package SHA-256 | OpenPGP keyring over Release files | PGP keyring over package signatures | RSA keys over the index |
+| Shell hooks | forbidden (declarative ninit snippets only) | maintainer scripts | install scripts | install scripts |
+| Transaction | staged install + unified rollback journal | dpkg unpack/configure, no apt rollback | none | none |
+| Dependency solver | name-based closure (no SAT solver) | complex | complex | simple |
+| Offline install | first-class, no network needed | needs a local cache/mirror | needs a local cache | needs a local cache |
+
+Why this shape:
+- **Every byte is verified before it is written.** The package archive is self-describing (`.META/package`, `.META/files`, `.META/sha256`) and the installer's staging area enforces manifest parity and checksums before the commit phase touches the target.
+- **The rollback journal is part of the transaction.** A failed commit restores both the filesystem and the database records.
+- **Packages cannot execute code at install time.** Service integration is a declarative one-line ninit snippet, which keeps installs auditable.
+- **The core stays offline.** Distribution is a separate concern (see below), so `spm` works the same on an air-gapped appliance.
+
+### 8.1 Beginner quick start
+
+```sh
+# on a S.A.N.E system (as root)
+spm init                                  # once: create /var/lib/spm
+
+# install a package from a local archive (dependencies first)
+spm install ./musl-1.2.5-1-x86_64.spm.tar.xz
+spm install ./nano-9.3-2-x86_64.spm.tar.xz
+
+spm list                                  # what is installed
+spm info nano                             # metadata for one package
+spm query /usr/bin/nano                   # which package owns a path
+nano --version                            # proves the installed package runs
+
+spm remove nano                           # uninstall (blocked if others depend on it)
+```
+
+Versions in the examples are the ones published when this document was written; the signed index always lists the current ones. `fetch-repo.sh` is POSIX `sh`, while `publish-repo.sh` needs `bash`.
+
+`spm remove` refuses to remove a package that another installed package still depends on, and refuses to remove `base=true` packages without `--force`.
+
+### 8.2 Online repository (companion, not part of `spm`)
+
+The S.A.N.E package repository is a plain object store (currently `s3://spm-repo-sane`, served over HTTPS) holding immutable `packages/<name>-<version>-<release>-<arch>.spm.tar.xz` files plus a signed `index.json`. The companion scripts in this repository are:
+
+```sh
+# client: verify the signature first, then resolve, download and optional install
+sh scripts/fetch-repo.sh -d /tmp/pkgs nano
+sh scripts/fetch-repo.sh --install nano     # resolve + download + spm install
+
+# publisher (maintainers, needs the private signing key)
+bash scripts/publish-repo.sh --s3 s3://spm-repo-sane
+```
+
+Client order is fixed: download index + signature, verify the signature with the minisign public key shipped with the client (`scripts/repo/minisign.pub`), only then parse/validate the index, then download packages and check each SHA-256 against the signed index. The installer additionally refuses expired indexes and generations older than the last one it accepted. Without `minisign` the client refuses to run rather than proceeding unverified.
+
+### 8.3 What `spm` does not do (yet)
+
+- No repository client inside `spm` itself (`spm install <name>` from a repo is the companion script's job).
+- No post-install file integrity monitoring: recorded digests are verified at install time, not on later runs.
+- No SAT-grade dependency resolution, delta updates or multi-architecture support.
+- No PGP keyring: trust is a single minisign public key.
