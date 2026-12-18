@@ -94,5 +94,8 @@ SBIN_APPLETS=(
 for applet in "${SBIN_APPLETS[@]}"; do
     ln -sf /bin/busybox "$PKG_DIR/x/sbin/$applet"
 done
+# kbd's unicode_start/unicode_stop call /usr/bin/tty by absolute path.
+mkdir -p "$PKG_DIR/x/usr/bin"
+ln -sf /bin/busybox "$PKG_DIR/x/usr/bin/tty"
 
 "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR" --base

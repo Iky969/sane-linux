@@ -15,7 +15,7 @@ EXPECTED_SHA256="fb3197f17a99eb44d22a3a1a71f755f9622dd963e66acfdea1a45120951b02e
 # Hash of the installed payload tree. The prebuilt branch must not package an
 # arbitrary blob: a stale or tampered tree would get a self-consistent
 # .META/sha256 and every downstream check would vouch for it.
-EXPECTED_PAYLOAD_SHA256="ce504b8baad0dfc9d1ec797fc290785317e05cb71f85c8aae513af29f37d3889"
+EXPECTED_PAYLOAD_SHA256="800c38d74c6fc00d4911f86ba76dec4db0dd10dfd8330921801dd6db0327694e"
 
 mkdir -p "$OUT_DIR"
 # Later steps cd into the source tree: a relative output path would then land
@@ -47,17 +47,19 @@ is_static_elf() {
     return 0
 }
 
-# Deterministic aggregate hash of a payload tree: a manifest of file digests,
-# symlink targets and directory entries, hashed once more. Any added, removed
-# or changed entry (including a retargeted symlink) changes it.
+# Deterministic aggregate hash of a payload tree: a manifest of file modes,
+# file digests, symlink targets and directory entries, hashed once more. Any
+# added, removed or changed entry (including a retargeted symlink or a mode
+# change such as 0755 -> 0700) changes it.
 payload_tree_sha256() {
     local tree="$1"
     (
         cd "$tree"
         {
+            find . -type f -printf 'F %m %p\n' | LC_ALL=C sort
             find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
-            find . -type l -printf 'L %p -> %l\n' | LC_ALL=C sort
-            find . -type d -printf 'D %p\n' | LC_ALL=C sort
+            find . -type l -printf 'L %m %p -> %l\n' | LC_ALL=C sort
+            find . -type d -printf 'D %m %p\n' | LC_ALL=C sort
         } | sha256sum | cut -d' ' -f1
     )
 }
@@ -159,6 +161,11 @@ rm -rf "$PKG_DIR/x"
 make install DESTDIR="$PKG_DIR/x"
 # Manual pages are shipped by the man-pages package; keep only runtime data.
 rm -rf "$PKG_DIR/x/usr/share/man"
+# Normalize modes so the payload (and its hash) is independent of the build
+# umask: directories 0755, data files 0644, programs/scripts 0755.
+find "$PKG_DIR/x" -type d -exec chmod 0755 {} +
+find "$PKG_DIR/x" -type f ! -perm -u+x -exec chmod 0644 {} +
+find "$PKG_DIR/x" -type f -perm -u+x -exec chmod 0755 {} +
 
 # 5. Strip and verify every installed program is a static ELF without INTERP
 # (scripts are left untouched).
