@@ -15,7 +15,12 @@ EXPECTED_SHA256="fb3197f17a99eb44d22a3a1a71f755f9622dd963e66acfdea1a45120951b02e
 # Hash of the installed payload tree. The prebuilt branch must not package an
 # arbitrary blob: a stale or tampered tree would get a self-consistent
 # .META/sha256 and every downstream check would vouch for it.
-EXPECTED_PAYLOAD_SHA256="800c38d74c6fc00d4911f86ba76dec4db0dd10dfd8330921801dd6db0327694e"
+# Reference-environment pin (same policy agreed in PR #88): the payload contains
+# ELF output, so the hash is only valid with the reference toolchain
+# (Debian 13, gcc 14.2.0, musl 1.2.5, GNU ld 2.44). Another toolchain is
+# deterministic too but yields other bytes: attach the actual hash and your
+# toolchain versions to the PR and a maintainer updates the pin.
+EXPECTED_PAYLOAD_SHA256="83b3251702318d3fee4f20c3b3a4ef8a3fc1e5bd301e4963e1edab5aa1d97b95"
 
 mkdir -p "$OUT_DIR"
 # Later steps cd into the source tree: a relative output path would then land
@@ -159,8 +164,8 @@ make -j"$(nproc)" LDFLAGS="-all-static"
 # alongside them in /usr/bin.
 rm -rf "$PKG_DIR/x"
 make install DESTDIR="$PKG_DIR/x"
-# Manual pages are shipped by the man-pages package; keep only runtime data.
-rm -rf "$PKG_DIR/x/usr/share/man"
+# Keep the kbd manual pages: man-pages 6.20 does not ship loadkeys/setfont/
+# dumpkeys/showkey/kbd_mode, so dropping them would lose them entirely.
 # Normalize modes so the payload (and its hash) is independent of the build
 # umask: directories 0755, data files 0644, programs/scripts 0755.
 find "$PKG_DIR/x" -type d -exec chmod 0755 {} +

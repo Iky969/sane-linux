@@ -257,6 +257,11 @@ install_busybox() {
 	         insmod lsmod poweroff reboot route switch_root sysctl udhcpc; do
 		link_applet sbin "$a"
 	done
+	# kbd's unicode_start/unicode_stop call /usr/bin/tty by absolute path.
+	link_applet bin tty
+	mkdir -p "$ROOTFS/usr/bin"
+	[ -e "$ROOTFS/usr/bin/tty" ] || [ -L "$ROOTFS/usr/bin/tty" ] || \
+		ln -s /bin/busybox "$ROOTFS/usr/bin/tty"
 	# /bin/sh is required: ninit executes every service command through /bin/sh -c.
 	# The link targets the guest's /bin/busybox and may be dangling on the build
 	# host, so detect it with -L too and never recreate an existing link.
