@@ -257,6 +257,16 @@ install_busybox() {
 	         insmod lsmod poweroff reboot route switch_root sysctl udhcpc; do
 		link_applet sbin "$a"
 	done
+	# kbd's unicode_start/unicode_stop call /usr/bin/tty by absolute path.
+	# Both links come from the same applet guard so a busybox build without
+	# CONFIG_TTY ships neither.
+	link_applet bin tty
+	case " $APPLET_LIST " in
+		*" tty "*)
+			mkdir -p "$ROOTFS/usr/bin"
+			[ -e "$ROOTFS/usr/bin/tty" ] || [ -L "$ROOTFS/usr/bin/tty" ] || \
+				ln -s /bin/busybox "$ROOTFS/usr/bin/tty" ;;
+	esac
 	# /bin/sh is required: ninit executes every service command through /bin/sh -c.
 	# The link targets the guest's /bin/busybox and may be dangling on the build
 	# host, so detect it with -L too and never recreate an existing link.
