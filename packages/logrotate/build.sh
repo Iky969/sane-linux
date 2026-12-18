@@ -24,7 +24,7 @@ EXPECTED_POPT_SHA256="c25a4838fc8e4c1c8aacb8bd620edb3084a3d63bf8987fdad3ca2758c6
 # Hash of the installed payload tree. The prebuilt branch must not package an
 # arbitrary blob: a stale or tampered tree would get a self-consistent
 # .META/sha256 and every downstream check would vouch for it.
-EXPECTED_PAYLOAD_SHA256="344db78d01f61c14894f2532a9f98a1edcbd87d1ee6745f2c8dc833c61ae1210"
+EXPECTED_PAYLOAD_SHA256="dd9a50eca35c1bead30129ddf72ee32d51a89ff372143b096fdc5cac7e90a8ac"
 
 mkdir -p "$OUT_DIR"
 # Later steps cd into the source tree: a relative output path would then land
@@ -149,8 +149,13 @@ POPT_SRC="$BUILD_ROOT/popt-$POPT_VERSION"
 rm -rf "$POPT_SRC" "$POPT_PREFIX"
 tar -xzf "$POPT_TARBALL" -C "$BUILD_ROOT"
 cd "$POPT_SRC"
+# sysconfdir must not inherit the private prefix: popt compiles its default
+# config path into poptReadDefaultConfig(), so a prefix under the checkout
+# would embed that absolute path in the binary and make the payload pin
+# depend on where the repository is checked out.
 CC="musl-gcc" CFLAGS="-O2" ./configure \
     --prefix="$POPT_PREFIX" \
+    --sysconfdir=/etc \
     --disable-shared \
     --enable-static \
     --disable-nls
