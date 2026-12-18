@@ -40,6 +40,7 @@ packages/*/x/usr/bin/nano
 packages/*/x/usr/bin/bash
 packages/coreutils/x/
 packages/man-pages/x/
+packages/logrotate/x/
 packages/*/x/usr/bin/limine
 packages/*/x/usr/bin/openssl
 packages/*/x/usr/bin/ocspcheck

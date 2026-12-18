@@ -142,5 +142,11 @@
     "component": "nano 9.3 (bundled ncurses 6.6)",
     "license": "GPL-3.0-or-later (nano) + MIT-like (ncurses)",
     "source_ref": "nano-9.3.tar.xz from nano-editor.org and ncurses-6.6.tar.gz from ftp.gnu.org (license texts in licenses/nano.txt and licenses/ncurses.txt)"
+  },
+  {
+    "path": "packages/logrotate/x/usr/sbin/logrotate",
+    "component": "logrotate 3.22.0 (bundled popt 1.19)",
+    "license": "GPL-2.0-or-later (logrotate) + MIT (popt)",
+    "source_ref": "logrotate-3.22.0.tar.xz from github.com/logrotate/logrotate and popt-1.19.tar.gz from ftp.osuosl.org (license texts in licenses/logrotate.txt and licenses/popt.txt)"
   }
 ]
