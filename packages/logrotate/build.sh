@@ -24,6 +24,11 @@ EXPECTED_POPT_SHA256="c25a4838fc8e4c1c8aacb8bd620edb3084a3d63bf8987fdad3ca2758c6
 # Hash of the installed payload tree. The prebuilt branch must not package an
 # arbitrary blob: a stale or tampered tree would get a self-consistent
 # .META/sha256 and every downstream check would vouch for it.
+# Reference-environment pin (same policy agreed in PR #88): the payload contains
+# ELF output, so the hash is only valid with the reference toolchain
+# (Debian 13, gcc 14.2.0, musl 1.2.5, GNU ld 2.44). Another toolchain is
+# deterministic too but yields other bytes: attach the actual hash and your
+# toolchain versions to the PR and a maintainer updates the pin.
 EXPECTED_PAYLOAD_SHA256="dd9a50eca35c1bead30129ddf72ee32d51a89ff372143b096fdc5cac7e90a8ac"
 
 mkdir -p "$OUT_DIR"
@@ -178,8 +183,9 @@ CPPFLAGS="-I$POPT_PREFIX/include" \
     --without-acl
 make -j"$(nproc)"
 # glibc's strerror(EOPNOTSUPP) is "Operation not supported", musl's is
-# "Not supported". Align that single message assertion so the rest of
-# test-0112 (no hang on a FIFO, FIFO preserved) still runs on this musl build.
+# "Not supported". Only that exact wording is aligned so the rest of test-0112
+# (no hang on a FIFO, FIFO preserved) still runs on musl. The test keeps
+# asserting an error message - this is not a relaxation to accept success.
 sed -i 's/Operation not supported/Not supported/' test/test-0112.sh
 make check
 
