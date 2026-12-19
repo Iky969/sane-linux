@@ -29,7 +29,7 @@ EXPECTED_NCURSES_SHA256="355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e200
 # PR #88): Debian 13, gcc 14.2.0, musl 1.2.5, GNU ld 2.44. Another toolchain is
 # deterministic too but yields other bytes: attach the actual hash and the
 # toolchain versions to the PR and a maintainer updates the pin.
-EXPECTED_PAYLOAD_SHA256="3f3f8837acee3c054ed1317fe8752ae55fbc8f56d7ad9a997bc7a68194850da7"
+EXPECTED_PAYLOAD_SHA256="82c653170d4341da9706eaf2a01d5e578bce95c487ca5e778a557d6ebf60c6a6"
 
 mkdir -p "$OUT_DIR"
 # Later steps cd into the source tree: a relative output path would then land
@@ -162,10 +162,19 @@ fetch_verified "$NCURSES_URL" "$NCURSES_TARBALL" "$EXPECTED_NCURSES_SHA256"
 fetch_verified "$URL" "$TARBALL" "$EXPECTED_SHA256"
 
 # 1. Static ncurses (wide-char) into a private prefix
-NCURSES_SRC="$BUILD_ROOT/ncurses-$NCURSES_VERSION"
-NCURSES_PREFIX="$BUILD_ROOT/ncurses-install"
+# Package-specific ncurses build dirs: nano's recipe uses the same source
+# name and the two would delete each other's inputs when built concurrently.
+NCURSES_SRC="$BUILD_ROOT/ncurses-procps-$NCURSES_VERSION"
+NCURSES_PREFIX="$BUILD_ROOT/ncurses-procps-install"
 rm -rf "$NCURSES_SRC" "$NCURSES_PREFIX"
-tar -xzf "$NCURSES_TARBALL" -C "$BUILD_ROOT"
+# Extract into a private directory first: the tarball's own top-level name is
+# shared with nano's build and concurrent runs must not merge into it.
+NCURSES_UNPACK="$BUILD_ROOT/ncurses-procps-unpack"
+rm -rf "$NCURSES_UNPACK"
+mkdir -p "$NCURSES_UNPACK"
+tar -xzf "$NCURSES_TARBALL" -C "$NCURSES_UNPACK"
+mv "$NCURSES_UNPACK/ncurses-$NCURSES_VERSION" "$NCURSES_SRC"
+rmdir "$NCURSES_UNPACK" 2>/dev/null || rm -rf "$NCURSES_UNPACK"
 cd "$NCURSES_SRC"
 CC="musl-gcc -static" ./configure \
     --prefix="$NCURSES_PREFIX" \
@@ -176,7 +185,8 @@ CC="musl-gcc -static" ./configure \
     --disable-stripping \
     --without-manpages \
     --with-default-terminfo-dir=/usr/share/terminfo \
-    --with-terminfo-dirs=/usr/share/terminfo
+    --with-terminfo-dirs=/usr/share/terminfo \
+    --with-fallbacks="dumb,linux,xterm,xterm-256color,screen,vt100,tmux"
 make -j"$(nproc)"
 # Skip the full install: it writes the terminfo database to the host prefix.
 make install.libs install.includes
@@ -217,11 +227,12 @@ make -j"$(nproc)" LDFLAGS="-all-static -L$NCURSES_PREFIX/lib"
 
 # 3. Install the subset into $PKG_DIR/x. BusyBox applets stay in /bin: procps
 # tools are added alongside them in /usr/bin.
-# Runtime note: top is a curses program, so interactive use needs a terminfo
-# entry for $TERM under /usr/share/terminfo (or $TERMINFO_DIRS). The database is
-# deliberately not bundled here: nano already owns the common entries and SPM
-# rejects shared-file ownership, so a shared terminfo package is the right
-# owner. Batch mode (top -b) works without terminfo.
+# Runtime note: top is a curses program and upstream calls
+# setupterm("dumb", ...) even in batch mode, so it needs a terminfo entry for
+# both modes. The common entries are compiled into this ncurses as built-in
+# fallbacks (--with-fallbacks above) instead of bundling the database: nano
+# already owns the common files and SPM rejects shared-file ownership, so a
+# shared terminfo package is the right long-term owner.
 rm -rf "$PKG_DIR/x"
 mkdir -p "$PKG_DIR/x/usr/bin"
 for bin in $PROGRAMS; do
