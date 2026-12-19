@@ -164,6 +164,12 @@
     "source_ref": "procps-ng-4.0.8.tar.xz from sourceforge.net/projects/procps-ng and ncurses-6.6.tar.gz from ftp.gnu.org (GPL-2.0 text in licenses/procps-ng.txt, LGPL-2.0 text in licenses/LGPL-2.0.txt, ncurses text in licenses/ncurses.txt)"
   },
   {
+    "path": "packages/less/x/usr/bin/less",
+    "component": "less 710 (bundled ncurses 6.6)",
+    "license": "Less License (BSD-style) + MIT-like (ncurses)",
+    "source_ref": "less-710.tar.gz from greenwoodsoftware.com and ncurses-6.6.tar.gz from ftp.gnu.org (license texts in licenses/less.txt and licenses/ncurses.txt)"
+  },
+  {
     "path": "packages/util-linux/x/usr/bin/*",
     "match": "glob",
     "component": "util-linux 2.42.4",
