@@ -19,7 +19,9 @@ BUILD_ROOT="$REPO_ROOT/distro/build"
 PROCPS_VERSION=4.0.8
 NCURSES_VERSION=6.6
 TARBALL="$CACHE_DIR/procps-ng-$PROCPS_VERSION.tar.xz"
-NCURSES_TARBALL="$CACHE_DIR/ncurses-$NCURSES_VERSION.tar.gz"
+# Package-specific cache name: nano's recipe may repair/replace the shared
+# ncurses download while this build reads it.
+NCURSES_TARBALL="$CACHE_DIR/ncurses-procps-$NCURSES_VERSION.tar.gz"
 URL="https://sourceforge.net/projects/procps-ng/files/Production/procps-ng-$PROCPS_VERSION.tar.xz/download"
 NCURSES_URL="https://ftp.gnu.org/gnu/ncurses/ncurses-$NCURSES_VERSION.tar.gz"
 EXPECTED_SHA256="a809a371a568a35d7d827ab585061e0cea344b2967c3af864cfd3d3ba3c2d0b3"
@@ -86,6 +88,7 @@ program_path() {
 }
 
 verify_payload() {
+    local tree="${1:-$PKG_DIR/x}"
     local f base bin
     # Only the four documented programs may ship, at their documented paths.
     while IFS= read -r -d '' f; do
@@ -105,16 +108,16 @@ verify_payload() {
                 return 1
                 ;;
         esac
-    done < <(cd "$PKG_DIR/x" && find . -type f -print0)
-    if [ -n "$(cd "$PKG_DIR/x" && find . ! -type f ! -type d -print)" ]; then
+    done < <(cd "$tree" && find . -type f -print0)
+    if [ -n "$(cd "$tree" && find . ! -type f ! -type d -print)" ]; then
         printf 'ERROR: unexpected non-file entries in payload\n' >&2
         return 1
     fi
     for bin in $PROGRAMS; do
-        is_static_elf "$PKG_DIR/x/usr/bin/$bin" || return 1
+        is_static_elf "$tree/usr/bin/$bin" || return 1
     done
     local actual
-    actual="$(payload_tree_sha256 "$PKG_DIR/x")"
+    actual="$(payload_tree_sha256 "$tree")"
     if [ "$actual" != "$EXPECTED_PAYLOAD_SHA256" ]; then
         printf 'ERROR: payload %s/x tree sha256 mismatch\nExpected: %s\nGot: %s\n' \
             "$PKG_DIR" "$EXPECTED_PAYLOAD_SHA256" "$actual" >&2
@@ -153,10 +156,26 @@ have_payload=1
 for bin in $PROGRAMS; do
     [ -f "$PKG_DIR/x/usr/bin/$bin" ] || have_payload=0
 done
+# Verify and package the SAME tree: an overlapping build could otherwise
+# replace $PKG_DIR/x between the pin check and the packager's reads.
+package_payload() {
+    local snap
+    snap="$(mktemp -d)"
+    cp -a "$PKG_DIR/x" "$snap/x"
+    cp -a "$PKG_DIR/.META" "$snap/.META"
+    if ! verify_payload "$snap/x"; then
+        rm -rf "$snap"
+        return 1
+    fi
+    "$REPO_ROOT/scripts/build-package.sh" --source "$snap" --output "$OUT_DIR"
+    rc=$?
+    rm -rf "$snap"
+    return $rc
+}
+
 if [ "$have_payload" = 1 ] && [ "${REBUILD:-0}" != "1" ]; then
     printf 'Using prebuilt procps-ng payload in %s/x\n' "$PKG_DIR"
-    verify_payload || { printf 'Rerun with REBUILD=1 to rebuild from the pinned sources.\n' >&2; exit 1; }
-    "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR"
+    package_payload || { printf 'Rerun with REBUILD=1 to rebuild from the pinned sources.\n' >&2; exit 1; }
     exit 0
 fi
 
@@ -261,8 +280,6 @@ find "$PKG_DIR/x" -type f ! -perm -u+x -exec chmod 0644 {} +
 find "$PKG_DIR/x" -type f -perm -u+x -exec chmod 0755 {} +
 
 # 4. A rebuild must match the pin too: a drifted toolchain or an unintended
-#    source/flags change must not silently ship different bytes.
-verify_payload || exit 1
-
-# 5. Package
-"$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR"
+#    source/flags change must not silently ship different bytes. Packaging
+#    runs on the same verified snapshot.
+package_payload || exit 1
