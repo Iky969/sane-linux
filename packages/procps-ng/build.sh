@@ -29,7 +29,7 @@ EXPECTED_NCURSES_SHA256="355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e200
 # PR #88): Debian 13, gcc 14.2.0, musl 1.2.5, GNU ld 2.44. Another toolchain is
 # deterministic too but yields other bytes: attach the actual hash and the
 # toolchain versions to the PR and a maintainer updates the pin.
-EXPECTED_PAYLOAD_SHA256="82c653170d4341da9706eaf2a01d5e578bce95c487ca5e778a557d6ebf60c6a6"
+EXPECTED_PAYLOAD_SHA256="804c83717dd56f906eec5088a060c9878942e062cc6c0fa064910bd14ce8d2bf"
 
 mkdir -p "$OUT_DIR"
 # Later steps cd into the source tree: a relative output path would then land
@@ -90,6 +90,9 @@ verify_payload() {
     # Only the four documented programs may ship, at their documented paths.
     while IFS= read -r -d '' f; do
         base="${f##*/}"
+        case "$f" in
+            ./usr/share/man/man1/*.1|./usr/share/man/man8/*.8) continue ;;
+        esac
         case " $PROGRAMS " in
             *" $base "*)
                 if [ "$f" != "./usr/bin/$base" ]; then
@@ -244,6 +247,15 @@ for bin in $PROGRAMS; do
         exit 1
     fi
 done
+# Manual pages for the shipped programs: man-pages 6.20 does not provide
+# ps/top/free/vmstat, so dropping them would lose them entirely.
+mkdir -p "$PKG_DIR/x/usr/share/man/man1" "$PKG_DIR/x/usr/share/man/man8"
+for page in ps.1 top.1 free.1; do
+    [ -f "$SRC_DIR/man/$page" ] || { printf 'ERROR: man page missing: %s\n' "$page" >&2; exit 1; }
+    install -m 0644 "$SRC_DIR/man/$page" "$PKG_DIR/x/usr/share/man/man1/$page"
+done
+[ -f "$SRC_DIR/man/vmstat.8" ] || { printf 'ERROR: man page missing: vmstat.8\n' >&2; exit 1; }
+install -m 0644 "$SRC_DIR/man/vmstat.8" "$PKG_DIR/x/usr/share/man/man8/vmstat.8"
 find "$PKG_DIR/x" -type d -exec chmod 0755 {} +
 find "$PKG_DIR/x" -type f ! -perm -u+x -exec chmod 0644 {} +
 find "$PKG_DIR/x" -type f -perm -u+x -exec chmod 0755 {} +
