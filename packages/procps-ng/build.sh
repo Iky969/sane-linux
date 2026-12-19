@@ -217,6 +217,11 @@ make -j"$(nproc)" LDFLAGS="-all-static -L$NCURSES_PREFIX/lib"
 
 # 3. Install the subset into $PKG_DIR/x. BusyBox applets stay in /bin: procps
 # tools are added alongside them in /usr/bin.
+# Runtime note: top is a curses program, so interactive use needs a terminfo
+# entry for $TERM under /usr/share/terminfo (or $TERMINFO_DIRS). The database is
+# deliberately not bundled here: nano already owns the common entries and SPM
+# rejects shared-file ownership, so a shared terminfo package is the right
+# owner. Batch mode (top -b) works without terminfo.
 rm -rf "$PKG_DIR/x"
 mkdir -p "$PKG_DIR/x/usr/bin"
 for bin in $PROGRAMS; do
