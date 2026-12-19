@@ -1,0 +1,7 @@
+name=less
+version=710
+release=1
+arch=x86_64
+description=GNU less pager (static musl build, bundled ncurses)
+dependencies=musl
+base=false
