@@ -15,7 +15,7 @@ URL="https://cdn.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-$UTIL_LI
 EXPECTED_SHA256="fbd62a100ab7bb8746ba0661255c3c48185b1e9021507c624da01fbc696330ec"
 # Reference-environment pin (same policy agreed in PR #88): ELF output depends
 # on the toolchain (Debian 13, gcc 14.2.0, musl 1.2.5, GNU ld 2.44).
-EXPECTED_PAYLOAD_SHA256="ff3c62649a113847e13c916a9f15504136888c91780cf33749ad49d2511d4e8a"
+EXPECTED_PAYLOAD_SHA256="eb9d0ae401e0200a66f23f8c326a1e8b47077748f2e4f6963ff3930ddba65abf"
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
@@ -112,8 +112,11 @@ command -v musl-gcc >/dev/null 2>&1 || {
     exit 1
 }
 # musl-gcc hides the kernel headers: -idirafter keeps musl libc headers first.
+# Reproducible flags: the build path must not leak into the binaries, otherwise
+# the same source built in another worktree yields another hash.
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 CPPFLAGS="${CPPFLAGS:+$CPPFLAGS }-idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu" \
-CFLAGS="-O2 -frandom-seed=util-linux" \
+CFLAGS="-O2 -frandom-seed=util-linux -ffile-prefix-map=$SRC_DIR=/util-linux" \
 CC="musl-gcc -static" LDFLAGS="-static" ./configure \
     --prefix=/usr \
     --bindir=/usr/bin \
@@ -132,7 +135,8 @@ CC="musl-gcc -static" LDFLAGS="-static" ./configure \
     --enable-agetty \
     --without-python \
     --without-systemd \
-    --without-udev
+    --without-udev \
+    --without-tinfo
 # libtool treats a plain -static as "prefer static libraries" and still links
 # dynamically: -all-static is the mode that passes -static to the compiler.
 make -j"$(nproc)" LDFLAGS="-all-static"

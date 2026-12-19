@@ -161,6 +161,6 @@
     "match": "glob",
     "component": "util-linux 2.42.4",
     "license": "GPL-2.0-or-later (programs) + LGPL-2.1-or-later (libblkid/libmount/libsmartcols)",
-    "source_ref": "util-linux-2.42.4.tar.xz from cdn.kernel.org (license text in licenses/util-linux.txt)"
+    "source_ref": "util-linux-2.42.4.tar.xz from cdn.kernel.org (GPL-2.0 text in licenses/util-linux.txt, LGPL-2.1 text in licenses/LGPL-2.1.txt)"
   }
 ]
