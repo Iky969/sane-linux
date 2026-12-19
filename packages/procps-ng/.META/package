@@ -1,0 +1,7 @@
+name=procps-ng
+version=4.0.8
+release=1
+arch=x86_64
+description=Process utilities (ps, top, free, vmstat)
+dependencies=musl
+base=false

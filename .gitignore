@@ -41,6 +41,7 @@ packages/*/x/usr/bin/bash
 packages/coreutils/x/
 packages/man-pages/x/
 packages/kbd/x/
+packages/procps-ng/x/
 packages/util-linux/x/
 packages/logrotate/x/
 packages/*/x/usr/bin/limine
