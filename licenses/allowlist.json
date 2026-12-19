@@ -162,5 +162,12 @@
     "component": "procps-ng 4.0.8 (bundled ncurses 6.6)",
     "license": "GPL-2.0-or-later (programs) + LGPL-2.0 (libproc) + MIT-like (ncurses)",
     "source_ref": "procps-ng-4.0.8.tar.xz from sourceforge.net/projects/procps-ng and ncurses-6.6.tar.gz from ftp.gnu.org (GPL-2.0 text in licenses/procps-ng.txt, LGPL-2.0 text in licenses/LGPL-2.0.txt, ncurses text in licenses/ncurses.txt)"
+  },
+  {
+    "path": "packages/util-linux/x/usr/bin/*",
+    "match": "glob",
+    "component": "util-linux 2.42.4",
+    "license": "GPL-2.0-or-later (programs) + LGPL-2.1-or-later (libblkid/libmount/libsmartcols)",
+    "source_ref": "util-linux-2.42.4.tar.xz from cdn.kernel.org (GPL-2.0 text in licenses/util-linux.txt, LGPL-2.1 text in licenses/LGPL-2.1.txt)"
   }
 ]
