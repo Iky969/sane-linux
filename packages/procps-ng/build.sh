@@ -94,7 +94,7 @@ verify_payload() {
     while IFS= read -r -d '' f; do
         base="${f##*/}"
         case "$f" in
-            ./usr/share/man/man1/*.1|./usr/share/man/man8/*.8) continue ;;
+            ./usr/share/man/man1/ps.1|./usr/share/man/man1/top.1|./usr/share/man/man1/free.1|./usr/share/man/man8/vmstat.8) continue ;;
         esac
         case " $PROGRAMS " in
             *" $base "*)
@@ -126,7 +126,7 @@ verify_payload() {
 }
 
 fetch_verified() {
-    url="$1" tarball="$2" expected="$3"
+    local url="$1" tarball="$2" expected="$3" actual part
     if [ -f "$tarball" ]; then
         actual="$(sha256sum "$tarball" | cut -d' ' -f1)"
         if [ "$actual" != "$expected" ]; then
@@ -159,16 +159,17 @@ done
 # Verify and package the SAME tree: an overlapping build could otherwise
 # replace $PKG_DIR/x between the pin check and the packager's reads.
 package_payload() {
-    local snap
+    local snap rc=0
     snap="$(mktemp -d)"
-    cp -a "$PKG_DIR/x" "$snap/x"
-    cp -a "$PKG_DIR/.META" "$snap/.META"
+    if ! cp -a "$PKG_DIR/x" "$snap/x" || ! cp -a "$PKG_DIR/.META" "$snap/.META"; then
+        rm -rf "$snap"
+        return 1
+    fi
     if ! verify_payload "$snap/x"; then
         rm -rf "$snap"
         return 1
     fi
-    "$REPO_ROOT/scripts/build-package.sh" --source "$snap" --output "$OUT_DIR"
-    rc=$?
+    "$REPO_ROOT/scripts/build-package.sh" --source "$snap" --output "$OUT_DIR" || rc=$?
     rm -rf "$snap"
     return $rc
 }
@@ -180,6 +181,10 @@ if [ "$have_payload" = 1 ] && [ "${REBUILD:-0}" != "1" ]; then
 fi
 
 mkdir -p "$CACHE_DIR" "$BUILD_ROOT"
+command -v musl-gcc >/dev/null 2>&1 || {
+    printf 'ERROR: musl-gcc is required for the static musl build\n' >&2
+    exit 1
+}
 fetch_verified "$NCURSES_URL" "$NCURSES_TARBALL" "$EXPECTED_NCURSES_SHA256"
 fetch_verified "$URL" "$TARBALL" "$EXPECTED_SHA256"
 
@@ -219,10 +224,6 @@ rm -rf "$SRC_DIR"
 tar -xJf "$TARBALL" -C "$BUILD_ROOT"
 cd "$SRC_DIR"
 
-command -v musl-gcc >/dev/null 2>&1 || {
-    printf 'ERROR: musl-gcc is required for the static musl build\n' >&2
-    exit 1
-}
 # musl-gcc hides the kernel headers: -idirafter keeps musl libc headers first.
 # -ffile-prefix-map keeps the build path out of the binaries so the payload is
 # reproducible from another worktree.
