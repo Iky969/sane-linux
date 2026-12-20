@@ -210,8 +210,9 @@ mkdir -p "$DL_DIR"
 # Chosen mirror first, then the others: retried only when the download fails
 # (a SHA-256 mismatch below is a hard error).
 download_package() {
-    # $MIRRORS already starts with the chosen mirror and keeps the order.
-    for mirror in $MIRRORS; do
+    # The mirror that just verified the index goes first, then the rest.
+    for mirror in $REPO_URL $MIRRORS; do
+        [ "$mirror" = "$REPO_URL" ] && [ "$mirror" != "${MIRRORS%% *}" ] && continue
         if fetch "$mirror/$1" "$2"; then
             return 0
         fi
