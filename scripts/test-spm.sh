@@ -710,6 +710,16 @@ test_recover_idempotent() {
         return
     fi
 
+    # A stale lock file left by a killed process must not block recovery
+    # (flock is released by the kernel when the holder dies).
+    : > "$root/var/lib/spm/spm.lock"
+    rc=0
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 4e" "recover failed with a stale lock file (rc=$rc)"
+        return
+    fi
+
     rc=0
     "$SPM_BIN" recover extra-arg --root "$root" >/dev/null 2>&1 || rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -717,6 +727,81 @@ test_recover_idempotent() {
         return
     fi
     test_pass "Scenario 4e: recover is idempotent and rejects extra arguments"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4f: pending (uncommitted) journal is rolled back by recover
+# -----------------------------------------------------------------------------
+test_recover_pending_journal() {
+    local tdir="$TEST_TMP/scenario4f"
+    local root="$tdir/root"
+    local ver_file="$root/var/lib/spm/installed/kill-target/version"
+    mkdir -p "$root"
+
+    local pkg_v1="$tdir/kill-target-1.0.0-1-x86_64.spm.tar.xz"
+    local pkg_v2="$tdir/kill-target-2.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg_v1" "kill-target" "1.0.0" "false" "kill test v1" \
+        "usr/bin/kill-target:tool v1" "usr/share/kill-target/v1:payload v1"
+    python_pkg_helper create_valid "$pkg_v2" "kill-target" "2.0.0" "false" "kill test v2" \
+        "usr/bin/kill-target:tool v2" "usr/share/kill-target/v2:payload v2"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    if ! "$SPM_BIN" install "$pkg_v1" --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "v1 install failed"
+        return
+    fi
+
+    # Crash after the new files are renamed in, before the DB switch.
+    SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+
+    if ! grep -qx "1.0.0-1" "$ver_file"; then
+        test_fail "Scenario 4f" "DB advanced past the file phase (must lag, never lead)"
+        return
+    fi
+
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "recover failed after post-files crash"
+        return
+    fi
+    if ! grep -qx "1.0.0-1" "$ver_file" ||
+       [ "$(cat "$root/usr/bin/kill-target")" != "tool v1" ] ||
+       [ -e "$root/usr/share/kill-target/v2" ]; then
+        test_fail "Scenario 4f" "recover did not restore a complete v1 after post-files crash"
+        return
+    fi
+    if ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "journal left behind after successful recovery"
+        return
+    fi
+
+    # Second crash point: DB already switched to v2, sentinel not written.
+    SPM_TEST_CRASH_AT=post-db SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+    if ! grep -qx "2.0.0-1" "$ver_file"; then
+        test_fail "Scenario 4f" "post-db crash did not leave the DB at v2"
+        return
+    fi
+
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "recover failed after post-db crash"
+        return
+    fi
+    if ! grep -qx "1.0.0-1" "$ver_file" ||
+       [ "$(cat "$root/usr/bin/kill-target")" != "tool v1" ] ||
+       [ -e "$root/usr/share/kill-target/v2" ]; then
+        test_fail "Scenario 4f" "recover did not roll back an uncommitted post-db journal to v1"
+        return
+    fi
+
+    # Idempotent second run.
+    local out
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)"
+    if ! printf '%s' "$out" | grep -q "nothing to recover"; then
+        test_fail "Scenario 4f" "second recover is not a no-op: $out"
+        return
+    fi
+    test_pass "Scenario 4f: pending journal (post-files and post-db) rolled back to a complete v1, idempotent"
 }
 
 # -----------------------------------------------------------------------------
@@ -4419,6 +4504,7 @@ main() {
     test_pending_transaction_warning
     test_recover_partial_failure
     test_recover_idempotent
+    test_recover_pending_journal
     test_base_package_file_claim
     test_bottom_up_removal
     test_rollback_verification

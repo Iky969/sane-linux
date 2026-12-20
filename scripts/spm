@@ -400,6 +400,14 @@ validate_pkg_name() {
 }
 
 # Recover leftover journals from interrupted power cuts or crashes
+# Deterministic crash point for tests (no effect unless SPM_TEST_CRASH_AT is
+# set): lets the suite kill a transaction exactly at a phase boundary.
+spm_test_crash() {
+    [ "${SPM_TEST_CRASH_AT:-}" = "$1" ] || return 0
+    [ "${SPM_TEST_CRASH_MODE:-exit}" = kill ] && kill -KILL $$
+    exit 137
+}
+
 warn_pending_transactions() {
     local d pending=0
     for d in "$STAGING_BASE"/tx-*; do
@@ -1785,6 +1793,8 @@ cmd_install() {
     fi
 
     log "Step 6/6: Committing metadata to database..."
+    spm_test_crash post-files
+
     local pkg_installed_dir="$INSTALLED_DIR/$pkg_name"
     mkdir -p "$pkg_installed_dir" || rollback_transaction
 
@@ -1888,6 +1898,8 @@ cmd_install() {
     # Two-phase commit sentinel: atomically rename .journal -> .committed BEFORE rm -rf
     # so SIGKILL during cleanup never causes recovery to roll back a committed package.
     IN_TRANSACTION=false
+    spm_test_crash post-db
+
     mv -fT "$ROLLBACK_JOURNAL" "$STAGING_DIR/.committed" || true
     rm -rf "$STAGING_DIR"
     CURRENT_STAGING_DIR=""
