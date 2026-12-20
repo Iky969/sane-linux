@@ -1015,7 +1015,14 @@ test_remove_crash_matrix() {
     # 4) Crash while the journal snapshot is still being prepared (not active).
     crash_remove remove-prep
     intact || { test_fail "Scenario 4i" "prep crash touched DB or files"; return; }
-    no_tx || true  # a prep leftover is cleaned by the next recovery
+    if ! ls -d "$root"/var/lib/spm/staging/tx-*/.journal.prep >/dev/null 2>&1; then
+        test_fail "Scenario 4i" "remove-prep crash left no .journal.prep (hook did not fire)"
+        return
+    fi
+    if ls -d "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4i" "the journal was already active at the prep crash"
+        return
+    fi
     "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "recover failed after prep crash"; return; }
     no_tx || { test_fail "Scenario 4i" "prep leftover was not cleaned"; return; }
 

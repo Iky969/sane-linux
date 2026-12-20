@@ -2026,20 +2026,27 @@ install_package() {
 }
 
 # Subcommand: remove
+# Move a file into the transaction trash. backup/ must only ever receive a
+# COMPLETE file: mv across filesystems copies directly to its destination and
+# an interruption would publish a partial backup that recovery would treat as
+# complete. So the final path is only ever reached by rename(2): same device
+# renames straight into place; a cross-device target is copied to a temp name
+# outside backup/, published by rename, and only then is the source unlinked.
 move_to_trash() {
-    local dst="$1" trash="$2" tdir ddir
-    mv -fT "$dst" "$trash" 2>/dev/null && return 0
+    local dst="$1" trash="$2" tdir ddir tmp
     tdir="$(dirname "$trash")"
     ddir="$(dirname "$dst")"
     mkdir -p "$tdir" || return 1
-    # Only fall back to copy+unlink when the target really is another device.
-    if [ "$(stat -c %d "$ddir" 2>/dev/null)" != "$(stat -c %d "$tdir" 2>/dev/null)" ]; then
-        cp -a "$dst" "$trash.tmp.$$" || { rm -rf "$trash.tmp.$$"; return 1; }
-        mv -fT "$trash.tmp.$$" "$trash" || { rm -rf "$trash.tmp.$$"; return 1; }
-        rm -f "$dst" || return 1
-        return 0
+    if [ "$(stat -c %d "$ddir" 2>/dev/null)" = "$(stat -c %d "$tdir" 2>/dev/null)" ]; then
+        mv -fT "$dst" "$trash" 2>/dev/null
+        return $?
     fi
-    return 1
+    tmp="${trash}.tmp.$$"
+    rm -rf "$tmp"
+    cp -a "$dst" "$tmp" || { rm -rf "$tmp"; return 1; }
+    mv -fT "$tmp" "$trash" || { rm -rf "$tmp"; return 1; }
+    rm -f "$dst" || return 1
+    return 0
 }
 
 cmd_remove() {
@@ -2182,6 +2189,9 @@ cmd_remove() {
     log "Step 2/3: Moving package files to the transaction trash..."
     if [ -f "$STAGING_DIR/.files_list" ]; then
         local tmp_sorted_rem="${SPM_DB_DIR}/.sorted_rem.$$"
+        # No pipefail in POSIX sh: run the stages separately so a failure in
+        # any of them aborts the transaction.
+        local tmp_depth="${SPM_DB_DIR}/.sorted_depth.$$"
         awk '{
             orig = $0
             p = $0
@@ -2189,7 +2199,10 @@ cmd_remove() {
             sub(/\/$/, "", p)
             n = gsub(/\//, "/", p)
             print n "\t" is_dir "\t" orig
-        }' "$STAGING_DIR/.files_list" | sort -k1,1nr -k2,2nr | cut -f3- > "$tmp_sorted_rem" || rollback_transaction
+        }' "$STAGING_DIR/.files_list" > "$tmp_depth" || rollback_transaction
+        sort -k1,1nr -k2,2nr "$tmp_depth" > "${tmp_depth}.sorted" || rollback_transaction
+        cut -f3- "${tmp_depth}.sorted" > "$tmp_sorted_rem" || rollback_transaction
+        rm -f "$tmp_depth" "${tmp_depth}.sorted"
 
         local moved=0
         while IFS= read -r p || [ -n "$p" ]; do
