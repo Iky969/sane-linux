@@ -1,0 +1,7 @@
+name=vim
+version=9.2.1559
+release=1
+arch=x86_64
+description=Vi IMproved editor (static musl build, bundled ncurses)
+dependencies=musl
+base=false
