@@ -72,6 +72,15 @@ first="$(printf '%s\n' "$out" | grep -oE '(alpha|beta) ' | head -n1)"
 [ "$first" = "beta " ] && ok "dependency installed before dependent" \
     || bad "dependency installed before dependent (first=$first)"
 
+# Multi-mirror: an unreachable first mirror falls back to the next one.
+out="$(sh "$FETCH" -r http://127.0.0.1:1 -r "$URL" -d "$WORK/dl-mm" -k "$WORK/test.pub" --insecure alpha 2>&1)"
+rc=$?
+if [ $rc -eq 0 ] && [ -f "$WORK/dl-mm/beta-1.0-1-x86_64.spm.tar.xz" ]; then
+    ok "falls back to the next mirror"
+else
+    bad "falls back to the next mirror (rc=$rc) $out"
+fi
+
 # Negative helper: run fetch expecting failure with a message pattern.
 expect_fail() {
     label=$1 pattern=$2; shift 2
@@ -155,7 +164,7 @@ expect_fail "expired index" "expired" aaa
 # Rollback: a higher generation was already seen for this repository.
 { header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
 mkdir -p "$SPM_REPO_STATE_DIR"
-printf '7\n' > "$SPM_REPO_STATE_DIR/$(printf '%s' "$URL" | sha256sum | cut -c1-16).generation"
+printf '7\n' > "$SPM_REPO_STATE_DIR/$(printf '%s' "$(grep -v '^untrusted comment:' "$WORK/test.pub" | head -n1)" | sha256sum | cut -c1-16).generation"
 expect_fail "rollback rejected" "possible rollback" aaa
 rm -f "$SPM_REPO_STATE_DIR"/*.generation
 

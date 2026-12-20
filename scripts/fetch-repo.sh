@@ -12,11 +12,12 @@
 # POSIX sh + awk only (runs on the BusyBox installer); minisign must be present
 # or the script fails closed - it never falls back to unverified data.
 #
-# Usage: fetch-repo.sh [-r REPO_URL] [-d DEST_DIR] [-k PUBKEY] [-c CHANNEL]
+# Usage: fetch-repo.sh [-r REPO_URL]... [-d DEST_DIR] [-k PUBKEY] [-c CHANNEL]
 #                      [--insecure] [--install] PKG...
 set -eu
 
 REPO_URL="https://spm-repo-sane.s3.ap-southeast-2.amazonaws.com"
+MIRRORS=""
 DEST_DIR=""
 PUBKEY=""
 CHANNEL="stable"
@@ -31,7 +32,7 @@ while [ $# -gt 0 ]; do
         -r|-d|-k|-c)
             [ $# -ge 2 ] || { printf 'ERROR: option %s requires a value\n' "$1" >&2; usage >&2; exit 1; }
             case "$1" in
-                -r) REPO_URL="$2" ;;
+                -r) MIRRORS="$MIRRORS $2" ;;
                 -d) DEST_DIR="$2" ;;
                 -k) PUBKEY="$2" ;;
                 -c) CHANNEL="$2" ;;
@@ -46,17 +47,24 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { printf 'ERROR: no package names given\n' >&2; exit 1; }
 
-REPO_URL="${REPO_URL%/}"
-case "$REPO_URL" in
-    https://*) ;;
-    http://*)
-        # Cleartext can be downgraded by anyone on the path: only for local tests.
-        [ "$INSECURE" -eq 1 ] || {
-            printf 'ERROR: refusing plain http:// for %s (use --insecure for local tests)\n' "$REPO_URL" >&2
-            exit 1
-        } ;;
-    *) printf 'ERROR: unsupported repository URL: %s\n' "$REPO_URL" >&2; exit 1 ;;
-esac
+MIRRORS="${MIRRORS:-$REPO_URL}"
+VALIDATED=""
+for mirror in $MIRRORS; do
+    mirror="${mirror%/}"
+    case "$mirror" in
+        https://*) ;;
+        http://*)
+            # Cleartext can be downgraded by anyone on the path: only for local tests.
+            [ "$INSECURE" -eq 1 ] || {
+                printf 'ERROR: refusing plain http:// for %s (use --insecure for local tests)\n' "$mirror" >&2
+                exit 1
+            } ;;
+        *) printf 'ERROR: unsupported repository URL: %s\n' "$mirror" >&2; exit 1 ;;
+    esac
+    VALIDATED="$VALIDATED $mirror"
+done
+MIRRORS="${VALIDATED# }"
+REPO_URL="${MIRRORS%% *}"
 case "$CHANNEL" in
     *[!a-z0-9-]*) printf 'ERROR: invalid channel: %s\n' "$CHANNEL" >&2; exit 1 ;;
 esac
@@ -103,23 +111,38 @@ trap 'exit 143' TERM
 # 1-2. Download the index and verify its signature before looking inside it.
 # The index/signature pair can briefly mismatch while a publisher switches it;
 # retry a few times before treating it as an attack.
-printf 'Fetching index from %s\n' "$REPO_URL"
+printf 'Fetching index from mirror(s): %s\n' "$MIRRORS"
 verified=0
-attempt=0
-while [ "$attempt" -lt 3 ]; do
-    attempt=$((attempt + 1))
-    fetch "$REPO_URL/index.json" "$TMP/index.json"
-    fetch "$REPO_URL/index.json.sig" "$TMP/index.json.sig"
-    if minisign -V -m "$TMP/index.json" -x "$TMP/index.json.sig" -p "$PUBKEY" >/dev/null 2>&1; then
-        verified=1
-        break
-    fi
-    [ "$attempt" -lt 3 ] && sleep 2
+served=0
+for mirror in $MIRRORS; do
+    attempt=0
+    while [ "$attempt" -lt 3 ]; do
+        attempt=$((attempt + 1))
+        # Only a network failure moves on to the next mirror.
+        if ! fetch "$mirror/index.json" "$TMP/index.json" || \
+           ! fetch "$mirror/index.json.sig" "$TMP/index.json.sig"; then
+            printf '  mirror unreachable: %s\n' "$mirror" >&2
+            break
+        fi
+        served=1
+        if minisign -V -m "$TMP/index.json" -x "$TMP/index.json.sig" -p "$PUBKEY" >/dev/null 2>&1; then
+            REPO_URL="$mirror"
+            verified=1
+            break 2
+        fi
+        [ "$attempt" -lt 3 ] && sleep 2
+    done
 done
 if [ "$verified" -ne 1 ]; then
-    printf 'ERROR: repository index signature verification FAILED\n' >&2
+    # A mirror that answered but cannot prove the index is an attack, not a flake.
+    if [ "$served" -eq 1 ]; then
+        printf 'ERROR: repository index signature verification FAILED\n' >&2
+    else
+        printf 'ERROR: cannot reach any repository mirror\n' >&2
+    fi
     exit 1
 fi
+printf 'Using mirror: %s\n' "$REPO_URL"
 
 
 # 3. Parse and validate the signed index, then resolve the dependency order.
@@ -151,7 +174,10 @@ if [ -z "$STATE_DIR" ]; then
     fi
 fi
 mkdir -p "$STATE_DIR" || { printf 'ERROR: cannot create state dir %s\n' "$STATE_DIR" >&2; exit 1; }
-STATE_FILE="$STATE_DIR/$(printf '%s' "$REPO_URL" | sha256sum | cut -c1-16).generation"
+# Keyed by the signing key, not the mirror URL: switching mirrors must not
+# reset the downgrade protection.
+PUBKEY_LINE="$(grep -v '^untrusted comment:' "$PUBKEY" | head -n1)"
+STATE_FILE="$STATE_DIR/$(printf '%s' "$PUBKEY_LINE" | sha256sum | cut -c1-16).generation"
 if [ -f "$STATE_FILE" ]; then
     last_generation="$(cat "$STATE_FILE")"
     case "$last_generation" in
@@ -171,9 +197,22 @@ mv -f "$STATE_FILE.new" "$STATE_FILE"
 # so a second fetch sharing -d cannot swap a file between check and use.
 DL_DIR="$TMP/downloads"
 mkdir -p "$DL_DIR"
+# Chosen mirror first, then the others: retried only when the download fails
+# (a SHA-256 mismatch below is a hard error).
+download_package() {
+    for mirror in $REPO_URL $MIRRORS; do
+        if fetch "$mirror/$1" "$2"; then
+            return 0
+        fi
+    done
+    return 1
+}
 while IFS="$(printf '\t')" read -r name file sha version; do
     printf '  %-16s %-8s %s\n' "$name" "$version" "$(basename "$file")"
-    fetch "$REPO_URL/$file" "$DL_DIR/$(basename "$file")"
+    download_package "$file" "$DL_DIR/$(basename "$file")" || {
+        printf 'ERROR: cannot download %s from any mirror\n' "$file" >&2
+        exit 1
+    }
     actual="$(sha256sum "$DL_DIR/$(basename "$file")" | cut -d' ' -f1)"
     if [ "$actual" != "$sha" ]; then
         printf 'ERROR: SHA-256 mismatch for %s\nExpected: %s\nGot:      %s\n' "$file" "$sha" "$actual" >&2
