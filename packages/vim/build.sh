@@ -33,7 +33,7 @@ EXPECTED_NCURSES_SHA256="355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e200
 # PR #88): Debian 13, gcc 14.2.0, musl 1.2.5, GNU ld 2.44. Another toolchain is
 # deterministic too but yields other bytes: attach the actual hash and the
 # toolchain versions to the PR and a maintainer updates the pin.
-EXPECTED_PAYLOAD_SHA256="22486136045ba5a0c8a5c6a6b10d655e14e4cce0d18fba67a49161a669699c67"
+EXPECTED_PAYLOAD_SHA256="56e8277027c786b000d6f207bf93445d3c9234a4450635a7e6fb04b6bd183416"
 
 # Runtime data shipped with the editor. Help pages, spell files, translations,
 # tutorials, GUI-only assets and macro/tool/printer scripts are left out: they
@@ -260,6 +260,12 @@ fi
 cp -a runtime/. "$PKG_DIR/x/$VIM_RUNTIME_DIR/"
 for skip in $RUNTIME_SKIP; do
     rm -rf "${PKG_DIR:?}/x/$VIM_RUNTIME_DIR/$skip"
+done
+# GUI-only files at the runtime root (the terminal launcher vim.desktop and the
+# terminal examples stay).
+RUNTIME_SKIP_FILES="gvim.desktop gvimrc_example.vim hi16-action-make.png hi22-action-make.png vim16x16.png vim32x32.png vim48x48.png"
+for skip in $RUNTIME_SKIP_FILES; do
+    rm -f "${PKG_DIR:?}/x/$VIM_RUNTIME_DIR/$skip"
 done
 # The man page lives in runtime/doc, which is not shipped as help text.
 install -m 0644 runtime/doc/vim.1 "$PKG_DIR/x/usr/share/man/man1/vim.1"
