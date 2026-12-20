@@ -33,7 +33,7 @@ EXPECTED_NCURSES_SHA256="355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e200
 # PR #88): Debian 13, gcc 14.2.0, musl 1.2.5, GNU ld 2.44. Another toolchain is
 # deterministic too but yields other bytes: attach the actual hash and the
 # toolchain versions to the PR and a maintainer updates the pin.
-EXPECTED_PAYLOAD_SHA256="56e8277027c786b000d6f207bf93445d3c9234a4450635a7e6fb04b6bd183416"
+EXPECTED_PAYLOAD_SHA256="31fbda0003fb14f087213234d3897ce1b708e4186304ea1ea0c5c7a2b7b11ba5"
 
 # Runtime data shipped with the editor. Help pages, spell files, translations,
 # tutorials, GUI-only assets and macro/tool/printer scripts are left out: they
@@ -263,7 +263,7 @@ for skip in $RUNTIME_SKIP; do
 done
 # GUI-only files at the runtime root (the terminal launcher vim.desktop and the
 # terminal examples stay).
-RUNTIME_SKIP_FILES="gvim.desktop gvimrc_example.vim hi16-action-make.png hi22-action-make.png vim16x16.png vim32x32.png vim48x48.png"
+RUNTIME_SKIP_FILES="gvim.desktop gvimrc_example.vim hi16-action-make.png hi22-action-make.png vim16x16.gif vim16x16.png vim16x16.xpm vim16x16_png.h vim32x32.gif vim32x32.png vim32x32.xpm vim32x32_png.h vim48x48.gif vim48x48.png vim48x48.xpm vim48x48_png.h vimlogo.gif vimlogo.xpm"
 for skip in $RUNTIME_SKIP_FILES; do
     rm -f "${PKG_DIR:?}/x/$VIM_RUNTIME_DIR/$skip"
 done
