@@ -885,6 +885,72 @@ test_mkdir_lock_fallback() {
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 4h: journaled remove - crash before the sentinel is rolled back
+# -----------------------------------------------------------------------------
+test_remove_journaled_recovery() {
+    local tdir="$TEST_TMP/scenario4h"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    local pkg="$tdir/rem-pkg-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg" "rem-pkg" "1.0.0" "false" "remove journal test" \
+        "usr/bin/rem-tool:tool" "usr/share/rem/data:data"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4h" "install failed"; return; }
+
+    # Crash right after the DB was detached.
+    SPM_TEST_CRASH_AT=remove-post-detach SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1 || true
+    if [ -d "$root/var/lib/spm/installed/rem-pkg" ]; then
+        test_fail "Scenario 4h" "DB was not detached before the crash"
+        return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "no live journal after the crash"
+        return
+    fi
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "recover failed after post-detach crash"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/installed/rem-pkg" ] ||
+       [ "$(cat "$root/usr/bin/rem-tool" 2>/dev/null)" != "tool" ]; then
+        test_fail "Scenario 4h" "post-detach crash was not rolled back to a complete package"
+        return
+    fi
+
+    # Crash after the files were moved to the trash.
+    SPM_TEST_CRASH_AT=remove-post-trash SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1 || true
+    if [ -e "$root/usr/bin/rem-tool" ]; then
+        test_fail "Scenario 4h" "file still in the live tree (should be in the trash)"
+        return
+    fi
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "recover failed after post-trash crash"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/installed/rem-pkg" ] ||
+       [ "$(cat "$root/usr/bin/rem-tool" 2>/dev/null)" != "tool" ]; then
+        test_fail "Scenario 4h" "post-trash crash was not rolled back"
+        return
+    fi
+
+    # A normal remove commits and purges the trash.
+    if ! "$SPM_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "normal remove failed"
+        return
+    fi
+    if [ -e "$root/usr/bin/rem-tool" ] || [ -d "$root/var/lib/spm/installed/rem-pkg" ] ||
+       ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "normal remove left files, DB records or staging behind"
+        return
+    fi
+    test_pass "Scenario 4h: journaled remove rolls back on crash and commits cleanly"
+}
+
+# -----------------------------------------------------------------------------
 # Scenario 5: Base package file claim
 # -----------------------------------------------------------------------------
 test_base_package_file_claim() {
@@ -4586,6 +4652,7 @@ main() {
     test_recover_idempotent
     test_recover_pending_journal
     test_mkdir_lock_fallback
+    test_remove_journaled_recovery
     test_base_package_file_claim
     test_bottom_up_removal
     test_rollback_verification
