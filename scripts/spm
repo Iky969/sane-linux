@@ -41,6 +41,7 @@ Subcommands:
   query <path>             Find which package provides a given file path
   install <archive>        Install an .spm package atomically with checksum verification
   remove <pkg-name>        Safely remove a package and clean empty directories bottom-up
+  recover                  Roll back interrupted transactions left by a crash
   validate-source <dir>    Read-only shared audit of a package source tree (x/ + .META)
 
 Options:
@@ -88,7 +89,7 @@ while [ $nargs -gt 0 ]; do
             printf 'spm 1.2.0 (S.A.N.E Package Manager)\n'
             exit 0
             ;;
-        init|list|info|query|install|remove|validate-source)
+        init|list|info|query|install|remove|recover|validate-source)
             if [ -z "$SUBCOMMAND" ]; then
                 SUBCOMMAND="$arg"
             else
@@ -2082,6 +2083,27 @@ cmd_validate_source() {
 }
 
 # Main dispatcher
+cmd_recover() {
+    local before=0 after=0 d
+    for d in "$STAGING_BASE"/tx-*; do
+        [ -d "$d" ] && before=$((before + 1))
+    done
+    # acquire_lock() runs recover_interrupted_journals under the exclusive lock
+    acquire_lock
+    for d in "$STAGING_BASE"/tx-*; do
+        [ -d "$d" ] && after=$((after + 1))
+    done
+    release_lock
+    if [ "$after" -lt "$before" ]; then
+        log "SPM recovery: $((before - after)) interrupted transaction(s) recovered"
+    elif [ "$after" -gt 0 ]; then
+        warn "SPM recovery: $after transaction(s) still need attention"
+        return 1
+    else
+        log "SPM recovery: nothing to recover"
+    fi
+}
+
 case "$SUBCOMMAND" in
     init)
         cmd_init "$@"
@@ -2100,6 +2122,9 @@ case "$SUBCOMMAND" in
         ;;
     remove)
         cmd_remove "$@"
+        ;;
+    recover)
+        cmd_recover "$@"
         ;;
     validate-source)
         cmd_validate_source "$@"

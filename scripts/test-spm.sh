@@ -593,6 +593,38 @@ test_file_collision_user_packages() {
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 4b: recover subcommand (clean DB + completed transaction cleanup)
+# -----------------------------------------------------------------------------
+test_recover_subcommand() {
+    local tdir="$TEST_TMP/scenario4b"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+
+    local out rc=0
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] || ! printf '%s' "$out" | grep -q "nothing to recover"; then
+        test_fail "Scenario 4b" "recover on clean DB rc=$rc out=$out"
+        return
+    fi
+
+    # A committed-but-uncleaned transaction must be cleaned by recover.
+    mkdir -p "$root/var/lib/spm/staging/tx-fake-1/.committed"
+    rc=0
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 4b" "recover with completed tx rc=$rc out=$out"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/staging/tx-fake-1" ]; then
+        test_fail "Scenario 4b" "committed transaction left on disk after recover"
+        return
+    fi
+    test_pass "Scenario 4b: recover cleans completed transactions and reports clean state"
+}
+
+# -----------------------------------------------------------------------------
 # Scenario 5: Base package file claim
 # -----------------------------------------------------------------------------
 test_base_package_file_claim() {
@@ -4288,6 +4320,7 @@ main() {
     test_tar_slip_attack
     test_symlink_escape_attack
     test_file_collision_user_packages
+    test_recover_subcommand
     test_base_package_file_claim
     test_bottom_up_removal
     test_rollback_verification
