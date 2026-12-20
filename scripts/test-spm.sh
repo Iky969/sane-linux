@@ -593,6 +593,298 @@ test_file_collision_user_packages() {
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 4b: recover subcommand (clean DB + completed transaction cleanup)
+# -----------------------------------------------------------------------------
+test_recover_subcommand() {
+    local tdir="$TEST_TMP/scenario4b"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+
+    local out rc=0
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] || ! printf '%s' "$out" | grep -q "nothing to recover"; then
+        test_fail "Scenario 4b" "recover on clean DB rc=$rc out=$out"
+        return
+    fi
+
+    # A committed-but-uncleaned transaction must be cleaned by recover.
+    mkdir -p "$root/var/lib/spm/staging/tx-fake-1/.committed"
+    rc=0
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 4b" "recover with completed tx rc=$rc out=$out"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/staging/tx-fake-1" ]; then
+        test_fail "Scenario 4b" "committed transaction left on disk after recover"
+        return
+    fi
+    test_pass "Scenario 4b: recover cleans completed transactions and reports clean state"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4c: read-only commands warn while a transaction is pending
+# -----------------------------------------------------------------------------
+test_pending_transaction_warning() {
+    local tdir="$TEST_TMP/scenario4c"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    mkdir -p "$root/var/lib/spm/staging/tx-pending-1"
+
+    local err
+    err="$("$SPM_BIN" list --root "$root" 2>&1 >/dev/null)"
+    if ! printf '%s' "$err" | grep -q "unfinished spm transaction"; then
+        test_fail "Scenario 4c" "no pending-transaction warning: $err"
+        return
+    fi
+
+    local out
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || {
+        test_fail "Scenario 4c" "recover failed"
+        return
+    }
+    if ! printf '%s' "$out" | grep -q "Incomplete staging cleaned"; then
+        test_fail "Scenario 4c" "staging cleanup not reported as cleanup: $out"
+        return
+    fi
+
+    err="$("$SPM_BIN" list --root "$root" 2>&1 >/dev/null)"
+    if printf '%s' "$err" | grep -q "unfinished spm transaction"; then
+        test_fail "Scenario 4c" "warning persists after recover"
+        return
+    fi
+    test_pass "Scenario 4c: read-only commands warn on pending transactions until recover"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4d: partial recovery (some cleaned, one failed) exits non-zero and
+# keeps the failed journal for manual handling
+# -----------------------------------------------------------------------------
+test_recover_partial_failure() {
+    local tdir="$TEST_TMP/scenario4d"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    mkdir -p "$root/var/lib/spm/staging/tx-aaa-1/.committed"
+    mkdir -p "$root/var/lib/spm/staging/tx-zzz-2"
+    : > "$root/var/lib/spm/staging/tx-zzz-2/.rollback-incomplete"
+
+    local rc=0 out
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 4d" "recover exited 0 although a transaction still needs attention"
+        return
+    fi
+    if ! printf '%s' "$out" | grep -q "still need attention"; then
+        test_fail "Scenario 4d" "summary did not report the remaining transaction: $out"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/staging/tx-aaa-1" ]; then
+        test_fail "Scenario 4d" "recoverable transaction was not cleaned"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/staging/tx-zzz-2" ]; then
+        test_fail "Scenario 4d" "failed journal was deleted (it is the evidence for manual recovery)"
+        return
+    fi
+    test_pass "Scenario 4d: partial recovery exits non-zero and preserves the failed journal"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4e: recover is idempotent and rejects extra arguments
+# -----------------------------------------------------------------------------
+test_recover_idempotent() {
+    local tdir="$TEST_TMP/scenario4e"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+
+    local out rc=0
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 4e" "first recover rc=$rc"
+        return
+    fi
+
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] || ! printf '%s' "$out" | grep -q "nothing to recover"; then
+        test_fail "Scenario 4e" "second recover is not a no-op rc=$rc out=$out"
+        return
+    fi
+
+    # A stale lock file left by a killed process must not block recovery
+    # (flock is released by the kernel when the holder dies).
+    : > "$root/var/lib/spm/spm.lock"
+    rc=0
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 4e" "recover failed with a stale lock file (rc=$rc)"
+        return
+    fi
+
+    rc=0
+    "$SPM_BIN" recover extra-arg --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 4e" "recover accepted an extra argument"
+        return
+    fi
+    test_pass "Scenario 4e: recover is idempotent and rejects extra arguments"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4f: pending (uncommitted) journal is rolled back by recover
+# -----------------------------------------------------------------------------
+test_recover_pending_journal() {
+    local tdir="$TEST_TMP/scenario4f"
+    local root="$tdir/root"
+    local ver_file="$root/var/lib/spm/installed/kill-target/version"
+    mkdir -p "$root"
+
+    local pkg_v1="$tdir/kill-target-1.0.0-1-x86_64.spm.tar.xz"
+    local pkg_v2="$tdir/kill-target-2.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg_v1" "kill-target" "1.0.0" "false" "kill test v1" \
+        "usr/bin/kill-target:tool v1" "usr/share/kill-target/v1:payload v1"
+    python_pkg_helper create_valid "$pkg_v2" "kill-target" "2.0.0" "false" "kill test v2" \
+        "usr/bin/kill-target:tool v2" "usr/share/kill-target/v2:payload v2"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    if ! "$SPM_BIN" install "$pkg_v1" --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "v1 install failed"
+        return
+    fi
+
+    # Crash after the new files are renamed in, before the DB switch.
+    SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+
+    if ! grep -qx "1.0.0-1" "$ver_file"; then
+        test_fail "Scenario 4f" "DB advanced past the file phase (must lag, never lead)"
+        return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "post-files crash left no live journal"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/kill-target" 2>/dev/null)" != "tool v2" ]; then
+        test_fail "Scenario 4f" "post-files crash did not reach the file phase"
+        return
+    fi
+
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "recover failed after post-files crash"
+        return
+    fi
+    if ! grep -qx "1.0.0-1" "$ver_file" ||
+       [ "$(cat "$root/usr/bin/kill-target")" != "tool v1" ] ||
+       [ -e "$root/usr/share/kill-target/v2" ]; then
+        test_fail "Scenario 4f" "recover did not restore a complete v1 after post-files crash"
+        return
+    fi
+    if ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "journal left behind after successful recovery"
+        return
+    fi
+
+    # Second crash point: DB already switched to v2, sentinel not written.
+    SPM_TEST_CRASH_AT=post-db SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+    if ! grep -qx "2.0.0-1" "$ver_file"; then
+        test_fail "Scenario 4f" "post-db crash did not leave the DB at v2"
+        return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "post-db crash left no live journal"
+        return
+    fi
+
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "recover failed after post-db crash"
+        return
+    fi
+    if ! grep -qx "1.0.0-1" "$ver_file" ||
+       [ "$(cat "$root/usr/bin/kill-target")" != "tool v1" ] ||
+       [ -e "$root/usr/share/kill-target/v2" ]; then
+        test_fail "Scenario 4f" "recover did not roll back an uncommitted post-db journal to v1"
+        return
+    fi
+
+    # Idempotent second run.
+    local out
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)"
+    if ! printf '%s' "$out" | grep -q "nothing to recover"; then
+        test_fail "Scenario 4f" "second recover is not a no-op: $out"
+        return
+    fi
+    test_pass "Scenario 4f: pending journal (post-files and post-db) rolled back to a complete v1, idempotent"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4g: mkdir-lock fallback when flock is unavailable
+# -----------------------------------------------------------------------------
+test_mkdir_lock_fallback() {
+    local tdir="$TEST_TMP/scenario4g"
+    local root="$tdir/root"
+    local fakebin="$tdir/bin"
+    mkdir -p "$root" "$fakebin"
+
+    # A flock that always fails, as on a BusyBox without the applet.
+    printf '#!/bin/sh\nexit 127\n' > "$fakebin/flock"
+    chmod +x "$fakebin/flock"
+
+    local pkg="$tdir/fallback-pkg-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg" "fallback-pkg" "1.0.0" "false" "fallback lock test" \
+        "usr/bin/fallback-cli:tool"
+
+    if ! PATH="$fakebin:$PATH" "$SPM_BIN" init --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4g" "init failed without flock"
+        return
+    fi
+    if ! PATH="$fakebin:$PATH" "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4g" "install failed without flock"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/fallback-cli" ]; then
+        test_fail "Scenario 4g" "payload missing after fallback-lock install"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/spm.lock.d" ]; then
+        test_fail "Scenario 4g" "mkdir lock left behind after release"
+        return
+    fi
+
+    # Read-only commands use the shared-lock path, which must also fall back.
+    if ! PATH="$fakebin:$PATH" "$SPM_BIN" list --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4g" "list failed without flock (shared-lock fallback)"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/spm.lock.d" ]; then
+        test_fail "Scenario 4g" "mkdir lock left behind after shared-lock release"
+        return
+    fi
+
+    # A lock dir owned by a dead pid must be taken over, not block forever.
+    mkdir -p "$root/var/lib/spm/spm.lock.d"
+    printf '999999\n' > "$root/var/lib/spm/spm.lock.d/pid"
+    if ! PATH="$fakebin:$PATH" "$SPM_BIN" remove fallback-pkg --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4g" "stale mkdir lock blocked the next command"
+        return
+    fi
+    # The takeover must lead to a correct removal, not just a zero exit.
+    if [ -e "$root/usr/bin/fallback-cli" ] || [ -d "$root/var/lib/spm/installed/fallback-pkg" ]; then
+        test_fail "Scenario 4g" "package not actually removed after stale-lock takeover"
+        return
+    fi
+    test_pass "Scenario 4g: mkdir lock fallback works (shared + exclusive) and stale locks are taken over"
+}
+
+# -----------------------------------------------------------------------------
 # Scenario 5: Base package file claim
 # -----------------------------------------------------------------------------
 test_base_package_file_claim() {
@@ -4288,6 +4580,12 @@ main() {
     test_tar_slip_attack
     test_symlink_escape_attack
     test_file_collision_user_packages
+    test_recover_subcommand
+    test_pending_transaction_warning
+    test_recover_partial_failure
+    test_recover_idempotent
+    test_recover_pending_journal
+    test_mkdir_lock_fallback
     test_base_package_file_claim
     test_bottom_up_removal
     test_rollback_verification

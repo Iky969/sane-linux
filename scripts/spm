@@ -41,6 +41,7 @@ Subcommands:
   query <path>             Find which package provides a given file path
   install <archive>        Install an .spm package atomically with checksum verification
   remove <pkg-name>        Safely remove a package and clean empty directories bottom-up
+  recover                  Roll back interrupted transactions left by a crash
   validate-source <dir>    Read-only shared audit of a package source tree (x/ + .META)
 
 Options:
@@ -88,7 +89,7 @@ while [ $nargs -gt 0 ]; do
             printf 'spm 1.2.0 (S.A.N.E Package Manager)\n'
             exit 0
             ;;
-        init|list|info|query|install|remove|validate-source)
+        init|list|info|query|install|remove|recover|validate-source)
             if [ -z "$SUBCOMMAND" ]; then
                 SUBCOMMAND="$arg"
             else
@@ -357,13 +358,87 @@ on_signal() {
 trap cleanup_all EXIT
 trap on_signal INT TERM
 
+# flock is preferred; when the applet/binary is unavailable (minimal
+# systems, early boot) an atomic mkdir lock is used instead so spm and the
+# boot recovery never depend on an optional tool.
+LOCK_DIR=""
+LOCK_MODE=""
+FLOCK_WORKS=""
+
+flock_works() {
+    if [ -z "$FLOCK_WORKS" ]; then
+        if ( exec 8>/dev/null; flock -n -x 8 ) 2>/dev/null; then
+            FLOCK_WORKS=true
+        else
+            FLOCK_WORKS=false
+        fi
+    fi
+    [ "$FLOCK_WORKS" = true ]
+}
+
+# Process start time (field 22 of /proc/<pid>/stat): distinguishes a live
+# holder from an unrelated process that reused its PID.
+start_time_of() {
+    [ -r "/proc/$1/stat" ] || return 1
+    sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
+}
+
+lock_dir_acquire() {
+    local lockdir="${LOCK_FILE}.d" holder pid expect start tries=0
+    while ! mkdir "$lockdir" 2>/dev/null; do
+        holder="$(cat "$lockdir/pid" 2>/dev/null || true)"
+        pid="${holder%% *}"
+        expect="${holder#* }"
+        if [ -z "$pid" ]; then
+            # A live holder may be stalled between mkdir and the pid write.
+            # Never reclaim it automatically: fail closed instead.
+            tries=$((tries + 1))
+            if [ "$tries" -ge 60 ]; then
+                die "Lock $lockdir has no owner pid; if no spm is running, remove it manually"
+            fi
+            sleep 1
+            continue
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            rm -rf "$lockdir" 2>/dev/null || true
+            tries=0
+            continue
+        fi
+        if [ -n "$expect" ]; then
+            start="$(start_time_of "$pid" || true)"
+            if [ -n "$start" ] && [ "$start" != "$expect" ]; then
+                # PID was reused by an unrelated process: the lock is stale.
+                rm -rf "$lockdir" 2>/dev/null || true
+                tries=0
+                continue
+            fi
+        fi
+        tries=$((tries + 1))
+        [ "$tries" -ge 120 ] && die "Timed out waiting for lock $lockdir (held by pid $pid); remove it manually if stale"
+        sleep 1
+    done
+    start="$(start_time_of "$$" || true)"
+    if ! printf '%s %s\n' "$$" "$start" > "$lockdir/pid"; then
+        rm -rf "$lockdir" 2>/dev/null || true
+        die "Cannot record lock owner in $lockdir"
+    fi
+    LOCK_DIR="$lockdir"
+}
+
 acquire_lock() {
     mkdir -p "$SPM_DB_DIR"
     touch "$LOCK_FILE"
-    exec 9>"$LOCK_FILE"
-    if ! flock -n -x "$LOCK_FD" 2>/dev/null; then
-        log "Waiting for exclusive lock on $LOCK_FILE..."
-        flock -x "$LOCK_FD"
+    if flock_works; then
+        exec 9>"$LOCK_FILE"
+        if ! flock -n -x "$LOCK_FD" 2>/dev/null; then
+            log "Waiting for exclusive lock on $LOCK_FILE..."
+            flock -x "$LOCK_FD"
+        fi
+        LOCK_MODE=flock
+    else
+        log "flock unavailable; using mkdir lock ${LOCK_FILE}.d"
+        lock_dir_acquire
+        LOCK_MODE=dir
     fi
     recover_interrupted_journals
 }
@@ -371,13 +446,30 @@ acquire_lock() {
 acquire_shared_lock() {
     mkdir -p "$SPM_DB_DIR"
     touch "$LOCK_FILE"
-    exec 9<"$LOCK_FILE"
-    flock -s "$LOCK_FD"
+    if flock_works; then
+        exec 9<"$LOCK_FILE"
+        flock -s "$LOCK_FD"
+        LOCK_MODE=flock
+    else
+        # No shared primitive without flock: the exclusive fallback is safe,
+        # just stricter.
+        lock_dir_acquire
+        LOCK_MODE=dir
+    fi
 }
 
 release_lock() {
-    flock -u "$LOCK_FD" 2>/dev/null || true
-    { exec 9>&-; } 2>/dev/null || true
+    case "$LOCK_MODE" in
+        flock)
+            flock -u "$LOCK_FD" 2>/dev/null || true
+            { exec 9>&-; } 2>/dev/null || true
+            ;;
+        dir)
+            [ -n "$LOCK_DIR" ] && rm -rf "$LOCK_DIR" 2>/dev/null || true
+            ;;
+    esac
+    LOCK_DIR=""
+    LOCK_MODE=""
 }
 
 # Helper to read key=value manifest
@@ -399,6 +491,32 @@ validate_pkg_name() {
 }
 
 # Recover leftover journals from interrupted power cuts or crashes
+# Deterministic crash point for tests (no effect unless SPM_TEST_CRASH_AT is
+# set): lets the suite kill a transaction exactly at a phase boundary.
+spm_test_crash() {
+    [ "${SPM_TEST_CRASH_AT:-}" = "$1" ] || return 0
+    [ "${SPM_TEST_CRASH_MODE:-exit}" = kill ] && kill -KILL $$
+    exit 137
+}
+
+warn_pending_transactions() {
+    local d pending=0
+    for d in "$STAGING_BASE"/tx-*; do
+        [ -d "$d" ] && pending=$((pending + 1))
+    done
+    if [ "$pending" -gt 0 ]; then
+        warn "$pending unfinished spm transaction(s); database state may be stale - run 'spm recover'"
+    fi
+}
+
+# Counters filled by recover_interrupted_journals (same shell, under lock).
+RECOVERED_TX=0
+CLEANED_TX=0
+FAILED_TX=0
+# In report mode the guard for an incomplete rollback does not kill the run:
+# every transaction is inspected and the summary reports what is left.
+SPM_RECOVER_REPORT=false
+
 recover_interrupted_journals() {
     [ -d "$STAGING_BASE" ] || return 0
     for staging_dir in "$STAGING_BASE"/tx-*; do
@@ -412,13 +530,20 @@ recover_interrupted_journals() {
         if [ -e "$staging_dir/.committed" ]; then
             if rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null && rm -rf "$staging_dir" 2>/dev/null; then
                 warn "Completed transaction cleaned: $staging_dir"
+                RECOVERED_TX=$((RECOVERED_TX + 1))
             else
                 warn "Completed transaction cleanup failed; will retry: $staging_dir"
+                FAILED_TX=$((FAILED_TX + 1))
             fi
             continue
         fi
 
         if [ -f "$staging_dir/.rollback-incomplete" ]; then
+            if [ "$SPM_RECOVER_REPORT" = true ]; then
+                warn "Incomplete rollback journal preserved at $staging_dir; manual recovery required"
+                FAILED_TX=$((FAILED_TX + 1))
+                continue
+            fi
             trap on_signal INT TERM
             die "incomplete rollback journal preserved at $staging_dir; manual recovery required"
         fi
@@ -442,14 +567,24 @@ recover_interrupted_journals() {
             do_rollback "$staging_dir" "$pkg_name" || true
             if [ "$ROLLBACK_INCOMPLETE" = true ]; then
                 warn "Interrupted transaction still needs recovery; journal preserved at $staging_dir"
-            else
-                rm -rf "$staging_dir"
+                FAILED_TX=$((FAILED_TX + 1))
+            elif mv -fT "$staging_dir/.journal" "$staging_dir/.committed" && rm -rf "$staging_dir"; then
                 warn "Interrupted transaction recovered: rolled back $pkg_name and cleaned $staging_dir"
+                RECOVERED_TX=$((RECOVERED_TX + 1))
+            else
+                warn "Recovery cleanup failed; journal preserved at $staging_dir"
+                FAILED_TX=$((FAILED_TX + 1))
             fi
             trap on_signal INT TERM
         else
             # Interrupted pre-journal staging (Step 4 / .journal.prep) or post-commit cleanup
-            rm -rf "$staging_dir"
+            if rm -rf "$staging_dir"; then
+                warn "Incomplete staging cleaned (no journal): $staging_dir"
+                CLEANED_TX=$((CLEANED_TX + 1))
+            else
+                warn "Staging cleanup failed; will retry: $staging_dir"
+                FAILED_TX=$((FAILED_TX + 1))
+            fi
         fi
     done
 }
@@ -1243,6 +1378,7 @@ cmd_init() {
 # Subcommand: list
 cmd_list() {
     acquire_shared_lock
+    warn_pending_transactions
     if [ -d "$INSTALLED_DIR" ]; then
         for pdir in "$INSTALLED_DIR"/*; do
             [ -d "$pdir" ] || continue
@@ -1270,6 +1406,7 @@ cmd_info() {
     validate_pkg_name "$pkg_name"
 
     acquire_shared_lock
+    warn_pending_transactions
     local pdir="$INSTALLED_DIR/$pkg_name"
     local pmanifest="$pdir/package"
 
@@ -1323,6 +1460,7 @@ cmd_query() {
     [ "$query_path" = "/" ] || query_path="${query_path%/}"
 
     acquire_shared_lock
+    warn_pending_transactions
     if [ ! -f "$PROVIDERS_FILE" ]; then
         release_lock
         die "No package provides $query_path"
@@ -1763,6 +1901,8 @@ cmd_install() {
     fi
 
     log "Step 6/6: Committing metadata to database..."
+    spm_test_crash post-files
+
     local pkg_installed_dir="$INSTALLED_DIR/$pkg_name"
     mkdir -p "$pkg_installed_dir" || rollback_transaction
 
@@ -1866,6 +2006,8 @@ cmd_install() {
     # Two-phase commit sentinel: atomically rename .journal -> .committed BEFORE rm -rf
     # so SIGKILL during cleanup never causes recovery to roll back a committed package.
     IN_TRANSACTION=false
+    spm_test_crash post-db
+
     mv -fT "$ROLLBACK_JOURNAL" "$STAGING_DIR/.committed" || true
     rm -rf "$STAGING_DIR"
     CURRENT_STAGING_DIR=""
@@ -2082,6 +2224,24 @@ cmd_validate_source() {
 }
 
 # Main dispatcher
+cmd_recover() {
+    [ $# -eq 0 ] || die "recover takes no arguments"
+    # acquire_lock() runs recover_interrupted_journals under the exclusive
+    # lock; the counters are set by that same code path. Report mode keeps
+    # going past a preserved journal so every transaction is inspected.
+    SPM_RECOVER_REPORT=true
+    acquire_lock
+    release_lock
+    [ "$RECOVERED_TX" -gt 0 ] && log "SPM recovery: $RECOVERED_TX interrupted transaction(s) recovered"
+    [ "$CLEANED_TX" -gt 0 ] && log "SPM recovery: $CLEANED_TX incomplete staging dir(s) cleaned"
+    if [ "$FAILED_TX" -gt 0 ]; then
+        warn "SPM recovery: $FAILED_TX transaction(s) still need attention"
+        return 1
+    fi
+    [ "$((RECOVERED_TX + CLEANED_TX))" -gt 0 ] || log "SPM recovery: nothing to recover"
+    return 0
+}
+
 case "$SUBCOMMAND" in
     init)
         cmd_init "$@"
@@ -2100,6 +2260,9 @@ case "$SUBCOMMAND" in
         ;;
     remove)
         cmd_remove "$@"
+        ;;
+    recover)
+        cmd_recover "$@"
         ;;
     validate-source)
         cmd_validate_source "$@"

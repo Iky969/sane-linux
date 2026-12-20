@@ -96,6 +96,7 @@ DEPS := $(basename $(BIN)).d $(basename $(TESTBIN)).d $(basename $(UBSANBIN)).d 
 -include $(DEPS)
 
 TEST_SCRIPTS := scripts/smoke-test.sh scripts/test-sigterm.sh scripts/test-config.sh \
+                scripts/test-init-conf.sh \
                 scripts/test-qemu-report.sh scripts/test-spawn-failure.sh \
                 scripts/test-cgroup-limits.sh scripts/test-respawn-cleanup.sh \
                 scripts/test-state-machine.sh scripts/test-accounts.sh \

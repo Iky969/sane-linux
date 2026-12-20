@@ -236,6 +236,19 @@ spm remove sane-hello [--root <path>]
 
 ---
 
+### 4.7 `spm recover`
+Rolls back transactions that a crash or power loss interrupted, under the exclusive database lock. Also run automatically at boot (early service in `/etc/init.conf`) and before any mutating command.
+
+```bash
+spm recover [--root <path>]
+```
+
+- Uncommitted journals are rolled back; committed-but-uncleaned transactions are cleaned.
+- Exit code is non-zero while any transaction still needs attention; the journal is preserved as evidence for manual handling.
+- Read-only commands (`list`, `info`, `query`) warn when a pending transaction exists, because the database may be stale until `spm recover` runs.
+
+---
+
 ## 5. Declarative Service Snippet Integration (`ninit`)
 
 `spm` enforces strict security constraints on system services provided by packages:
