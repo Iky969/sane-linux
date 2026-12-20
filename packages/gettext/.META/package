@@ -1,0 +1,7 @@
+name=gettext
+version=1.0
+release=1
+arch=x86_64
+description=GNU gettext tools (static musl build; musl locale support is C/C.UTF-8 only)
+dependencies=musl
+base=false
