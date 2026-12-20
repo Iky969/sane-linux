@@ -2872,9 +2872,25 @@ test_concurrent_installs() {
     local pid_a=$!
     "$SPM_BIN" install "$tdir/b.spm.tar.xz" --root "$root" 8>&- > "$tdir/b.out" 2>&1 &
     local pid_b=$!
-    sleep 1
-    local blocked=1
-    if ! kill -0 "$pid_a" 2>/dev/null || ! kill -0 "$pid_b" 2>/dev/null; then
+    # Wait deterministically for both installs to report they are waiting on
+    # the lock (poll, no fixed sleep). A process that failed fast instead
+    # never writes that line and is reported with its actual output.
+    local blocked=1 tries=0
+    while [ "$tries" -lt 50 ]; do
+        if grep -q "Waiting for exclusive lock" "$tdir/a.out" 2>/dev/null &&
+           grep -q "Waiting for exclusive lock" "$tdir/b.out" 2>/dev/null; then
+            break
+        fi
+        if ! kill -0 "$pid_a" 2>/dev/null || ! kill -0 "$pid_b" 2>/dev/null; then
+            blocked=0
+            break
+        fi
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    if [ "$blocked" -eq 1 ] &&
+       { ! grep -q "Waiting for exclusive lock" "$tdir/a.out" 2>/dev/null ||
+         ! grep -q "Waiting for exclusive lock" "$tdir/b.out" 2>/dev/null; }; then
         blocked=0
     fi
     if [ -e "$root/usr/bin/conc-a" ] || [ -e "$root/usr/bin/conc-b" ]; then
@@ -2889,7 +2905,7 @@ test_concurrent_installs() {
     set -e
 
     if [ "$blocked" -ne 1 ]; then
-        test_fail "Scenario 31" "Installs did not block while spm lock was held"
+        test_fail "Scenario 31" "Installs did not block while spm lock was held (a: $(head -2 "$tdir/a.out" 2>/dev/null | tr '\n' ' '); b: $(head -2 "$tdir/b.out" 2>/dev/null | tr '\n' ' '))"
         return
     fi
     if [ "$rc_a" -ne 0 ] || [ "$rc_b" -ne 0 ]; then
