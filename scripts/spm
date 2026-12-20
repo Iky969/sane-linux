@@ -376,29 +376,52 @@ flock_works() {
     [ "$FLOCK_WORKS" = true ]
 }
 
+# Process start time (field 22 of /proc/<pid>/stat): distinguishes a live
+# holder from an unrelated process that reused its PID.
+start_time_of() {
+    [ -r "/proc/$1/stat" ] || return 1
+    sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
+}
+
 lock_dir_acquire() {
-    local lockdir="${LOCK_FILE}.d" pid tries=0
+    local lockdir="${LOCK_FILE}.d" holder pid expect start tries=0
     while ! mkdir "$lockdir" 2>/dev/null; do
-        pid="$(cat "$lockdir/pid" 2>/dev/null || true)"
+        holder="$(cat "$lockdir/pid" 2>/dev/null || true)"
+        pid="${holder%% *}"
+        expect="${holder#* }"
         if [ -z "$pid" ]; then
-            # Holder may be between mkdir and the pid write: give it a moment.
+            # A live holder may be stalled between mkdir and the pid write.
+            # Never reclaim it automatically: fail closed instead.
             tries=$((tries + 1))
-            if [ "$tries" -ge 5 ]; then
-                rm -rf "$lockdir" 2>/dev/null || true
-                tries=0
+            if [ "$tries" -ge 60 ]; then
+                die "Lock $lockdir has no owner pid; if no spm is running, remove it manually"
             fi
             sleep 1
             continue
         fi
         if ! kill -0 "$pid" 2>/dev/null; then
             rm -rf "$lockdir" 2>/dev/null || true
+            tries=0
             continue
         fi
+        if [ -n "$expect" ]; then
+            start="$(start_time_of "$pid" || true)"
+            if [ -n "$start" ] && [ "$start" != "$expect" ]; then
+                # PID was reused by an unrelated process: the lock is stale.
+                rm -rf "$lockdir" 2>/dev/null || true
+                tries=0
+                continue
+            fi
+        fi
         tries=$((tries + 1))
-        [ "$tries" -ge 120 ] && die "Timed out waiting for lock $lockdir (held by pid $pid)"
+        [ "$tries" -ge 120 ] && die "Timed out waiting for lock $lockdir (held by pid $pid); remove it manually if stale"
         sleep 1
     done
-    printf '%s\n' "$$" > "$lockdir/pid"
+    start="$(start_time_of "$$" || true)"
+    if ! printf '%s %s\n' "$$" "$start" > "$lockdir/pid"; then
+        rm -rf "$lockdir" 2>/dev/null || true
+        die "Cannot record lock owner in $lockdir"
+    fi
     LOCK_DIR="$lockdir"
 }
 

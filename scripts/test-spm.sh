@@ -859,6 +859,16 @@ test_mkdir_lock_fallback() {
         return
     fi
 
+    # Read-only commands use the shared-lock path, which must also fall back.
+    if ! PATH="$fakebin:$PATH" "$SPM_BIN" list --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4g" "list failed without flock (shared-lock fallback)"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/spm.lock.d" ]; then
+        test_fail "Scenario 4g" "mkdir lock left behind after shared-lock release"
+        return
+    fi
+
     # A lock dir owned by a dead pid must be taken over, not block forever.
     mkdir -p "$root/var/lib/spm/spm.lock.d"
     printf '999999\n' > "$root/var/lib/spm/spm.lock.d/pid"
@@ -866,7 +876,12 @@ test_mkdir_lock_fallback() {
         test_fail "Scenario 4g" "stale mkdir lock blocked the next command"
         return
     fi
-    test_pass "Scenario 4g: mkdir lock fallback works and stale locks are taken over"
+    # The takeover must lead to a correct removal, not just a zero exit.
+    if [ -e "$root/usr/bin/fallback-cli" ] || [ -d "$root/var/lib/spm/installed/fallback-pkg" ]; then
+        test_fail "Scenario 4g" "package not actually removed after stale-lock takeover"
+        return
+    fi
+    test_pass "Scenario 4g: mkdir lock fallback works (shared + exclusive) and stale locks are taken over"
 }
 
 # -----------------------------------------------------------------------------
