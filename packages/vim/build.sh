@@ -33,12 +33,12 @@ EXPECTED_NCURSES_SHA256="355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e200
 # PR #88): Debian 13, gcc 14.2.0, musl 1.2.5, GNU ld 2.44. Another toolchain is
 # deterministic too but yields other bytes: attach the actual hash and the
 # toolchain versions to the PR and a maintainer updates the pin.
-EXPECTED_PAYLOAD_SHA256="9e8c2e1ef5d707f0a60c152609d3d6534e0436d6a56bfa7b3d6f9a5645a321c0"
+EXPECTED_PAYLOAD_SHA256="22486136045ba5a0c8a5c6a6b10d655e14e4cce0d18fba67a49161a669699c67"
 
 # Runtime data shipped with the editor. Help pages, spell files, translations,
-# tutorials, GUI-only assets and macro/tool scripts are left out: they are
-# large and not needed to edit files. All filetype/syntax/ftplugin/indent files
-# and the bundled runtime packages (netrw, matchit, ...) stay.
+# tutorials, GUI-only assets and macro/tool/printer scripts are left out: they
+# are large and not needed to edit files. All filetype/syntax/ftplugin/indent
+# files and the bundled runtime packages (netrw, matchit, ...) stay.
 VIM_RUNTIME_DIR=usr/share/vim/vim92
 RUNTIME_SKIP="doc spell lang tutor macros print tools bitmaps icons"
 
@@ -112,6 +112,7 @@ verify_payload() {
     if [ "$actual" != "$EXPECTED_PAYLOAD_SHA256" ]; then
         printf 'ERROR: payload %s/x tree sha256 mismatch\nExpected: %s\nGot: %s\n' \
             "$PKG_DIR" "$EXPECTED_PAYLOAD_SHA256" "$actual" >&2
+        printf 'The pin is toolchain-specific (see the comment above): if the toolchain or the sources changed, update the pin in the PR instead of rebuilding again.\n' >&2
         return 1
     fi
 }
@@ -166,7 +167,7 @@ package_payload() {
 
 if [ "$have_payload" = 1 ] && [ "${REBUILD:-0}" != "1" ]; then
     printf 'Using prebuilt vim payload in %s/x\n' "$PKG_DIR"
-    package_payload || { printf 'Rerun with REBUILD=1 to rebuild from the pinned sources.\n' >&2; exit 1; }
+    package_payload || { printf 'Rerun with REBUILD=1 to rebuild from the pinned sources; if the rebuild also mismatches, the toolchain or sources drifted and the pin needs an update.\n' >&2; exit 1; }
     exit 0
 fi
 
@@ -201,7 +202,7 @@ CC="musl-gcc -static" ./configure \
     --without-manpages \
     --with-default-terminfo-dir=/usr/share/terminfo \
     --with-terminfo-dirs=/usr/share/terminfo \
-    --with-fallbacks="dumb,linux,xterm,xterm-256color,screen,vt100,tmux"
+    --with-fallbacks="dumb,linux,xterm,xterm-256color,screen,screen-256color,tmux,tmux-256color,alacritty,kitty,foot,st-256color,vt100"
 make -j"$(nproc)"
 # Skip the full install: it writes the terminfo database to the host prefix.
 make install.libs install.includes
