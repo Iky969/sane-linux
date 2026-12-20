@@ -400,6 +400,16 @@ validate_pkg_name() {
 }
 
 # Recover leftover journals from interrupted power cuts or crashes
+warn_pending_transactions() {
+    local d pending=0
+    for d in "$STAGING_BASE"/tx-*; do
+        [ -d "$d" ] && pending=$((pending + 1))
+    done
+    if [ "$pending" -gt 0 ]; then
+        warn "$pending unfinished spm transaction(s); database state may be stale - run 'spm recover'"
+    fi
+}
+
 recover_interrupted_journals() {
     [ -d "$STAGING_BASE" ] || return 0
     for staging_dir in "$STAGING_BASE"/tx-*; do
@@ -1243,6 +1253,7 @@ cmd_init() {
 
 # Subcommand: list
 cmd_list() {
+    warn_pending_transactions
     acquire_shared_lock
     if [ -d "$INSTALLED_DIR" ]; then
         for pdir in "$INSTALLED_DIR"/*; do
@@ -1266,6 +1277,7 @@ cmd_list() {
 
 # Subcommand: info
 cmd_info() {
+    warn_pending_transactions
     [ $# -ge 1 ] || die "Missing package name for 'info' subcommand"
     local pkg_name="$1"
     validate_pkg_name "$pkg_name"
@@ -1304,6 +1316,7 @@ cmd_info() {
 
 # Subcommand: query
 cmd_query() {
+    warn_pending_transactions
     [ $# -ge 1 ] || die "Missing file path for 'query' subcommand"
     local query_path="$1"
 
