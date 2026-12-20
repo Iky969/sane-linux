@@ -13,9 +13,15 @@ msgexec msgfilter msgfmt msggrep msginit msgmerge msgunfmt msguniq xgettext`
   `C.UTF-8` locales natively; glibc-style locale archives would be dead
   weight. A separate `musl-locales` package would own that, if wanted.
 - **`share/gettext` data files (ITS rules, styles, PO templates)**: without
-  them there is no XML/ITS extraction. This fails closed: `xgettext
-  --language=XML file.xml` exits 1 with `language 'XML' unknown` instead of
-  producing a placeholder file.
+  them there is no XML/ITS support in either direction, and both fail
+  closed instead of producing a placeholder:
+  `xgettext --language=XML file.xml` exits 1 with `language 'XML' unknown`,
+  `msgfmt --xml -l id --template=app.metainfo.xml` exits 1 with
+  `cannot locate ITS rules`.
+- **`libexec/gettext/{user-email,project-id}` and
+  `share/gettext/projects/team-address`**: `msginit` would fall back to
+  `EMAIL@ADDRESS` placeholders (and on musl it also needs a language locale,
+  which only C/C.UTF-8 systems do not provide).
 - **Maintainer helpers** (`gettextize`, `autopoint`, ...) and the LLM
   pretranslation tools (`msgpre`, `spit`).
 

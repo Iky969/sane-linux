@@ -166,8 +166,10 @@ have_payload=0
 # replace $PKG_DIR/x between the pin check and the packager's reads.
 package_payload() {
     local snap tmpout archive rc=0
-    snap="$(mktemp -d)"
-    tmpout="$(mktemp -d)"
+    # Both callers invoke this in an OR list (set -e disabled): guard the
+    # allocations so an empty path can never make cp write toward /x.
+    snap="$(mktemp -d)" || return 1
+    tmpout="$(mktemp -d)" || { rm -rf "$snap"; return 1; }
     if ! cp -a "$PKG_DIR/x" "$snap/x" || ! cp -a "$PKG_DIR/.META" "$snap/.META"; then
         rm -rf "$snap" "$tmpout"
         return 1
