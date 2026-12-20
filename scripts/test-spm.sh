@@ -642,10 +642,15 @@ test_pending_transaction_warning() {
         return
     fi
 
-    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || {
+    local out
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || {
         test_fail "Scenario 4c" "recover failed"
         return
     }
+    if ! printf '%s' "$out" | grep -q "Incomplete staging cleaned"; then
+        test_fail "Scenario 4c" "staging cleanup not reported as cleanup: $out"
+        return
+    fi
 
     err="$("$SPM_BIN" list --root "$root" 2>&1 >/dev/null)"
     if printf '%s' "$err" | grep -q "unfinished spm transaction"; then
@@ -669,11 +674,15 @@ test_recover_partial_failure() {
     mkdir -p "$root/var/lib/spm/staging/tx-zzz-2"
     : > "$root/var/lib/spm/staging/tx-zzz-2/.rollback-incomplete"
 
-    local rc=0
-    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+    local rc=0 out
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
 
     if [ "$rc" -eq 0 ]; then
         test_fail "Scenario 4d" "recover exited 0 although a transaction still needs attention"
+        return
+    fi
+    if ! printf '%s' "$out" | grep -q "still need attention"; then
+        test_fail "Scenario 4d" "summary did not report the remaining transaction: $out"
         return
     fi
     if [ -d "$root/var/lib/spm/staging/tx-aaa-1" ]; then
@@ -759,6 +768,14 @@ test_recover_pending_journal() {
         test_fail "Scenario 4f" "DB advanced past the file phase (must lag, never lead)"
         return
     fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "post-files crash left no live journal"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/kill-target" 2>/dev/null)" != "tool v2" ]; then
+        test_fail "Scenario 4f" "post-files crash did not reach the file phase"
+        return
+    fi
 
     if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
         test_fail "Scenario 4f" "recover failed after post-files crash"
@@ -780,6 +797,10 @@ test_recover_pending_journal() {
         "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
     if ! grep -qx "2.0.0-1" "$ver_file"; then
         test_fail "Scenario 4f" "post-db crash did not leave the DB at v2"
+        return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "post-db crash left no live journal"
         return
     fi
 

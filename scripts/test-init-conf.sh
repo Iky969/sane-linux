@@ -26,7 +26,7 @@ has_service() { grep -qE "^$1:" "$CONF"; }
 
 requires_of() {
     awk -F: -v n="$1" '$1 == n {
-        for (i = 4; i <= NF; i++) if ($i ~ /^requires=/) { sub(/requires=/, "", $i); print $i }
+        for (i = 2; i <= NF; i++) if ($i ~ /^requires=/) { sub(/requires=/, "", $i); print $i }
     }' "$CONF"
 }
 

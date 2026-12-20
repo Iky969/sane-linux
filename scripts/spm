@@ -420,7 +420,11 @@ warn_pending_transactions() {
 
 # Counters filled by recover_interrupted_journals (same shell, under lock).
 RECOVERED_TX=0
+CLEANED_TX=0
 FAILED_TX=0
+# In report mode the guard for an incomplete rollback does not kill the run:
+# every transaction is inspected and the summary reports what is left.
+SPM_RECOVER_REPORT=false
 
 recover_interrupted_journals() {
     [ -d "$STAGING_BASE" ] || return 0
@@ -444,6 +448,11 @@ recover_interrupted_journals() {
         fi
 
         if [ -f "$staging_dir/.rollback-incomplete" ]; then
+            if [ "$SPM_RECOVER_REPORT" = true ]; then
+                warn "Incomplete rollback journal preserved at $staging_dir; manual recovery required"
+                FAILED_TX=$((FAILED_TX + 1))
+                continue
+            fi
             trap on_signal INT TERM
             die "incomplete rollback journal preserved at $staging_dir; manual recovery required"
         fi
@@ -468,15 +477,23 @@ recover_interrupted_journals() {
             if [ "$ROLLBACK_INCOMPLETE" = true ]; then
                 warn "Interrupted transaction still needs recovery; journal preserved at $staging_dir"
                 FAILED_TX=$((FAILED_TX + 1))
-            else
-                rm -rf "$staging_dir"
+            elif mv -fT "$staging_dir/.journal" "$staging_dir/.committed" && rm -rf "$staging_dir"; then
                 warn "Interrupted transaction recovered: rolled back $pkg_name and cleaned $staging_dir"
                 RECOVERED_TX=$((RECOVERED_TX + 1))
+            else
+                warn "Recovery cleanup failed; journal preserved at $staging_dir"
+                FAILED_TX=$((FAILED_TX + 1))
             fi
             trap on_signal INT TERM
         else
             # Interrupted pre-journal staging (Step 4 / .journal.prep) or post-commit cleanup
-            rm -rf "$staging_dir"
+            if rm -rf "$staging_dir"; then
+                warn "Incomplete staging cleaned (no journal): $staging_dir"
+                CLEANED_TX=$((CLEANED_TX + 1))
+            else
+                warn "Staging cleanup failed; will retry: $staging_dir"
+                FAILED_TX=$((FAILED_TX + 1))
+            fi
         fi
     done
 }
@@ -2119,18 +2136,19 @@ cmd_validate_source() {
 cmd_recover() {
     [ $# -eq 0 ] || die "recover takes no arguments"
     # acquire_lock() runs recover_interrupted_journals under the exclusive
-    # lock; the counters are set by that same code path.
+    # lock; the counters are set by that same code path. Report mode keeps
+    # going past a preserved journal so every transaction is inspected.
+    SPM_RECOVER_REPORT=true
     acquire_lock
     release_lock
+    [ "$RECOVERED_TX" -gt 0 ] && log "SPM recovery: $RECOVERED_TX interrupted transaction(s) recovered"
+    [ "$CLEANED_TX" -gt 0 ] && log "SPM recovery: $CLEANED_TX incomplete staging dir(s) cleaned"
     if [ "$FAILED_TX" -gt 0 ]; then
         warn "SPM recovery: $FAILED_TX transaction(s) still need attention"
         return 1
     fi
-    if [ "$RECOVERED_TX" -gt 0 ]; then
-        log "SPM recovery: $RECOVERED_TX interrupted transaction(s) recovered"
-    else
-        log "SPM recovery: nothing to recover"
-    fi
+    [ "$((RECOVERED_TX + CLEANED_TX))" -gt 0 ] || log "SPM recovery: nothing to recover"
+    return 0
 }
 
 case "$SUBCOMMAND" in
