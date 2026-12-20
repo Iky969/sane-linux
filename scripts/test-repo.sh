@@ -13,8 +13,10 @@ FETCH="$REPO_ROOT/scripts/fetch-repo.sh"
 WORK="$(mktemp -d)"
 export SPM_REPO_STATE_DIR="$WORK/state"
 SERVER_PID=""
+SERVER_PID2=""
 cleanup() {
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
+    [ -n "$SERVER_PID2" ] && kill "$SERVER_PID2" 2>/dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -71,6 +73,58 @@ fi
 first="$(printf '%s\n' "$out" | grep -oE '(alpha|beta) ' | head -n1)"
 [ "$first" = "beta " ] && ok "dependency installed before dependent" \
     || bad "dependency installed before dependent (first=$first)"
+
+# Multi-mirror: an unreachable first mirror falls back to the next one.
+out="$(sh "$FETCH" -r http://127.0.0.1:1 -r "$URL" -d "$WORK/dl-mm" -k "$WORK/test.pub" --insecure alpha 2>&1)"
+rc=$?
+if [ $rc -eq 0 ] && [ -f "$WORK/dl-mm/beta-1.0-1-x86_64.spm.tar.xz" ]; then
+    ok "falls back to the next mirror"
+else
+    bad "falls back to the next mirror (rc=$rc) $out"
+fi
+
+# Package failover: the first mirror serves the index but 404s the tarball.
+mkdir -p "$WORK/repo-partial/packages"
+cp "$WORK/repo/index.json" "$WORK/repo/index.json.sig" "$WORK/repo-partial/"
+PORT2=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+(cd "$WORK/repo-partial" && exec python3 -m http.server "$PORT2" --bind 127.0.0.1 >/dev/null 2>&1) &
+SERVER_PID2=$!
+i=0
+while [ $i -lt 20 ]; do
+    curl -fsS "http://127.0.0.1:$PORT2/index.json" >/dev/null 2>&1 && break
+    i=$((i + 1)); sleep 0.2
+done
+out="$(sh "$FETCH" -r "http://127.0.0.1:$PORT2" -r "$URL" -d "$WORK/dl-pf" -k "$WORK/test.pub" --insecure beta 2>&1)"
+rc=$?
+if [ $rc -eq 0 ] && [ -f "$WORK/dl-pf/beta-1.0-1-x86_64.spm.tar.xz" ]; then
+    ok "package falls back to the next mirror"
+else
+    bad "package falls back to the next mirror (rc=$rc) $out"
+fi
+
+# Cross-mirror rollback: a generation accepted from mirror A is enforced on B.
+printf '7\n' > "$SPM_REPO_STATE_DIR/$(printf '%s' "$(grep -v -e '^untrusted comment:' -e '^$' "$WORK/test.pub" | head -n1)" | sha256sum | cut -c1-16).generation"
+out="$(sh "$FETCH" -r "$URL" -r "http://127.0.0.1:$PORT2" -d "$WORK/dl-xm" -k "$WORK/test.pub" --insecure alpha 2>&1)"
+rc=$?
+if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q "possible rollback"; then
+    ok "cross-mirror rollback rejected"
+else
+    bad "cross-mirror rollback rejected (rc=$rc) $out"
+fi
+rm -f "$SPM_REPO_STATE_DIR"/*.generation
+
+# Error split: every mirror unreachable vs every mirror unverifiable.
+out="$(sh "$FETCH" -r http://127.0.0.1:1 -r http://127.0.0.1:2 -d "$WORK/dl-ur" -k "$WORK/test.pub" --insecure aaa 2>&1)"
+printf '%s' "$out" | grep -q "cannot reach any repository mirror" \
+    && ok "unreachable mirrors report a network error" \
+    || bad "unreachable mirrors report a network error: $out"
+cp "$WORK/repo/index.json" "$WORK/index-pre-split.bak"
+printf ' ' >> "$WORK/repo/index.json"
+out="$(sh "$FETCH" -r "$URL" -r "$URL" -d "$WORK/dl-sig" -k "$WORK/test.pub" --insecure aaa 2>&1)"
+printf '%s' "$out" | grep -q "signature verification FAILED" \
+    && ok "unverifiable index reports a signature error" \
+    || bad "unverifiable index reports a signature error: $out"
+cp "$WORK/index-pre-split.bak" "$WORK/repo/index.json"
 
 # Negative helper: run fetch expecting failure with a message pattern.
 expect_fail() {
@@ -155,7 +209,7 @@ expect_fail "expired index" "expired" aaa
 # Rollback: a higher generation was already seen for this repository.
 { header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
 mkdir -p "$SPM_REPO_STATE_DIR"
-printf '7\n' > "$SPM_REPO_STATE_DIR/$(printf '%s' "$URL" | sha256sum | cut -c1-16).generation"
+printf '7\n' > "$SPM_REPO_STATE_DIR/$(printf '%s' "$(grep -v '^untrusted comment:' "$WORK/test.pub" | head -n1)" | sha256sum | cut -c1-16).generation"
 expect_fail "rollback rejected" "possible rollback" aaa
 rm -f "$SPM_REPO_STATE_DIR"/*.generation
 
