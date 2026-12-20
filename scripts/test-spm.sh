@@ -826,6 +826,50 @@ test_recover_pending_journal() {
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 4g: mkdir-lock fallback when flock is unavailable
+# -----------------------------------------------------------------------------
+test_mkdir_lock_fallback() {
+    local tdir="$TEST_TMP/scenario4g"
+    local root="$tdir/root"
+    local fakebin="$tdir/bin"
+    mkdir -p "$root" "$fakebin"
+
+    # A flock that always fails, as on a BusyBox without the applet.
+    printf '#!/bin/sh\nexit 127\n' > "$fakebin/flock"
+    chmod +x "$fakebin/flock"
+
+    local pkg="$tdir/fallback-pkg-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg" "fallback-pkg" "1.0.0" "false" "fallback lock test" \
+        "usr/bin/fallback-cli:tool"
+
+    if ! PATH="$fakebin:$PATH" "$SPM_BIN" init --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4g" "init failed without flock"
+        return
+    fi
+    if ! PATH="$fakebin:$PATH" "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4g" "install failed without flock"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/fallback-cli" ]; then
+        test_fail "Scenario 4g" "payload missing after fallback-lock install"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/spm.lock.d" ]; then
+        test_fail "Scenario 4g" "mkdir lock left behind after release"
+        return
+    fi
+
+    # A lock dir owned by a dead pid must be taken over, not block forever.
+    mkdir -p "$root/var/lib/spm/spm.lock.d"
+    printf '999999\n' > "$root/var/lib/spm/spm.lock.d/pid"
+    if ! PATH="$fakebin:$PATH" "$SPM_BIN" remove fallback-pkg --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4g" "stale mkdir lock blocked the next command"
+        return
+    fi
+    test_pass "Scenario 4g: mkdir lock fallback works and stale locks are taken over"
+}
+
+# -----------------------------------------------------------------------------
 # Scenario 5: Base package file claim
 # -----------------------------------------------------------------------------
 test_base_package_file_claim() {
@@ -4526,6 +4570,7 @@ main() {
     test_recover_partial_failure
     test_recover_idempotent
     test_recover_pending_journal
+    test_mkdir_lock_fallback
     test_base_package_file_claim
     test_bottom_up_removal
     test_rollback_verification

@@ -358,13 +358,64 @@ on_signal() {
 trap cleanup_all EXIT
 trap on_signal INT TERM
 
+# flock is preferred; when the applet/binary is unavailable (minimal
+# systems, early boot) an atomic mkdir lock is used instead so spm and the
+# boot recovery never depend on an optional tool.
+LOCK_DIR=""
+LOCK_MODE=""
+FLOCK_WORKS=""
+
+flock_works() {
+    if [ -z "$FLOCK_WORKS" ]; then
+        if ( exec 8>/dev/null; flock -n -x 8 ) 2>/dev/null; then
+            FLOCK_WORKS=true
+        else
+            FLOCK_WORKS=false
+        fi
+    fi
+    [ "$FLOCK_WORKS" = true ]
+}
+
+lock_dir_acquire() {
+    local lockdir="${LOCK_FILE}.d" pid tries=0
+    while ! mkdir "$lockdir" 2>/dev/null; do
+        pid="$(cat "$lockdir/pid" 2>/dev/null || true)"
+        if [ -z "$pid" ]; then
+            # Holder may be between mkdir and the pid write: give it a moment.
+            tries=$((tries + 1))
+            if [ "$tries" -ge 5 ]; then
+                rm -rf "$lockdir" 2>/dev/null || true
+                tries=0
+            fi
+            sleep 1
+            continue
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            rm -rf "$lockdir" 2>/dev/null || true
+            continue
+        fi
+        tries=$((tries + 1))
+        [ "$tries" -ge 120 ] && die "Timed out waiting for lock $lockdir (held by pid $pid)"
+        sleep 1
+    done
+    printf '%s\n' "$$" > "$lockdir/pid"
+    LOCK_DIR="$lockdir"
+}
+
 acquire_lock() {
     mkdir -p "$SPM_DB_DIR"
     touch "$LOCK_FILE"
-    exec 9>"$LOCK_FILE"
-    if ! flock -n -x "$LOCK_FD" 2>/dev/null; then
-        log "Waiting for exclusive lock on $LOCK_FILE..."
-        flock -x "$LOCK_FD"
+    if flock_works; then
+        exec 9>"$LOCK_FILE"
+        if ! flock -n -x "$LOCK_FD" 2>/dev/null; then
+            log "Waiting for exclusive lock on $LOCK_FILE..."
+            flock -x "$LOCK_FD"
+        fi
+        LOCK_MODE=flock
+    else
+        log "flock unavailable; using mkdir lock ${LOCK_FILE}.d"
+        lock_dir_acquire
+        LOCK_MODE=dir
     fi
     recover_interrupted_journals
 }
@@ -372,13 +423,30 @@ acquire_lock() {
 acquire_shared_lock() {
     mkdir -p "$SPM_DB_DIR"
     touch "$LOCK_FILE"
-    exec 9<"$LOCK_FILE"
-    flock -s "$LOCK_FD"
+    if flock_works; then
+        exec 9<"$LOCK_FILE"
+        flock -s "$LOCK_FD"
+        LOCK_MODE=flock
+    else
+        # No shared primitive without flock: the exclusive fallback is safe,
+        # just stricter.
+        lock_dir_acquire
+        LOCK_MODE=dir
+    fi
 }
 
 release_lock() {
-    flock -u "$LOCK_FD" 2>/dev/null || true
-    { exec 9>&-; } 2>/dev/null || true
+    case "$LOCK_MODE" in
+        flock)
+            flock -u "$LOCK_FD" 2>/dev/null || true
+            { exec 9>&-; } 2>/dev/null || true
+            ;;
+        dir)
+            [ -n "$LOCK_DIR" ] && rm -rf "$LOCK_DIR" 2>/dev/null || true
+            ;;
+    esac
+    LOCK_DIR=""
+    LOCK_MODE=""
 }
 
 # Helper to read key=value manifest
