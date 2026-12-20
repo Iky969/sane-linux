@@ -30,7 +30,7 @@ usage() { sed -n '2,17p' "$0"; }
 while [ $# -gt 0 ]; do
     case "$1" in
         -r|-d|-k|-c)
-            [ $# -ge 2 ] || { printf 'ERROR: option %s requires a value\n' "$1" >&2; usage >&2; exit 1; }
+            [ $# -ge 2 ] && [ -n "$2" ] || { printf 'ERROR: option %s requires a value\n' "$1" >&2; usage >&2; exit 1; }
             case "$1" in
                 -r) MIRRORS="$MIRRORS $2" ;;
                 -d) DEST_DIR="$2" ;;
@@ -118,7 +118,8 @@ for mirror in $MIRRORS; do
     attempt=0
     while [ "$attempt" -lt 3 ]; do
         attempt=$((attempt + 1))
-        # Only a network failure moves on to the next mirror.
+        # A network failure moves on at once; a served-but-unverifiable
+        # index is retried, then the next mirror is tried as well.
         if ! fetch "$mirror/index.json" "$TMP/index.json" || \
            ! fetch "$mirror/index.json.sig" "$TMP/index.json.sig"; then
             printf '  mirror unreachable: %s\n' "$mirror" >&2
@@ -175,19 +176,28 @@ if [ -z "$STATE_DIR" ]; then
 fi
 mkdir -p "$STATE_DIR" || { printf 'ERROR: cannot create state dir %s\n' "$STATE_DIR" >&2; exit 1; }
 # Keyed by the signing key, not the mirror URL: switching mirrors must not
-# reset the downgrade protection.
-PUBKEY_LINE="$(grep -v '^untrusted comment:' "$PUBKEY" | head -n1)"
+# reset the downgrade protection. One key per repository is assumed (a shared
+# key shares the generation floor); use a separate SPM_REPO_STATE_DIR for
+# unrelated repos signed by the same key until the index carries a repo id.
+PUBKEY_LINE="$(grep -v -e '^untrusted comment:' -e '^$' "$PUBKEY" | head -n1)"
+[ -n "$PUBKEY_LINE" ] || { printf 'ERROR: cannot read the public key from %s\n' "$PUBKEY" >&2; exit 1; }
 STATE_FILE="$STATE_DIR/$(printf '%s' "$PUBKEY_LINE" | sha256sum | cut -c1-16).generation"
-if [ -f "$STATE_FILE" ]; then
-    last_generation="$(cat "$STATE_FILE")"
-    case "$last_generation" in
-        ""|*[!0-9]*) printf 'ERROR: corrupt generation state %s\n' "$STATE_FILE" >&2; exit 1 ;;
+# Upgrading from the URL-keyed layout must not reset the floor: read the legacy
+# file too and keep the higher generation.
+LEGACY_STATE_FILE="$STATE_DIR/$(printf '%s' "$REPO_URL" | sha256sum | cut -c1-16).generation"
+last_generation=0
+for state_candidate in "$STATE_FILE" "$LEGACY_STATE_FILE"; do
+    [ -f "$state_candidate" ] || continue
+    seen="$(cat "$state_candidate")"
+    case "$seen" in
+        ""|*[!0-9]*) printf 'ERROR: corrupt generation state %s\n' "$state_candidate" >&2; exit 1 ;;
     esac
-    if [ "$generation" -lt "$last_generation" ]; then
-        printf 'ERROR: possible rollback: index generation %s is older than last seen %s\n' \
-            "$generation" "$last_generation" >&2
-        exit 1
-    fi
+    [ "$seen" -gt "$last_generation" ] && last_generation="$seen"
+done
+if [ "$generation" -lt "$last_generation" ]; then
+    printf 'ERROR: possible rollback: index generation %s is older than last seen %s\n' \
+        "$generation" "$last_generation" >&2
+    exit 1
 fi
 printf '%s\n' "$generation" > "$STATE_FILE.new"
 mv -f "$STATE_FILE.new" "$STATE_FILE"
@@ -200,7 +210,8 @@ mkdir -p "$DL_DIR"
 # Chosen mirror first, then the others: retried only when the download fails
 # (a SHA-256 mismatch below is a hard error).
 download_package() {
-    for mirror in $REPO_URL $MIRRORS; do
+    # $MIRRORS already starts with the chosen mirror and keeps the order.
+    for mirror in $MIRRORS; do
         if fetch "$mirror/$1" "$2"; then
             return 0
         fi
