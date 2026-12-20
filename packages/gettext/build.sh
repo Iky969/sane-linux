@@ -42,6 +42,20 @@ mkdir -p "$OUT_DIR"
 # somewhere else (or be deleted by the next rebuild).
 OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 
+# One build per package at a time: the payload dir ($PKG_DIR/x) and the staging
+# dir are shared between invocations, so overlapping rebuilds would delete each
+# other's trees. Fail fast instead of waiting.
+mkdir -p "$BUILD_ROOT"
+command -v flock >/dev/null 2>&1 || {
+    printf 'ERROR: flock is required to serialize gettext builds\n' >&2
+    exit 1
+}
+exec 9>"$BUILD_ROOT/gettext.lock"
+flock -n 9 || {
+    printf 'ERROR: another gettext build is running (lock %s)\n' "$BUILD_ROOT/gettext.lock" >&2
+    exit 1
+}
+
 is_static_elf() {
     command -v readelf >/dev/null 2>&1 || {
         printf 'ERROR: readelf is required for static ELF verification\n' >&2
@@ -151,19 +165,33 @@ have_payload=0
 # Verify and package the SAME tree: an overlapping build could otherwise
 # replace $PKG_DIR/x between the pin check and the packager's reads.
 package_payload() {
-    local snap rc=0
+    local snap tmpout archive rc=0
     snap="$(mktemp -d)"
+    tmpout="$(mktemp -d)"
     if ! cp -a "$PKG_DIR/x" "$snap/x" || ! cp -a "$PKG_DIR/.META" "$snap/.META"; then
-        rm -rf "$snap"
+        rm -rf "$snap" "$tmpout"
         return 1
     fi
     if ! verify_payload "$snap/x"; then
-        rm -rf "$snap"
+        rm -rf "$snap" "$tmpout"
         return 1
     fi
-    "$REPO_ROOT/scripts/build-package.sh" --source "$snap" --output "$OUT_DIR" || rc=$?
+    # Pack into a private directory and only publish the archive after the
+    # packager succeeded: a failed or interrupted build never leaves a partial
+    # archive under the final name, and never replaces the previous one.
+    "$REPO_ROOT/scripts/build-package.sh" --source "$snap" --output "$tmpout" || rc=$?
     rm -rf "$snap"
-    return $rc
+    if [ "$rc" -ne 0 ]; then
+        rm -rf "$tmpout"
+        return "$rc"
+    fi
+    for archive in "$tmpout"/*; do
+        [ -f "$archive" ] || continue
+        mv -f "$archive" "$OUT_DIR/" || rc=1
+        [ "$rc" -ne 0 ] || printf 'Built %s\n' "$OUT_DIR/$(basename "$archive")"
+    done
+    rm -rf "$tmpout"
+    return "$rc"
 }
 
 if [ "$have_payload" = 1 ] && [ "${REBUILD:-0}" != "1" ]; then
@@ -179,13 +207,11 @@ command -v musl-gcc >/dev/null 2>&1 || {
 }
 fetch_verified "$URL" "$TARBALL" "$EXPECTED_SHA256"
 
-SRC_DIR="$BUILD_ROOT/gettext-$GETTEXT_VERSION"
-# Fresh unpack in a private directory so a stale or concurrent tree is never reused.
+# Private source tree per invocation: a shared $BUILD_ROOT/gettext-<ver> would
+# let a concurrent build rm -rf the tree another build is compiling in.
 UNPACK_DIR="$(mktemp -d "$BUILD_ROOT/gettext-unpack.XXXXXX")"
 tar -xJf "$TARBALL" -C "$UNPACK_DIR"
-rm -rf "$SRC_DIR"
-mv "$UNPACK_DIR/gettext-$GETTEXT_VERSION" "$SRC_DIR"
-rm -rf "$UNPACK_DIR"
+SRC_DIR="$UNPACK_DIR/gettext-$GETTEXT_VERSION"
 cd "$SRC_DIR"
 
 # -idirafter: musl-gcc does not search the host include dirs, but the kernel
@@ -219,8 +245,7 @@ LDFLAGS="-static-pie" \
 make -j"$(nproc)"
 
 # Stage the upstream install and curate: only the tools and their man pages.
-STAGE="$BUILD_ROOT/gettext-stage"
-rm -rf "$STAGE"
+STAGE="$(mktemp -d "$BUILD_ROOT/gettext-stage.XXXXXX")"
 make install DESTDIR="$STAGE"
 
 rm -rf "$PKG_DIR/x"
@@ -238,3 +263,4 @@ find "$PKG_DIR/x" -type f -perm -u+x -exec chmod 0755 {} +
 # source/flags change must not silently ship different bytes. Packaging runs
 # on the same verified snapshot.
 package_payload || exit 1
+rm -rf "$STAGE"
