@@ -144,6 +144,13 @@ if [ "$verified" -ne 1 ]; then
     exit 1
 fi
 printf 'Using mirror: %s\n' "$REPO_URL"
+# Download order: the mirror that just served the verified index first, then
+# the others exactly once.
+MIRROR_ORDER="$REPO_URL"
+for mirror in $MIRRORS; do
+    [ "$mirror" = "$REPO_URL" ] && continue
+    MIRROR_ORDER="$MIRROR_ORDER $mirror"
+done
 
 
 # 3. Parse and validate the signed index, then resolve the dependency order.
@@ -210,9 +217,7 @@ mkdir -p "$DL_DIR"
 # Chosen mirror first, then the others: retried only when the download fails
 # (a SHA-256 mismatch below is a hard error).
 download_package() {
-    # The mirror that just verified the index goes first, then the rest.
-    for mirror in $REPO_URL $MIRRORS; do
-        [ "$mirror" = "$REPO_URL" ] && [ "$mirror" != "${MIRRORS%% *}" ] && continue
+    for mirror in $MIRROR_ORDER; do
         if fetch "$mirror/$1" "$2"; then
             return 0
         fi
