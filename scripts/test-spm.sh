@@ -625,6 +625,101 @@ test_recover_subcommand() {
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 4c: read-only commands warn while a transaction is pending
+# -----------------------------------------------------------------------------
+test_pending_transaction_warning() {
+    local tdir="$TEST_TMP/scenario4c"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    mkdir -p "$root/var/lib/spm/staging/tx-pending-1"
+
+    local err
+    err="$("$SPM_BIN" list --root "$root" 2>&1 >/dev/null)"
+    if ! printf '%s' "$err" | grep -q "unfinished spm transaction"; then
+        test_fail "Scenario 4c" "no pending-transaction warning: $err"
+        return
+    fi
+
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || {
+        test_fail "Scenario 4c" "recover failed"
+        return
+    }
+
+    err="$("$SPM_BIN" list --root "$root" 2>&1 >/dev/null)"
+    if printf '%s' "$err" | grep -q "unfinished spm transaction"; then
+        test_fail "Scenario 4c" "warning persists after recover"
+        return
+    fi
+    test_pass "Scenario 4c: read-only commands warn on pending transactions until recover"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4d: partial recovery (some cleaned, one failed) exits non-zero and
+# keeps the failed journal for manual handling
+# -----------------------------------------------------------------------------
+test_recover_partial_failure() {
+    local tdir="$TEST_TMP/scenario4d"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    mkdir -p "$root/var/lib/spm/staging/tx-aaa-1/.committed"
+    mkdir -p "$root/var/lib/spm/staging/tx-zzz-2"
+    : > "$root/var/lib/spm/staging/tx-zzz-2/.rollback-incomplete"
+
+    local rc=0
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 4d" "recover exited 0 although a transaction still needs attention"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/staging/tx-aaa-1" ]; then
+        test_fail "Scenario 4d" "recoverable transaction was not cleaned"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/staging/tx-zzz-2" ]; then
+        test_fail "Scenario 4d" "failed journal was deleted (it is the evidence for manual recovery)"
+        return
+    fi
+    test_pass "Scenario 4d: partial recovery exits non-zero and preserves the failed journal"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4e: recover is idempotent and rejects extra arguments
+# -----------------------------------------------------------------------------
+test_recover_idempotent() {
+    local tdir="$TEST_TMP/scenario4e"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+
+    local out rc=0
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 4e" "first recover rc=$rc"
+        return
+    fi
+
+    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] || ! printf '%s' "$out" | grep -q "nothing to recover"; then
+        test_fail "Scenario 4e" "second recover is not a no-op rc=$rc out=$out"
+        return
+    fi
+
+    rc=0
+    "$SPM_BIN" recover extra-arg --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 4e" "recover accepted an extra argument"
+        return
+    fi
+    test_pass "Scenario 4e: recover is idempotent and rejects extra arguments"
+}
+
+# -----------------------------------------------------------------------------
 # Scenario 5: Base package file claim
 # -----------------------------------------------------------------------------
 test_base_package_file_claim() {
@@ -4321,6 +4416,9 @@ main() {
     test_symlink_escape_attack
     test_file_collision_user_packages
     test_recover_subcommand
+    test_pending_transaction_warning
+    test_recover_partial_failure
+    test_recover_idempotent
     test_base_package_file_claim
     test_bottom_up_removal
     test_rollback_verification
