@@ -236,6 +236,11 @@ spm remove sane-hello [--root <path>]
 
 A crash before the sentinel is rolled back automatically (files and database restored from the journal by `spm recover`, also run at boot); after the sentinel, recovery only purges the trash.
 
+Explicit semantics:
+- Removal is a purge: payload files under `/etc` are removed too, including user edits. A crash before the sentinel restores them together with their edits.
+- Trash moves use `rename(2)`; if the target lives on another filesystem (e.g. `/boot`), spm falls back to copy+unlink - a crash in between keeps the original file, never a lost one.
+- After a post-sentinel crash, recovery purges the trash; empty directories left behind are accepted as harmless leftovers (they are pruned on a normal commit).
+
 ---
 
 ### 4.7 `spm recover`

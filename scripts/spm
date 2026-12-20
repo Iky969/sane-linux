@@ -194,6 +194,8 @@ do_rollback() {
                 if ! mkdir -p "$(dirname "$rdst")" 2>/dev/null || \
                    ! mv -fT "$bfile" "$rdst" 2>/dev/null; then
                     rollback_fail "$brel"
+                else
+                    spm_test_crash rollback-mid
                 fi
             done < "$restore_list" || rollback_fail "cannot read backup file list"
         fi
@@ -495,6 +497,8 @@ validate_pkg_name() {
 # set): lets the suite kill a transaction exactly at a phase boundary.
 spm_test_crash() {
     [ "${SPM_TEST_CRASH_AT:-}" = "$1" ] || return 0
+    # Only a test rootfs may trigger this: a normal installation has no marker.
+    [ -f "${TARGET_ROOT}/.spm-test-root" ] || return 0
     [ "${SPM_TEST_CRASH_MODE:-exit}" = kill ] && kill -KILL $$
     exit 137
 }
@@ -2022,6 +2026,22 @@ install_package() {
 }
 
 # Subcommand: remove
+move_to_trash() {
+    local dst="$1" trash="$2" tdir ddir
+    mv -fT "$dst" "$trash" 2>/dev/null && return 0
+    tdir="$(dirname "$trash")"
+    ddir="$(dirname "$dst")"
+    mkdir -p "$tdir" || return 1
+    # Only fall back to copy+unlink when the target really is another device.
+    if [ "$(stat -c %d "$ddir" 2>/dev/null)" != "$(stat -c %d "$tdir" 2>/dev/null)" ]; then
+        cp -a "$dst" "$trash.tmp.$$" || { rm -rf "$trash.tmp.$$"; return 1; }
+        mv -fT "$trash.tmp.$$" "$trash" || { rm -rf "$trash.tmp.$$"; return 1; }
+        rm -f "$dst" || return 1
+        return 0
+    fi
+    return 1
+}
+
 cmd_remove() {
     [ $# -ge 1 ] || die "Missing package name for 'remove' subcommand"
     local pkg_name=""
@@ -2084,6 +2104,7 @@ cmd_remove() {
     local STAGING_DIR="$STAGING_BASE/tx-$pkg_name-$$"
     rm -rf "$STAGING_DIR"
     mkdir -p "$STAGING_DIR" || { release_lock; die "Cannot create transaction directory"; }
+    chmod 700 "$STAGING_DIR" || { rm -rf "$STAGING_DIR"; release_lock; die "Cannot secure transaction directory"; }
     CURRENT_STAGING_DIR="$STAGING_DIR"
 
     local ROLLBACK_PREP="$STAGING_DIR/.journal.prep"
@@ -2116,6 +2137,8 @@ cmd_remove() {
     if [ -f "$pkg_installed_dir/depends" ]; then
         cp -p "$pkg_installed_dir/depends" "$STAGING_DIR/.depends" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Cannot snapshot dependency list"; }
     fi
+
+    spm_test_crash remove-prep
 
     mv -fT "$ROLLBACK_PREP" "$ROLLBACK_JOURNAL" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Failed to activate removal journal"; }
     CURRENT_PKG_NAME="$pkg_name"
@@ -2151,6 +2174,7 @@ cmd_remove() {
     fi
 
     rm -f "$RDEPS_DIR/$pkg_name" 2>/dev/null || true
+    spm_test_crash remove-mid-detach
     rm -rf "$pkg_installed_dir" || rollback_transaction
 
     spm_test_crash remove-post-detach
@@ -2167,6 +2191,7 @@ cmd_remove() {
             print n "\t" is_dir "\t" orig
         }' "$STAGING_DIR/.files_list" | sort -k1,1nr -k2,2nr | cut -f3- > "$tmp_sorted_rem" || rollback_transaction
 
+        local moved=0
         while IFS= read -r p || [ -n "$p" ]; do
             [ -n "$p" ] || continue
             case "$p" in
@@ -2174,10 +2199,17 @@ cmd_remove() {
             esac
             local clean_p="${p#/}"
             local dst_path="${TARGET_ROOT}/${clean_p}"
+            # The filesystem may have changed since install: refuse a path
+            # whose parent resolves outside the target root.
+            verify_destination_path_safety "$clean_p" || rollback_transaction
+            # Already missing (deleted by hand): nothing to trash, the DB
+            # record still gets detached.
             if [ -f "$dst_path" ] || [ -L "$dst_path" ]; then
                 local trash_path="$ROLLBACK_BACKUP/$clean_p"
                 mkdir -p "$(dirname "$trash_path")" || rollback_transaction
-                mv -fT "$dst_path" "$trash_path" || rollback_transaction
+                move_to_trash "$dst_path" "$trash_path" || rollback_transaction
+                moved=$((moved + 1))
+                spm_test_crash "remove-trash-$moved"
             fi
         done < "$tmp_sorted_rem"
         rm -f "$tmp_sorted_rem"
@@ -2188,6 +2220,7 @@ cmd_remove() {
     log "Step 3/3: Committing removal..."
     mv -fT "$ROLLBACK_JOURNAL" "$STAGING_DIR/.committed" || rollback_transaction
     IN_TRANSACTION=false
+    spm_test_crash remove-post-commit
 
     # Directory list for the post-commit prune (the staging tree goes away).
     local tmp_dirs_rem=""
