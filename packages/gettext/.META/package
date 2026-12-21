@@ -1,0 +1,7 @@
+name=gettext
+version=1.0
+release=1
+arch=x86_64
+description=GNU gettext tools (tools-only: 18 msg*/xgettext binaries + man pages; no locale archive, no ITS/XML data - xgettext --language=XML fails closed)
+dependencies=musl
+base=false
