@@ -334,6 +334,7 @@ cleanup_all() {
     trap '' INT TERM
 
     [ -z "$VALIDATE_SOURCE_TMP" ] || { rm -f "$VALIDATE_SOURCE_TMP"; VALIDATE_SOURCE_TMP=""; }
+    [ -z "$PROBE_TMP" ] || { rm -f "$PROBE_TMP"; PROBE_TMP=""; }
     if [ "${IN_TRANSACTION:-false}" = true ]; then
         IN_TRANSACTION=false
         do_rollback "${CURRENT_STAGING_DIR:-}" "${CURRENT_PKG_NAME:-}" || true
@@ -364,6 +365,7 @@ trap on_signal INT TERM
 LOCK_DIR=""
 LOCK_MODE=""
 FLOCK_WORKS=""
+PROBE_TMP=""
 
 flock_works() {
     if [ -z "$FLOCK_WORKS" ]; then
@@ -371,12 +373,19 @@ flock_works() {
         # /dev/null) races - one probe blocks another and the loser wrongly
         # concludes flock is unavailable, then takes the mkdir lock which a
         # flock holder does not exclude.
-        local probe rc
-        probe="$(mktemp "${TMPDIR:-/tmp}/spm-flock-probe.XXXXXX")" || { FLOCK_WORKS=false; return 1; }
-        ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null
-        rc=$?
+        local probe
+        # A failed allocation is transient (e.g. full disk): do not cache it.
+        probe="$(mktemp "${TMPDIR:-/tmp}/spm-flock-probe.XXXXXX")" || return 1
+        PROBE_TMP="$probe"
+        # Explicit if, no bare command under errexit: a missing flock must
+        # mean fallback, never an abort.
+        if ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null; then
+            FLOCK_WORKS=true
+        else
+            FLOCK_WORKS=false
+        fi
         rm -f "$probe"
-        if [ "$rc" -eq 0 ]; then FLOCK_WORKS=true; else FLOCK_WORKS=false; fi
+        PROBE_TMP=""
     fi
     [ "$FLOCK_WORKS" = true ]
 }
