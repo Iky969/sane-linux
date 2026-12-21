@@ -367,11 +367,16 @@ FLOCK_WORKS=""
 
 flock_works() {
     if [ -z "$FLOCK_WORKS" ]; then
-        if ( exec 8>/dev/null; flock -n -x 8 ) 2>/dev/null; then
-            FLOCK_WORKS=true
-        else
-            FLOCK_WORKS=false
-        fi
+        # Probe on a PRIVATE file: every process locking the same inode (e.g.
+        # /dev/null) races - one probe blocks another and the loser wrongly
+        # concludes flock is unavailable, then takes the mkdir lock which a
+        # flock holder does not exclude.
+        local probe rc
+        probe="$(mktemp "${TMPDIR:-/tmp}/spm-flock-probe.XXXXXX")" || { FLOCK_WORKS=false; return 1; }
+        ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null
+        rc=$?
+        rm -f "$probe"
+        if [ "$rc" -eq 0 ]; then FLOCK_WORKS=true; else FLOCK_WORKS=false; fi
     fi
     [ "$FLOCK_WORKS" = true ]
 }
