@@ -356,6 +356,7 @@ cleanup_all() {
     trap '' INT TERM
 
     [ -z "$VALIDATE_SOURCE_TMP" ] || { rm -f "$VALIDATE_SOURCE_TMP"; VALIDATE_SOURCE_TMP=""; }
+    [ -z "$PROBE_TMP" ] || { rm -f "$PROBE_TMP"; PROBE_TMP=""; }
     rm -f "$SPM_DB_DIR"/.sorted_depth.$$ "$SPM_DB_DIR"/.sorted_depth.$$.sorted \
           "$SPM_DB_DIR"/.sorted_rem.$$ "$SPM_DB_DIR"/.dirs_rem.$$ 2>/dev/null || true
     if [ "${IN_TRANSACTION:-false}" = true ]; then
@@ -388,6 +389,7 @@ trap on_signal INT TERM
 LOCK_DIR=""
 LOCK_MODE=""
 FLOCK_WORKS=""
+PROBE_TMP=""
 JOURNAL_TMP_DIR=""
 
 flock_works() {
@@ -399,15 +401,18 @@ flock_works() {
         local probe
         # Same directory (and filesystem) as the real lock: flock support is a
         # property of the filesystem, and $SPM_DB_DIR exists by now.
-        # A failed allocation is transient: do not cache it.
+        # A failed allocation is transient (e.g. full disk): do not cache it.
         probe="$(mktemp "${LOCK_FILE}.probe.XXXXXX")" || return 1
-        # Explicit if: a missing flock must mean fallback, never an abort.
+        PROBE_TMP="$probe"
+        # Explicit if, no bare command under errexit: a missing flock must
+        # mean fallback, never an abort.
         if ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null; then
             FLOCK_WORKS=true
         else
             FLOCK_WORKS=false
         fi
         rm -f "$probe"
+        PROBE_TMP=""
     fi
     [ "$FLOCK_WORKS" = true ]
 }
