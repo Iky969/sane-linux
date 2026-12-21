@@ -1,0 +1,7 @@
+name=screen
+version=5.0.3
+release=1
+arch=x86_64
+description=GNU Screen terminal multiplexer (static musl build, bundled ncurses; PAM, utmp and telnet disabled)
+dependencies=musl
+base=false
