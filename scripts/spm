@@ -149,6 +149,24 @@ rollback_fail() {
     ROLLBACK_INCOMPLETE=true
 }
 
+# Restore one backup entry to its live path. Same device: plain rename.
+# Cross-device (e.g. a /boot partition): copy next to the destination, publish
+# by rename, then drop the backup - a kill mid-copy leaves the destination at
+# its previous state instead of a truncated file.
+restore_backup_file() {
+    local src="$1" dst="$2" tmp
+    if [ "$(stat -c %d "$(dirname "$src")" 2>/dev/null)" = "$(stat -c %d "$(dirname "$dst")" 2>/dev/null)" ]; then
+        mv -fT "$src" "$dst" 2>/dev/null
+        return $?
+    fi
+    tmp="$(dirname "$dst")/.spm-restore.$$"
+    rm -rf "$tmp"
+    cp -a "$src" "$tmp" || { rm -rf "$tmp"; return 1; }
+    mv -fT "$tmp" "$dst" || { rm -rf "$tmp"; return 1; }
+    rm -f "$src"
+    return 0
+}
+
 do_rollback() {
     local staging_dir="${1:-$CURRENT_STAGING_DIR}"
     local pkg="${2:-$CURRENT_PKG_NAME}"
@@ -192,7 +210,7 @@ do_rollback() {
                 local brel="${bfile#"$rbackup"/}"
                 local rdst="${TARGET_ROOT}/$brel"
                 if ! mkdir -p "$(dirname "$rdst")" 2>/dev/null || \
-                   ! mv -fT "$bfile" "$rdst" 2>/dev/null; then
+                   ! restore_backup_file "$bfile" "$rdst"; then
                     rollback_fail "$brel"
                 else
                     spm_test_crash rollback-mid
@@ -377,7 +395,9 @@ flock_works() {
         # concludes flock is unavailable, then takes the mkdir lock which a
         # flock holder does not exclude.
         local probe rc
-        probe="$(mktemp "${TMPDIR:-/tmp}/spm-flock-probe.XXXXXX")" || { FLOCK_WORKS=false; return 1; }
+        # Same directory (and filesystem) as the real lock: flock support is a
+        # property of the filesystem, and $SPM_DB_DIR exists by now.
+        probe="$(mktemp "${LOCK_FILE}.probe.XXXXXX")" || { FLOCK_WORKS=false; return 1; }
         ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null
         rc=$?
         rm -f "$probe"
