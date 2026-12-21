@@ -336,6 +336,8 @@ cleanup_all() {
     trap '' INT TERM
 
     [ -z "$VALIDATE_SOURCE_TMP" ] || { rm -f "$VALIDATE_SOURCE_TMP"; VALIDATE_SOURCE_TMP=""; }
+    rm -f "$SPM_DB_DIR"/.sorted_depth.$$ "$SPM_DB_DIR"/.sorted_depth.$$.sorted \
+          "$SPM_DB_DIR"/.sorted_rem.$$ "$SPM_DB_DIR"/.dirs_rem.$$ 2>/dev/null || true
     if [ "${IN_TRANSACTION:-false}" = true ]; then
         IN_TRANSACTION=false
         do_rollback "${CURRENT_STAGING_DIR:-}" "${CURRENT_PKG_NAME:-}" || true
@@ -366,6 +368,7 @@ trap on_signal INT TERM
 LOCK_DIR=""
 LOCK_MODE=""
 FLOCK_WORKS=""
+JOURNAL_TMP_DIR=""
 
 flock_works() {
     if [ -z "$FLOCK_WORKS" ]; then
@@ -2041,7 +2044,11 @@ move_to_trash() {
         mv -fT "$dst" "$trash" 2>/dev/null
         return $?
     fi
-    tmp="${trash}.tmp.$$"
+    # The in-progress copy must stay OUTSIDE backup/: do_rollback restores
+    # every entry under backup/, so a partial copy there would be treated as
+    # a complete backup. Journal dir and backup/ are on the same filesystem,
+    # so the publish below is a rename.
+    tmp="${JOURNAL_TMP_DIR}/trash.$$"
     rm -rf "$tmp"
     cp -a "$dst" "$tmp" || { rm -rf "$tmp"; return 1; }
     mv -fT "$tmp" "$trash" || { rm -rf "$tmp"; return 1; }
@@ -2150,6 +2157,8 @@ cmd_remove() {
     mv -fT "$ROLLBACK_PREP" "$ROLLBACK_JOURNAL" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Failed to activate removal journal"; }
     CURRENT_PKG_NAME="$pkg_name"
     IN_TRANSACTION=true
+    JOURNAL_TMP_DIR="$ROLLBACK_JOURNAL/.trash_tmp"
+    mkdir -p "$JOURNAL_TMP_DIR" || rollback_transaction
 
     log "Step 1/3: Detaching database records..."
     if [ -f "$STAGING_DIR/.depends" ]; then
@@ -2339,6 +2348,9 @@ cmd_recover() {
     SPM_RECOVER_REPORT=true
     acquire_lock
     release_lock
+    # No other spm can be running under the lock: leftovers of dead processes.
+    rm -f "$SPM_DB_DIR"/.sorted_depth.* "$SPM_DB_DIR"/.sorted_depth.*.sorted \
+          "$SPM_DB_DIR"/.sorted_rem.* "$SPM_DB_DIR"/.dirs_rem.* 2>/dev/null || true
     [ "$RECOVERED_TX" -gt 0 ] && log "SPM recovery: $RECOVERED_TX interrupted transaction(s) recovered"
     [ "$CLEANED_TX" -gt 0 ] && log "SPM recovery: $CLEANED_TX incomplete staging dir(s) cleaned"
     if [ "$FAILED_TX" -gt 0 ]; then
