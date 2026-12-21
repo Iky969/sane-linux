@@ -2076,8 +2076,11 @@ move_to_trash() {
     # journal temp dir, which is on the same mount as backup/.
     tmp="${JOURNAL_TMP_DIR}/trash.$$"
     rm -rf "$tmp"
-    mv -fT "$dst" "$tmp" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+    # copy -> publish -> unlink: the live file is untouched until a COMPLETE
+    # backup has been published, so a kill at any point loses nothing.
+    cp -a "$dst" "$tmp" || { rm -rf "$tmp"; return 1; }
     mv -fT "$tmp" "$trash" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+    rm -f "$dst" || return 1
     return 0
 }
 
