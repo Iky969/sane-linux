@@ -1150,38 +1150,101 @@ test_force_remove_crash() {
     mkdir -p "$root"
     : > "$root/.spm-test-root"
 
+    # Manifest hash of the DB: fails when an expected file is missing, and the
+    # file names are part of the hashed manifest so a swap or loss is visible.
+    db_manifest() {
+        local db="$1/var/lib/spm" f line manifest=""
+        for f in providers world; do
+            [ -f "$db/$f" ] || return 1
+            line="$(sha256sum "$db/$f")" || return 1
+            manifest="$manifest$f ${line%% *}
+"
+        done
+        for f in $(cd "$db" && find rdeps -type f | LC_ALL=C sort); do
+            line="$(sha256sum "$db/$f")" || return 1
+            manifest="$manifest$f ${line%% *}
+"
+        done
+        printf '%s' "$manifest" | sha256sum | cut -d' ' -f1
+    }
+
+    local pkg_dep="$tdir/test-dep-1.0.0-1-x86_64.spm.tar.xz"
     local pkg="$tdir/test-force-1.0.0-1-x86_64.spm.tar.xz"
-    python_pkg_helper create_valid "$pkg" "test-force" "1.0.0" "true" "force crash fixture" \
+    python_pkg_helper create_valid "$pkg_dep" "test-dep" "1.0.0" "false" "dep fixture" \
+        "usr/lib/libdep-test.so:dep"
+    python_pkg_helper create_with_deps "$pkg" "test-force" "1.0.0" "test-dep" \
         "usr/bin/force-tool:force tool" "usr/share/force/data:data"
 
     "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg_dep" --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4m" "dep install failed"; return; }
     "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4m" "install failed"; return; }
 
-    local prov_ref world_ref rdeps_ref
-    prov_ref="$(sha256sum "$root/var/lib/spm/providers" | cut -d' ' -f1)"
-    world_ref="$(sha256sum "$root/var/lib/spm/world" | cut -d' ' -f1)"
-    rdeps_ref="$(cd "$root/var/lib/spm/rdeps" && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)"
+    # The initial state must really contain the entries the rollback restores.
+    if ! grep -q "force-tool" "$root/var/lib/spm/providers" ||
+       ! grep -q "test-force" "$root/var/lib/spm/rdeps/test-dep" ||
+       ! grep -q "test-force" "$root/var/lib/spm/world"; then
+        test_fail "Scenario 4m" "initial DB state is missing the entries under test"
+        return
+    fi
+    local db_ref
+    db_ref="$(db_manifest "$root")" || { test_fail "Scenario 4m" "cannot snapshot DB"; return; }
 
-    # Crash with files already in the trash: recovery must restore EVERYTHING.
+    # --- Phase 1: crash with at least one payload already in the trash ------
     SPM_TEST_CRASH_AT=remove-trash-1 SPM_TEST_CRASH_MODE=kill \
         "$SPM_BIN" remove --force test-force --root "$root" >/dev/null 2>&1 || true
-    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4m" "recover failed"; return; }
-    if [ "$(cat "$root/usr/bin/force-tool" 2>/dev/null)" != "force tool" ] ||
-       [ ! -d "$root/var/lib/spm/installed/test-force" ] ||
-       [ "$(sha256sum "$root/var/lib/spm/providers" | cut -d' ' -f1)" != "$prov_ref" ] ||
-       [ "$(sha256sum "$root/var/lib/spm/world" | cut -d' ' -f1)" != "$world_ref" ] ||
-       [ "$(cd "$root/var/lib/spm/rdeps" && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)" != "$rdeps_ref" ]; then
-        test_fail "Scenario 4m" "rollback after forced-remove crash did not restore the full package state"
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4m" "phase 1: no live journal (crash did not reach the trash phase)"
+        return
+    fi
+    if ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1; then
+        test_fail "Scenario 4m" "phase 1: sentinel already written"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/installed/test-force" ]; then
+        test_fail "Scenario 4m" "phase 1: DB not detached before the crash"
+        return
+    fi
+    local gone=0 f
+    for f in usr/bin/force-tool usr/share/force/data; do
+        [ -e "$root/$f" ] || gone=$((gone + 1))
+    done
+    if [ "$gone" -eq 0 ] || [ "$gone" -eq 2 ]; then
+        test_fail "Scenario 4m" "phase 1: expected exactly one payload in the trash, gone=$gone"
         return
     fi
 
-    # Crash after the sentinel: recovery only purges the trash.
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4m" "recover failed"; return; }
+    if [ "$(cat "$root/usr/bin/force-tool" 2>/dev/null)" != "force tool" ] ||
+       [ "$(cat "$root/usr/share/force/data" 2>/dev/null)" != "data" ] ||
+       [ ! -d "$root/var/lib/spm/installed/test-force" ]; then
+        test_fail "Scenario 4m" "rollback did not restore every payload"
+        return
+    fi
+    if [ "$(db_manifest "$root")" != "$db_ref" ]; then
+        test_fail "Scenario 4m" "rollback did not restore the DB (providers/world/rdeps)"
+        return
+    fi
+    if ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4m" "journal not cleaned after rollback"
+        return
+    fi
+
+    # --- Phase 2: crash after the sentinel, before the purge ----------------
     SPM_TEST_CRASH_AT=remove-post-commit SPM_TEST_CRASH_MODE=kill \
         "$SPM_BIN" remove --force test-force --root "$root" >/dev/null 2>&1 || true
     if [ -d "$root/var/lib/spm/installed/test-force" ]; then
-        test_fail "Scenario 4m" "post-commit crash: DB not detached"
+        test_fail "Scenario 4m" "phase 2: DB not detached"
         return
     fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1; then
+        test_fail "Scenario 4m" "phase 2: no sentinel (removal did not crash where expected)"
+        return
+    fi
+    if [ -z "$(find "$root/var/lib/spm/staging" -name 'force-tool' 2>/dev/null)" ]; then
+        test_fail "Scenario 4m" "phase 2: payload not in the trash"
+        return
+    fi
+
     "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4m" "recover failed (post-commit)"; return; }
     if [ -e "$root/usr/bin/force-tool" ] || [ -d "$root/var/lib/spm/installed/test-force" ]; then
         test_fail "Scenario 4m" "post-commit recovery resurrected the removed package"
@@ -1191,7 +1254,7 @@ test_force_remove_crash() {
         test_fail "Scenario 4m" "post-commit recovery left the trash behind"
         return
     fi
-    test_pass "Scenario 4m: forced remove crashes are rolled back or purged according to the sentinel"
+    test_pass "Scenario 4m: forced-remove crashes are rolled back (payload + DB) or purged according to the sentinel"
 }
 
 # -----------------------------------------------------------------------------
@@ -1205,7 +1268,9 @@ test_real_base_metadata() {
             test_fail "Scenario 4n" "missing metadata for $p"
             return
         fi
-        if ! grep -qx "base=true" "$file"; then
+        # Same contract as spm's get_val: first base= line, value after the
+        # first '=', only CR/LF stripped (trailing spaces are NOT valid).
+        if [ "$(grep -E "^[[:space:]]*base=" "$file" | head -n 1 | cut -d= -f2- | tr -d '\r\n')" != "true" ]; then
             test_fail "Scenario 4n" "$p is not marked base=true (remove would not be guarded)"
             return
         fi
