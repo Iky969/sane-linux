@@ -1087,6 +1087,133 @@ test_remove_crash_matrix() {
 }
 
 # -----------------------------------------------------------------------------
+# Scenario 4j: base guard on a fixture - refused without force, nothing touched
+# -----------------------------------------------------------------------------
+test_base_guard_fixture() {
+    local tdir="$TEST_TMP/scenario4j"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    local pkg="$tdir/test-base-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg" "test-base" "1.0.0" "true" "base fixture" \
+        "usr/bin/base-tool:base tool"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4j" "install failed"; return; }
+
+    local before_prov before_world
+    before_prov="$(sha256sum "$root/var/lib/spm/providers" 2>/dev/null | cut -d' ' -f1)"
+    before_world="$(sha256sum "$root/var/lib/spm/world" 2>/dev/null | cut -d' ' -f1)"
+
+    local rc=0 out
+    out="$("$SPM_BIN" remove test-base --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        test_fail "Scenario 4j" "expected exit 1 for base package without --force, got $rc"
+        return
+    fi
+    if ! printf '%s' "$out" | grep -q "base system package"; then
+        test_fail "Scenario 4j" "rejection message unclear: $out"
+        return
+    fi
+    if [ ! -f "$root/usr/bin/base-tool" ] || [ ! -d "$root/var/lib/spm/installed/test-base" ]; then
+        test_fail "Scenario 4j" "base guard touched files or DB"
+        return
+    fi
+    if ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4j" "base guard started a transaction"
+        return
+    fi
+    if [ "$(sha256sum "$root/var/lib/spm/providers" 2>/dev/null | cut -d' ' -f1)" != "$before_prov" ] ||
+       [ "$(sha256sum "$root/var/lib/spm/world" 2>/dev/null | cut -d' ' -f1)" != "$before_world" ]; then
+        test_fail "Scenario 4j" "base guard changed the DB"
+        return
+    fi
+
+    # --force bypasses the base guard
+    if ! "$SPM_BIN" remove --force test-base --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4j" "--force did not bypass the base guard"
+        return
+    fi
+    if [ -e "$root/usr/bin/base-tool" ] || [ -d "$root/var/lib/spm/installed/test-base" ]; then
+        test_fail "Scenario 4j" "forced remove left files or records"
+        return
+    fi
+    test_pass "Scenario 4j: base guard refuses before any transaction; --force bypasses it"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4m: forced remove crash matrix - rollback resurrects, post-commit purges
+# -----------------------------------------------------------------------------
+test_force_remove_crash() {
+    local tdir="$TEST_TMP/scenario4m"
+    local root="$tdir/root"
+    mkdir -p "$root"
+    : > "$root/.spm-test-root"
+
+    local pkg="$tdir/test-force-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg" "test-force" "1.0.0" "true" "force crash fixture" \
+        "usr/bin/force-tool:force tool" "usr/share/force/data:data"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4m" "install failed"; return; }
+
+    local prov_ref world_ref rdeps_ref
+    prov_ref="$(sha256sum "$root/var/lib/spm/providers" | cut -d' ' -f1)"
+    world_ref="$(sha256sum "$root/var/lib/spm/world" | cut -d' ' -f1)"
+    rdeps_ref="$(cd "$root/var/lib/spm/rdeps" && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)"
+
+    # Crash with files already in the trash: recovery must restore EVERYTHING.
+    SPM_TEST_CRASH_AT=remove-trash-1 SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" remove --force test-force --root "$root" >/dev/null 2>&1 || true
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4m" "recover failed"; return; }
+    if [ "$(cat "$root/usr/bin/force-tool" 2>/dev/null)" != "force tool" ] ||
+       [ ! -d "$root/var/lib/spm/installed/test-force" ] ||
+       [ "$(sha256sum "$root/var/lib/spm/providers" | cut -d' ' -f1)" != "$prov_ref" ] ||
+       [ "$(sha256sum "$root/var/lib/spm/world" | cut -d' ' -f1)" != "$world_ref" ] ||
+       [ "$(cd "$root/var/lib/spm/rdeps" && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)" != "$rdeps_ref" ]; then
+        test_fail "Scenario 4m" "rollback after forced-remove crash did not restore the full package state"
+        return
+    fi
+
+    # Crash after the sentinel: recovery only purges the trash.
+    SPM_TEST_CRASH_AT=remove-post-commit SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" remove --force test-force --root "$root" >/dev/null 2>&1 || true
+    if [ -d "$root/var/lib/spm/installed/test-force" ]; then
+        test_fail "Scenario 4m" "post-commit crash: DB not detached"
+        return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4m" "recover failed (post-commit)"; return; }
+    if [ -e "$root/usr/bin/force-tool" ] || [ -d "$root/var/lib/spm/installed/test-force" ]; then
+        test_fail "Scenario 4m" "post-commit recovery resurrected the removed package"
+        return
+    fi
+    if ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4m" "post-commit recovery left the trash behind"
+        return
+    fi
+    test_pass "Scenario 4m: forced remove crashes are rolled back or purged according to the sentinel"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4n: the real boot-critical packages are marked base=true
+# -----------------------------------------------------------------------------
+test_real_base_metadata() {
+    local p file
+    for p in ninit kernel musl busybox spm; do
+        file="$REPO_ROOT/packages/$p/.META/package"
+        if [ ! -f "$file" ]; then
+            test_fail "Scenario 4n" "missing metadata for $p"
+            return
+        fi
+        if ! grep -qx "base=true" "$file"; then
+            test_fail "Scenario 4n" "$p is not marked base=true (remove would not be guarded)"
+            return
+        fi
+    done
+    test_pass "Scenario 4n: ninit, kernel, musl, busybox and spm are marked base=true"
+}
+
+# -----------------------------------------------------------------------------
 # Scenario 5: Base package file claim
 # -----------------------------------------------------------------------------
 test_base_package_file_claim() {
@@ -1528,6 +1655,12 @@ test_reverse_dependency_blocking() {
 
     if [ "$remove_dep_exit" -ne 1 ]; then
         test_fail "Scenario 12" "Expected exit code 1 when removing required dependency, got $remove_dep_exit"
+        return
+    fi
+
+    # The rejection happens before any journal is activated
+    if ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 12" "Blocked remove started a transaction (staging dir exists)"
         return
     fi
 
@@ -4814,6 +4947,9 @@ main() {
     test_query_and_info
     test_concurrency_lock
     test_reverse_dependency_blocking
+    test_base_guard_fixture
+    test_force_remove_crash
+    test_real_base_metadata
     test_meta_files_traversal_rejection
     test_meta_files_mismatch_rejection
     test_regular_file_rollback_restoration
