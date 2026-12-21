@@ -151,7 +151,9 @@ fetch_verified() {
         printf 'Downloading %s...\n' "$url"
         # Private temp name: concurrent builds must not clobber each other's download.
         part="$(mktemp "${tarball}.part.XXXXXX")"
-        if ! curl -fSL --retry 3 --connect-timeout 15 -o "$part" "$url"; then
+        # --max-time bounds the whole transfer: a stalled download that keeps
+        # trickling data would otherwise hang the build forever.
+        if ! curl -fSL --retry 3 --connect-timeout 15 --max-time 900 -o "$part" "$url"; then
             rm -f "$part"
             exit 1
         fi
@@ -211,6 +213,10 @@ fi
 mkdir -p "$CACHE_DIR" "$BUILD_ROOT"
 command -v musl-gcc >/dev/null 2>&1 || {
     printf 'ERROR: musl-gcc is required for the static musl build\n' >&2
+    exit 1
+}
+command -v strip >/dev/null 2>&1 || {
+    printf 'ERROR: strip is required to trim the screen payload\n' >&2
     exit 1
 }
 fetch_verified "$NCURSES_URL" "$NCURSES_TARBALL" "$EXPECTED_NCURSES_SHA256"
