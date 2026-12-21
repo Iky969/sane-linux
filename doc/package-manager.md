@@ -224,15 +224,22 @@ Safely uninstalls a package from the system using reverse depth bottom-up file r
 spm remove sane-hello [--root <path>]
 ```
 
-**Removal Stages**:
+**Removal Stages** (journaled, crash-safe):
 1. **Reverse Dependency Check**: Checks `/var/lib/spm/rdeps/<pkg-name>`. If any installed package still depends on this package, uninstallation is blocked:
    ```text
    ERROR: Cannot remove 'busybox': required by dependent package(s): sane-hello
    ```
-2. **Bottom-Up File Removal**: Reads `/var/lib/spm/installed/<pkg-name>/files.list`. Sorts entries in reverse depth order (deepest files and symlinks first, then child directories, then parent directories).
-   - Regular files and symlinks: removed using `rm -f -- "$path"` (no dereferencing).
-   - Directories: pruned using `rmdir "$dir" 2>/dev/null || true` (removes empty directories only; shared directories with remaining files are safely preserved).
-3. **Database Cleanup**: Removes package records from `providers`, updates `rdeps/` of packages it depended on, strips package from `world`, and deletes `/var/lib/spm/installed/<pkg-name>/`.
+2. **Journal**: a snapshot of the package records, `providers`, `world` and `rdeps` is written to a transaction journal and atomically activated.
+3. **Database Detach**: package records are removed from `providers`, `rdeps/` of its dependencies and `world`, and `installed/<pkg-name>/` is deleted - the database never claims files that are about to disappear.
+4. **Trash**: payload files and symlinks are moved (`rename`) into the transaction trash instead of being unlinked.
+5. **Commit**: a `.committed` sentinel is written, then the trash is purged and now-empty directories are pruned bottom-up (`rmdir` only).
+
+A crash before the sentinel is rolled back automatically (files and database restored from the journal by `spm recover`, also run at boot); after the sentinel, recovery only purges the trash.
+
+Explicit semantics:
+- Removal is a purge: payload files under `/etc` are removed too, including user edits. A crash before the sentinel restores them together with their edits.
+- Trash moves use `rename(2)`; if the target lives on another filesystem (e.g. `/boot`), spm falls back to copy+unlink - a crash in between keeps the original file, never a lost one.
+- After a post-sentinel crash, recovery purges the trash; empty directories left behind are accepted as harmless leftovers (they are pruned on a normal commit).
 
 ---
 

@@ -149,6 +149,26 @@ rollback_fail() {
     ROLLBACK_INCOMPLETE=true
 }
 
+# Restore one backup entry to its live path. Same device: plain rename.
+# Cross-device (e.g. a /boot partition): copy next to the destination, publish
+# by rename, then drop the backup - a kill mid-copy leaves the destination at
+# its previous state instead of a truncated file.
+restore_backup_file() {
+    local src="$1" dst="$2" tmp
+    # Stage beside the destination and publish by rename(2): the temp lives in
+    # the destination's own directory (same mount guaranteed), so the rename
+    # always works and a kill mid-copy leaves the old destination untouched.
+    # mktemp allocates a unique name: no existing entry is ever deleted.
+    tmp="$(mktemp -d "$(dirname "$dst")/.spm-restore.XXXXXX")" || return 1
+    if cp -a "$src" "$tmp/f" && mv -fT "$tmp/f" "$dst"; then
+        rm -f "$src"
+        rmdir "$tmp" 2>/dev/null || true
+        return 0
+    fi
+    rm -rf "$tmp"
+    return 1
+}
+
 do_rollback() {
     local staging_dir="${1:-$CURRENT_STAGING_DIR}"
     local pkg="${2:-$CURRENT_PKG_NAME}"
@@ -192,8 +212,10 @@ do_rollback() {
                 local brel="${bfile#"$rbackup"/}"
                 local rdst="${TARGET_ROOT}/$brel"
                 if ! mkdir -p "$(dirname "$rdst")" 2>/dev/null || \
-                   ! mv -fT "$bfile" "$rdst" 2>/dev/null; then
+                   ! restore_backup_file "$bfile" "$rdst"; then
                     rollback_fail "$brel"
+                else
+                    spm_test_crash rollback-mid
                 fi
             done < "$restore_list" || rollback_fail "cannot read backup file list"
         fi
@@ -334,6 +356,8 @@ cleanup_all() {
     trap '' INT TERM
 
     [ -z "$VALIDATE_SOURCE_TMP" ] || { rm -f "$VALIDATE_SOURCE_TMP"; VALIDATE_SOURCE_TMP=""; }
+    rm -f "$SPM_DB_DIR"/.sorted_depth.$$ "$SPM_DB_DIR"/.sorted_depth.$$.sorted \
+          "$SPM_DB_DIR"/.sorted_rem.$$ "$SPM_DB_DIR"/.dirs_rem.$$ 2>/dev/null || true
     if [ "${IN_TRANSACTION:-false}" = true ]; then
         IN_TRANSACTION=false
         do_rollback "${CURRENT_STAGING_DIR:-}" "${CURRENT_PKG_NAME:-}" || true
@@ -364,14 +388,26 @@ trap on_signal INT TERM
 LOCK_DIR=""
 LOCK_MODE=""
 FLOCK_WORKS=""
+JOURNAL_TMP_DIR=""
 
 flock_works() {
     if [ -z "$FLOCK_WORKS" ]; then
-        if ( exec 8>/dev/null; flock -n -x 8 ) 2>/dev/null; then
+        # Probe on a PRIVATE file: every process locking the same inode (e.g.
+        # /dev/null) races - one probe blocks another and the loser wrongly
+        # concludes flock is unavailable, then takes the mkdir lock which a
+        # flock holder does not exclude.
+        local probe
+        # Same directory (and filesystem) as the real lock: flock support is a
+        # property of the filesystem, and $SPM_DB_DIR exists by now.
+        # A failed allocation is transient: do not cache it.
+        probe="$(mktemp "${LOCK_FILE}.probe.XXXXXX")" || return 1
+        # Explicit if: a missing flock must mean fallback, never an abort.
+        if ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null; then
             FLOCK_WORKS=true
         else
             FLOCK_WORKS=false
         fi
+        rm -f "$probe"
     fi
     [ "$FLOCK_WORKS" = true ]
 }
@@ -495,6 +531,8 @@ validate_pkg_name() {
 # set): lets the suite kill a transaction exactly at a phase boundary.
 spm_test_crash() {
     [ "${SPM_TEST_CRASH_AT:-}" = "$1" ] || return 0
+    # Only a test rootfs may trigger this: a normal installation has no marker.
+    [ -f "${TARGET_ROOT}/.spm-test-root" ] || return 0
     [ "${SPM_TEST_CRASH_MODE:-exit}" = kill ] && kill -KILL $$
     exit 137
 }
@@ -2022,6 +2060,30 @@ install_package() {
 }
 
 # Subcommand: remove
+# Move a file into the transaction trash. backup/ must only ever receive a
+# COMPLETE file: mv across filesystems copies directly to its destination and
+# an interruption would publish a partial backup that recovery would treat as
+# complete. So the final path is only ever reached by rename(2): same device
+# renames straight into place; a cross-device target is copied to a temp name
+# outside backup/, published by rename, and only then is the source unlinked.
+move_to_trash() {
+    local dst="$1" trash="$2" tmp
+    [ -n "$JOURNAL_TMP_DIR" ] || return 1
+    mkdir -p "$(dirname "$trash")" || return 1
+    # In-progress moves live OUTSIDE backup/ (do_rollback restores every entry
+    # there). mv can copy across mounts even when st_dev matches (bind mounts),
+    # so the final backup/ path is only ever reached by rename(2) from the
+    # journal temp dir, which is on the same mount as backup/.
+    tmp="${JOURNAL_TMP_DIR}/trash.$$"
+    rm -rf "$tmp"
+    # copy -> publish -> unlink: the live file is untouched until a COMPLETE
+    # backup has been published, so a kill at any point loses nothing.
+    cp -a "$dst" "$tmp" || { rm -rf "$tmp"; return 1; }
+    mv -fT "$tmp" "$trash" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+    rm -f "$dst" || return 1
+    return 0
+}
+
 cmd_remove() {
     [ $# -ge 1 ] || die "Missing package name for 'remove' subcommand"
     local pkg_name=""
@@ -2078,10 +2140,95 @@ cmd_remove() {
         die "Cannot remove '$pkg_name': required by dependent package(s): $dependents"
     fi
 
-    log "Step 1/2: Removing package files bottom-up..."
+    # Journaled removal: DB snapshot first, then detach the DB, then move the
+    # files into the transaction trash. A crash before the commit sentinel is
+    # rolled back by the shared recovery; after it, recovery only purges.
+    local STAGING_DIR="$STAGING_BASE/tx-$pkg_name-$$"
+    rm -rf "$STAGING_DIR"
+    mkdir -p "$STAGING_DIR" || { release_lock; die "Cannot create transaction directory"; }
+    chmod 700 "$STAGING_DIR" || { rm -rf "$STAGING_DIR"; release_lock; die "Cannot secure transaction directory"; }
+    CURRENT_STAGING_DIR="$STAGING_DIR"
+
+    local ROLLBACK_PREP="$STAGING_DIR/.journal.prep"
+    local ROLLBACK_JOURNAL="$STAGING_DIR/.journal"
+    local ROLLBACK_BACKUP="$ROLLBACK_JOURNAL/backup"
+    rm -rf "$ROLLBACK_PREP"
+    mkdir -p "$ROLLBACK_PREP/backup" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Cannot create removal journal"; }
+    touch "$ROLLBACK_PREP/created"
+
+    cp -a "$pkg_installed_dir" "$ROLLBACK_PREP/installed_pkg" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Cannot snapshot package records"; }
+    touch "$ROLLBACK_PREP/had_installed_pkg"
+    if [ -f "$PROVIDERS_FILE" ]; then
+        cp -a "$PROVIDERS_FILE" "$ROLLBACK_PREP/providers" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Cannot snapshot providers index"; }
+    else
+        touch "$ROLLBACK_PREP/no_providers"
+    fi
+    if [ -f "$WORLD_FILE" ]; then
+        cp -a "$WORLD_FILE" "$ROLLBACK_PREP/world" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Cannot snapshot world file"; }
+    else
+        touch "$ROLLBACK_PREP/no_world"
+    fi
+    if [ -d "$RDEPS_DIR" ]; then
+        cp -a "$RDEPS_DIR" "$ROLLBACK_PREP/rdeps" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Cannot snapshot rdeps index"; }
+    else
+        touch "$ROLLBACK_PREP/no_rdeps"
+    fi
     if [ -f "$files_list" ]; then
-        # Sort paths in reverse depth order: files before directories, deepest paths first
+        cp -p "$files_list" "$STAGING_DIR/.files_list" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Cannot snapshot file list"; }
+    fi
+    if [ -f "$pkg_installed_dir/depends" ]; then
+        cp -p "$pkg_installed_dir/depends" "$STAGING_DIR/.depends" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Cannot snapshot dependency list"; }
+    fi
+
+    spm_test_crash remove-prep
+
+    mv -fT "$ROLLBACK_PREP" "$ROLLBACK_JOURNAL" || { rm -rf "$STAGING_DIR"; CURRENT_STAGING_DIR=""; release_lock; die "Failed to activate removal journal"; }
+    CURRENT_PKG_NAME="$pkg_name"
+    IN_TRANSACTION=true
+    JOURNAL_TMP_DIR="$ROLLBACK_JOURNAL/.trash_tmp"
+    mkdir -p "$JOURNAL_TMP_DIR" || rollback_transaction
+
+    log "Step 1/3: Detaching database records..."
+    if [ -f "$STAGING_DIR/.depends" ]; then
+        while IFS= read -r dep || [ -n "$dep" ]; do
+            dep="$(printf '%s\n' "$dep" | tr -d '[:space:]')"
+            [ -n "$dep" ] || continue
+            if [ -f "$RDEPS_DIR/$dep" ]; then
+                local tmp_rdep="${RDEPS_DIR}/.${dep}.tmp.$$"
+                awk -v pkg="$pkg_name" -F'\t' '$NF != pkg' "$RDEPS_DIR/$dep" > "$tmp_rdep" || rollback_transaction
+                if [ -s "$tmp_rdep" ]; then
+                    mv -fT "$tmp_rdep" "$RDEPS_DIR/$dep" || rollback_transaction
+                else
+                    rm -f "$RDEPS_DIR/$dep" "$tmp_rdep" || rollback_transaction
+                fi
+            fi
+        done < "$STAGING_DIR/.depends"
+    fi
+
+    if [ -f "$PROVIDERS_FILE" ]; then
+        local tmp_prov="${PROVIDERS_FILE}.tmp.$$"
+        awk -v pkg="$pkg_name" -F'\t' '$NF != pkg' "$PROVIDERS_FILE" > "$tmp_prov" || rollback_transaction
+        mv -fT "$tmp_prov" "$PROVIDERS_FILE" || rollback_transaction
+    fi
+
+    if [ -f "$WORLD_FILE" ]; then
+        local tmp_world="${WORLD_FILE}.tmp.$$"
+        awk -v pkg="$pkg_name" '$1 != pkg' "$WORLD_FILE" > "$tmp_world" || rollback_transaction
+        mv -fT "$tmp_world" "$WORLD_FILE" || rollback_transaction
+    fi
+
+    rm -f "$RDEPS_DIR/$pkg_name" 2>/dev/null || true
+    spm_test_crash remove-mid-detach
+    rm -rf "$pkg_installed_dir" || rollback_transaction
+
+    spm_test_crash remove-post-detach
+
+    log "Step 2/3: Moving package files to the transaction trash..."
+    if [ -f "$STAGING_DIR/.files_list" ]; then
         local tmp_sorted_rem="${SPM_DB_DIR}/.sorted_rem.$$"
+        # No pipefail in POSIX sh: run the stages separately so a failure in
+        # any of them aborts the transaction.
+        local tmp_depth="${SPM_DB_DIR}/.sorted_depth.$$"
         awk '{
             orig = $0
             p = $0
@@ -2089,68 +2236,65 @@ cmd_remove() {
             sub(/\/$/, "", p)
             n = gsub(/\//, "/", p)
             print n "\t" is_dir "\t" orig
-        }' "$files_list" | sort -k1,1nr -k2,2nr | cut -f3- > "$tmp_sorted_rem"
+        }' "$STAGING_DIR/.files_list" > "$tmp_depth" || rollback_transaction
+        sort -k1,1nr -k2,2nr "$tmp_depth" > "${tmp_depth}.sorted" || rollback_transaction
+        cut -f3- "${tmp_depth}.sorted" > "$tmp_sorted_rem" || rollback_transaction
+        rm -f "$tmp_depth" "${tmp_depth}.sorted"
 
+        local moved=0
         while IFS= read -r p || [ -n "$p" ]; do
             [ -n "$p" ] || continue
-            local is_dir=false
             case "$p" in
-                */) is_dir=true ;;
+                */) continue ;;  # directories are pruned after the commit
             esac
-            local clean_p="${p%/}"
-            local dst_path="${TARGET_ROOT}${clean_p}"
-
-            if [ "$is_dir" = true ]; then
-                # Safe bottom-up rmdir on empty directories only (zero rm -rf)
-                rmdir "$dst_path" 2>/dev/null || true
-                rmdir "$(dirname "$dst_path")" 2>/dev/null || true
-            else
-                # Regular file or symlink removal without dereferencing
-                if [ -f "$dst_path" ] || [ -L "$dst_path" ]; then
-                    rm -f -- "$dst_path"
-                    rmdir "$(dirname "$dst_path")" 2>/dev/null || true
-                fi
+            local clean_p="${p#/}"
+            local dst_path="${TARGET_ROOT}/${clean_p}"
+            # The filesystem may have changed since install: refuse a path
+            # whose parent resolves outside the target root.
+            verify_destination_path_safety "$clean_p" || rollback_transaction
+            # Already missing (deleted by hand): nothing to trash, the DB
+            # record still gets detached.
+            if [ -f "$dst_path" ] || [ -L "$dst_path" ]; then
+                local trash_path="$ROLLBACK_BACKUP/$clean_p"
+                mkdir -p "$(dirname "$trash_path")" || rollback_transaction
+                move_to_trash "$dst_path" "$trash_path" || rollback_transaction
+                moved=$((moved + 1))
+                spm_test_crash "remove-trash-$moved"
             fi
         done < "$tmp_sorted_rem"
         rm -f "$tmp_sorted_rem"
     fi
 
-    log "Step 2/2: Cleaning database records..."
-    # Update reverse dependencies index
-    if [ -f "$pkg_installed_dir/depends" ]; then
-        while IFS= read -r dep || [ -n "$dep" ]; do
-            dep="$(printf '%s\n' "$dep" | tr -d '[:space:]')"
-            [ -n "$dep" ] || continue
-            if [ -f "$RDEPS_DIR/$dep" ]; then
-                local tmp_rdep="${RDEPS_DIR}/.${dep}.tmp.$$"
-                awk -v pkg="$pkg_name" -F'\t' '$NF != pkg' "$RDEPS_DIR/$dep" > "$tmp_rdep" || true
-                if [ -s "$tmp_rdep" ]; then
-                    mv -fT "$tmp_rdep" "$RDEPS_DIR/$dep"
-                else
-                    rm -f "$RDEPS_DIR/$dep" "$tmp_rdep"
-                fi
-            fi
-        done < "$pkg_installed_dir/depends"
+    spm_test_crash remove-post-trash
+
+    log "Step 3/3: Committing removal..."
+    mv -fT "$ROLLBACK_JOURNAL" "$STAGING_DIR/.committed" || rollback_transaction
+    IN_TRANSACTION=false
+    spm_test_crash remove-post-commit
+
+    # Directory list for the post-commit prune (the staging tree goes away).
+    local tmp_dirs_rem=""
+    if [ -f "$STAGING_DIR/.files_list" ]; then
+        tmp_dirs_rem="${SPM_DB_DIR}/.dirs_rem.$$"
+        awk '/\/$/ { p = $0; sub(/\/$/, "", p); n = gsub(/\//, "/", p); print n "\t" p }' \
+            "$STAGING_DIR/.files_list" | sort -k1,1nr | cut -f2- > "$tmp_dirs_rem" || tmp_dirs_rem=""
     fi
 
-    # Clean providers index
-    if [ -f "$PROVIDERS_FILE" ]; then
-        local tmp_prov="${PROVIDERS_FILE}.tmp.$$"
-        awk -v pkg="$pkg_name" -F'\t' '$NF != pkg' "$PROVIDERS_FILE" > "$tmp_prov" || true
-        mv -fT "$tmp_prov" "$PROVIDERS_FILE"
+    if ! rm -rf "$STAGING_DIR" 2>/dev/null; then
+        warn "Trash cleanup failed; 'spm recover' will finish it: $STAGING_DIR"
     fi
 
-    # Clean world list
-    if [ -f "$WORLD_FILE" ]; then
-        local tmp_world="${WORLD_FILE}.tmp.$$"
-        awk -v pkg="$pkg_name" '$1 != pkg' "$WORLD_FILE" > "$tmp_world" || true
-        mv -fT "$tmp_world" "$WORLD_FILE"
+    # Best-effort prune of directories that are now empty (never rm -rf).
+    if [ -n "$tmp_dirs_rem" ] && [ -f "$tmp_dirs_rem" ]; then
+        while IFS= read -r d || [ -n "$d" ]; do
+            [ -n "$d" ] || continue
+            rmdir "${TARGET_ROOT}/${d}" 2>/dev/null || true
+        done < "$tmp_dirs_rem"
+        rm -f "$tmp_dirs_rem"
     fi
 
-    # Clean package installation records
-    rm -f "$RDEPS_DIR/$pkg_name" 2>/dev/null || true
-    rm -rf "$pkg_installed_dir"
-
+    CURRENT_STAGING_DIR=""
+    CURRENT_PKG_NAME=""
     log "SUCCESS: Package '$pkg_name' successfully removed"
     release_lock
 }
@@ -2231,6 +2375,10 @@ cmd_recover() {
     # going past a preserved journal so every transaction is inspected.
     SPM_RECOVER_REPORT=true
     acquire_lock
+    # Still under the exclusive lock: only leftovers of dead processes can be
+    # present, a concurrent removal's active files never are.
+    rm -f "$SPM_DB_DIR"/.sorted_depth.* "$SPM_DB_DIR"/.sorted_depth.*.sorted \
+          "$SPM_DB_DIR"/.sorted_rem.* "$SPM_DB_DIR"/.dirs_rem.* 2>/dev/null || true
     release_lock
     [ "$RECOVERED_TX" -gt 0 ] && log "SPM recovery: $RECOVERED_TX interrupted transaction(s) recovered"
     [ "$CLEANED_TX" -gt 0 ] && log "SPM recovery: $CLEANED_TX incomplete staging dir(s) cleaned"

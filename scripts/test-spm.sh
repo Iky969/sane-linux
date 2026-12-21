@@ -746,6 +746,7 @@ test_recover_pending_journal() {
     local root="$tdir/root"
     local ver_file="$root/var/lib/spm/installed/kill-target/version"
     mkdir -p "$root"
+    : > "$root/.spm-test-root"
 
     local pkg_v1="$tdir/kill-target-1.0.0-1-x86_64.spm.tar.xz"
     local pkg_v2="$tdir/kill-target-2.0.0-1-x86_64.spm.tar.xz"
@@ -882,6 +883,207 @@ test_mkdir_lock_fallback() {
         return
     fi
     test_pass "Scenario 4g: mkdir lock fallback works (shared + exclusive) and stale locks are taken over"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4h: journaled remove - crash before the sentinel is rolled back
+# -----------------------------------------------------------------------------
+test_remove_journaled_recovery() {
+    local tdir="$TEST_TMP/scenario4h"
+    local root="$tdir/root"
+    mkdir -p "$root"
+
+    : > "$root/.spm-test-root"
+    local pkg="$tdir/rem-pkg-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg" "rem-pkg" "1.0.0" "false" "remove journal test" \
+        "usr/bin/rem-tool:tool" "usr/share/rem/data:data"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4h" "install failed"; return; }
+
+    # Crash right after the DB was detached.
+    SPM_TEST_CRASH_AT=remove-post-detach SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1 || true
+    if [ -d "$root/var/lib/spm/installed/rem-pkg" ]; then
+        test_fail "Scenario 4h" "DB was not detached before the crash"
+        return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "no live journal after the crash"
+        return
+    fi
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "recover failed after post-detach crash"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/installed/rem-pkg" ] ||
+       [ "$(cat "$root/usr/bin/rem-tool" 2>/dev/null)" != "tool" ]; then
+        test_fail "Scenario 4h" "post-detach crash was not rolled back to a complete package"
+        return
+    fi
+
+    # Crash after the files were moved to the trash.
+    SPM_TEST_CRASH_AT=remove-post-trash SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1 || true
+    if [ -e "$root/usr/bin/rem-tool" ]; then
+        test_fail "Scenario 4h" "file still in the live tree (should be in the trash)"
+        return
+    fi
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "recover failed after post-trash crash"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/installed/rem-pkg" ] ||
+       [ "$(cat "$root/usr/bin/rem-tool" 2>/dev/null)" != "tool" ]; then
+        test_fail "Scenario 4h" "post-trash crash was not rolled back"
+        return
+    fi
+
+    # A normal remove commits and purges the trash.
+    if ! "$SPM_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "normal remove failed"
+        return
+    fi
+    if [ -e "$root/usr/bin/rem-tool" ] || [ -d "$root/var/lib/spm/installed/rem-pkg" ] ||
+       ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4h" "normal remove left files, DB records or staging behind"
+        return
+    fi
+    test_pass "Scenario 4h: journaled remove rolls back on crash and commits cleanly"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 4i: remove crash matrix (mid-trash, kill during rollback, mid-detach,
+# prep, post-commit, user-edited config, already-missing file, shared dirs)
+# -----------------------------------------------------------------------------
+test_remove_crash_matrix() {
+    local tdir="$TEST_TMP/scenario4i"
+    local root="$tdir/root"
+    mkdir -p "$root"
+    : > "$root/.spm-test-root"
+
+    local pkg="$tdir/mat-pkg-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg" "mat-pkg" "1.0.0" "false" "matrix" \
+        "usr/bin/mat-1:one" "usr/bin/mat-2:two" "usr/bin/mat-3:three" "etc/mat.conf:orig"
+
+    crash_remove() {
+        SPM_TEST_CRASH_AT="$1" SPM_TEST_CRASH_MODE=kill \
+            "$SPM_BIN" remove mat-pkg --root "$root" >/dev/null 2>&1 || true
+    }
+    intact() {
+        [ -d "$root/var/lib/spm/installed/mat-pkg" ] &&
+        [ "$(cat "$root/usr/bin/mat-1" 2>/dev/null)" = one ] &&
+        [ "$(cat "$root/usr/bin/mat-2" 2>/dev/null)" = two ] &&
+        [ "$(cat "$root/usr/bin/mat-3" 2>/dev/null)" = three ]
+    }
+    no_tx() {
+        ! ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1
+    }
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "install failed"; return; }
+
+    # 1) Mid-trash: exactly one file in the trash, the others still in place.
+    crash_remove remove-trash-1
+    local present=0 missing=0 f
+    for f in usr/bin/mat-1 usr/bin/mat-2 usr/bin/mat-3; do
+        if [ -f "$root/$f" ]; then present=$((present + 1)); else missing=$((missing + 1)); fi
+    done
+    if [ "$present" -eq 0 ] || [ "$missing" -eq 0 ]; then
+        test_fail "Scenario 4i" "mid-trash crash did not leave a partial state (present=$present missing=$missing)"
+        return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "recover failed after mid-trash"; return; }
+    intact || { test_fail "Scenario 4i" "mid-trash not fully rolled back"; return; }
+
+    # 2) Kill during the rollback itself, then recover again.
+    crash_remove remove-trash-1
+    SPM_TEST_CRASH_AT=rollback-mid SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || true
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4i" "journal was lost before the rollback completed"
+        return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "second recover failed"; return; }
+    intact || { test_fail "Scenario 4i" "second recovery did not reach the same final state"; return; }
+
+    # 3) Mid-detach: providers already rewritten, package records still there.
+    crash_remove remove-mid-detach
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4i" "remove-mid-detach crash left no active journal (hook did not fire)"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/installed/mat-pkg" ]; then
+        test_fail "Scenario 4i" "mid-detach crash: package records already gone"
+        return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "recover failed after mid-detach"; return; }
+    intact || { test_fail "Scenario 4i" "mid-detach not restored"; return; }
+
+    # 4) Crash while the journal snapshot is still being prepared (not active).
+    crash_remove remove-prep
+    intact || { test_fail "Scenario 4i" "prep crash touched DB or files"; return; }
+    if ! ls -d "$root"/var/lib/spm/staging/tx-*/.journal.prep >/dev/null 2>&1; then
+        test_fail "Scenario 4i" "remove-prep crash left no .journal.prep (hook did not fire)"
+        return
+    fi
+    if ls -d "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4i" "the journal was already active at the prep crash"
+        return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "recover failed after prep crash"; return; }
+    no_tx || { test_fail "Scenario 4i" "prep leftover was not cleaned"; return; }
+
+    # 5) User-edited config must come back from the trash on rollback.
+    printf 'user-edit\n' > "$root/etc/mat.conf"
+    crash_remove remove-trash-4
+    if [ -e "$root/etc/mat.conf" ]; then
+        test_fail "Scenario 4i" "config was not in the trash at this crash point"
+        return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "recover failed after config crash"; return; }
+    if [ "$(cat "$root/etc/mat.conf" 2>/dev/null)" != "user-edit" ]; then
+        test_fail "Scenario 4i" "user-edited config was not restored"
+        return
+    fi
+
+    # 6) Payload file already missing: remove must still detach the DB.
+    rm -f "$root/usr/bin/mat-3"
+    "$SPM_BIN" remove mat-pkg --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "remove failed on an already-missing payload file"; return; }
+    [ ! -d "$root/var/lib/spm/installed/mat-pkg" ] || { test_fail "Scenario 4i" "DB not detached"; return; }
+
+    # 7) Shared directories survive a clean commit.
+    local pkg_a="$tdir/sh-a-1.0.0-1-x86_64.spm.tar.xz" pkg_b="$tdir/sh-b-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg_a" "sh-a" "1.0.0" "false" "shared a" "usr/share/common/a:fa"
+    python_pkg_helper create_valid "$pkg_b" "sh-b" "1.0.0" "false" "shared b" "usr/share/common/b:fb"
+    "$SPM_BIN" install "$pkg_a" --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" install "$pkg_b" --root "$root" >/dev/null 2>&1
+    "$SPM_BIN" remove sh-b --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "remove sh-b failed"; return; }
+    if [ ! -f "$root/usr/share/common/a" ] || [ -d "$root/usr/share/common" -a ! -f "$root/usr/share/common/a" ]; then
+        :
+    fi
+    if [ ! -f "$root/usr/share/common/a" ]; then
+        test_fail "Scenario 4i" "shared directory content lost"
+        return
+    fi
+
+    # 8) Post-commit crash: the trash is purged by recovery (empty dirs may stay).
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1
+    crash_remove remove-post-commit
+    [ ! -d "$root/var/lib/spm/installed/mat-pkg" ] || { test_fail "Scenario 4i" "post-commit: DB not detached"; return; }
+    ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1 || { test_fail "Scenario 4i" "post-commit: trash missing"; return; }
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "recover failed after post-commit"; return; }
+    no_tx || { test_fail "Scenario 4i" "post-commit trash not purged"; return; }
+    [ ! -e "$root/usr/bin/mat-1" ] || { test_fail "Scenario 4i" "post-commit files still live"; return; }
+
+    # 9) Without the test-root marker the crash hook is inert.
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1
+    rm -f "$root/.spm-test-root"
+    SPM_TEST_CRASH_AT=remove-post-detach "$SPM_BIN" remove mat-pkg --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Scenario 4i" "hook not inert without the marker"; return; }
+    [ ! -d "$root/var/lib/spm/installed/mat-pkg" ] || { test_fail "Scenario 4i" "package not removed without the marker"; return; }
+
+    test_pass "Scenario 4i: remove crash matrix (partial trash, rollback kill, detach, prep, config, missing file, shared dirs, post-commit, inert hook)"
 }
 
 # -----------------------------------------------------------------------------
@@ -2678,9 +2880,25 @@ test_concurrent_installs() {
     local pid_a=$!
     "$SPM_BIN" install "$tdir/b.spm.tar.xz" --root "$root" 8>&- > "$tdir/b.out" 2>&1 &
     local pid_b=$!
-    sleep 1
-    local blocked=1
-    if ! kill -0 "$pid_a" 2>/dev/null || ! kill -0 "$pid_b" 2>/dev/null; then
+    # Wait deterministically for both installs to report they are waiting on
+    # the lock (poll, no fixed sleep). A process that failed fast instead
+    # never writes that line and is reported with its actual output.
+    local blocked=1 tries=0
+    while [ "$tries" -lt 50 ]; do
+        if grep -q "Waiting for exclusive lock" "$tdir/a.out" 2>/dev/null &&
+           grep -q "Waiting for exclusive lock" "$tdir/b.out" 2>/dev/null; then
+            break
+        fi
+        if ! kill -0 "$pid_a" 2>/dev/null || ! kill -0 "$pid_b" 2>/dev/null; then
+            blocked=0
+            break
+        fi
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    if [ "$blocked" -eq 1 ] &&
+       { ! grep -q "Waiting for exclusive lock" "$tdir/a.out" 2>/dev/null ||
+         ! grep -q "Waiting for exclusive lock" "$tdir/b.out" 2>/dev/null; }; then
         blocked=0
     fi
     if [ -e "$root/usr/bin/conc-a" ] || [ -e "$root/usr/bin/conc-b" ]; then
@@ -2695,7 +2913,7 @@ test_concurrent_installs() {
     set -e
 
     if [ "$blocked" -ne 1 ]; then
-        test_fail "Scenario 31" "Installs did not block while spm lock was held"
+        test_fail "Scenario 31" "Installs did not block while spm lock was held (a: $(head -2 "$tdir/a.out" 2>/dev/null | tr '\n' ' '); b: $(head -2 "$tdir/b.out" 2>/dev/null | tr '\n' ' '))"
         return
     fi
     if [ "$rc_a" -ne 0 ] || [ "$rc_b" -ne 0 ]; then
@@ -4586,6 +4804,8 @@ main() {
     test_recover_idempotent
     test_recover_pending_journal
     test_mkdir_lock_fallback
+    test_remove_journaled_recovery
+    test_remove_crash_matrix
     test_base_package_file_claim
     test_bottom_up_removal
     test_rollback_verification
