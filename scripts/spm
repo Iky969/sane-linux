@@ -155,16 +155,18 @@ rollback_fail() {
 # its previous state instead of a truncated file.
 restore_backup_file() {
     local src="$1" dst="$2" tmp
-    if [ "$(stat -c %d "$(dirname "$src")" 2>/dev/null)" = "$(stat -c %d "$(dirname "$dst")" 2>/dev/null)" ]; then
-        mv -fT "$src" "$dst" 2>/dev/null
-        return $?
+    # Stage beside the destination and publish by rename(2): the temp lives in
+    # the destination's own directory (same mount guaranteed), so the rename
+    # always works and a kill mid-copy leaves the old destination untouched.
+    # mktemp allocates a unique name: no existing entry is ever deleted.
+    tmp="$(mktemp -d "$(dirname "$dst")/.spm-restore.XXXXXX")" || return 1
+    if cp -a "$src" "$tmp/f" && mv -fT "$tmp/f" "$dst"; then
+        rm -f "$src"
+        rmdir "$tmp" 2>/dev/null || true
+        return 0
     fi
-    tmp="$(dirname "$dst")/.spm-restore.$$"
     rm -rf "$tmp"
-    cp -a "$src" "$tmp" || { rm -rf "$tmp"; return 1; }
-    mv -fT "$tmp" "$dst" || { rm -rf "$tmp"; return 1; }
-    rm -f "$src"
-    return 0
+    return 1
 }
 
 do_rollback() {
@@ -394,14 +396,18 @@ flock_works() {
         # /dev/null) races - one probe blocks another and the loser wrongly
         # concludes flock is unavailable, then takes the mkdir lock which a
         # flock holder does not exclude.
-        local probe rc
+        local probe
         # Same directory (and filesystem) as the real lock: flock support is a
         # property of the filesystem, and $SPM_DB_DIR exists by now.
-        probe="$(mktemp "${LOCK_FILE}.probe.XXXXXX")" || { FLOCK_WORKS=false; return 1; }
-        ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null
-        rc=$?
+        # A failed allocation is transient: do not cache it.
+        probe="$(mktemp "${LOCK_FILE}.probe.XXXXXX")" || return 1
+        # Explicit if: a missing flock must mean fallback, never an abort.
+        if ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null; then
+            FLOCK_WORKS=true
+        else
+            FLOCK_WORKS=false
+        fi
         rm -f "$probe"
-        if [ "$rc" -eq 0 ]; then FLOCK_WORKS=true; else FLOCK_WORKS=false; fi
     fi
     [ "$FLOCK_WORKS" = true ]
 }
@@ -2061,23 +2067,17 @@ install_package() {
 # renames straight into place; a cross-device target is copied to a temp name
 # outside backup/, published by rename, and only then is the source unlinked.
 move_to_trash() {
-    local dst="$1" trash="$2" tdir ddir tmp
-    tdir="$(dirname "$trash")"
-    ddir="$(dirname "$dst")"
-    mkdir -p "$tdir" || return 1
-    if [ "$(stat -c %d "$ddir" 2>/dev/null)" = "$(stat -c %d "$tdir" 2>/dev/null)" ]; then
-        mv -fT "$dst" "$trash" 2>/dev/null
-        return $?
-    fi
-    # The in-progress copy must stay OUTSIDE backup/: do_rollback restores
-    # every entry under backup/, so a partial copy there would be treated as
-    # a complete backup. Journal dir and backup/ are on the same filesystem,
-    # so the publish below is a rename.
+    local dst="$1" trash="$2" tmp
+    [ -n "$JOURNAL_TMP_DIR" ] || return 1
+    mkdir -p "$(dirname "$trash")" || return 1
+    # In-progress moves live OUTSIDE backup/ (do_rollback restores every entry
+    # there). mv can copy across mounts even when st_dev matches (bind mounts),
+    # so the final backup/ path is only ever reached by rename(2) from the
+    # journal temp dir, which is on the same mount as backup/.
     tmp="${JOURNAL_TMP_DIR}/trash.$$"
     rm -rf "$tmp"
-    cp -a "$dst" "$tmp" || { rm -rf "$tmp"; return 1; }
-    mv -fT "$tmp" "$trash" || { rm -rf "$tmp"; return 1; }
-    rm -f "$dst" || return 1
+    mv -fT "$dst" "$tmp" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+    mv -fT "$tmp" "$trash" 2>/dev/null || { rm -rf "$tmp"; return 1; }
     return 0
 }
 
@@ -2372,10 +2372,11 @@ cmd_recover() {
     # going past a preserved journal so every transaction is inspected.
     SPM_RECOVER_REPORT=true
     acquire_lock
-    release_lock
-    # No other spm can be running under the lock: leftovers of dead processes.
+    # Still under the exclusive lock: only leftovers of dead processes can be
+    # present, a concurrent removal's active files never are.
     rm -f "$SPM_DB_DIR"/.sorted_depth.* "$SPM_DB_DIR"/.sorted_depth.*.sorted \
           "$SPM_DB_DIR"/.sorted_rem.* "$SPM_DB_DIR"/.dirs_rem.* 2>/dev/null || true
+    release_lock
     [ "$RECOVERED_TX" -gt 0 ] && log "SPM recovery: $RECOVERED_TX interrupted transaction(s) recovered"
     [ "$CLEANED_TX" -gt 0 ] && log "SPM recovery: $CLEANED_TX incomplete staging dir(s) cleaned"
     if [ "$FAILED_TX" -gt 0 ]; then

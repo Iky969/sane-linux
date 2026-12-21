@@ -1009,6 +1009,14 @@ test_remove_crash_matrix() {
 
     # 3) Mid-detach: providers already rewritten, package records still there.
     crash_remove remove-mid-detach
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "Scenario 4i" "remove-mid-detach crash left no active journal (hook did not fire)"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/installed/mat-pkg" ]; then
+        test_fail "Scenario 4i" "mid-detach crash: package records already gone"
+        return
+    fi
     "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || { test_fail "Scenario 4i" "recover failed after mid-detach"; return; }
     intact || { test_fail "Scenario 4i" "mid-detach not restored"; return; }
 
