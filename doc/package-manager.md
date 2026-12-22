@@ -467,6 +467,10 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
   closes the descriptor, and exits non-zero after reporting **every** path
   that failed. An empty path list is a successful no-op. Paths are passed
   directly, so a leading `-` is a path, not an option.
+- At transaction start `spm` copies the resolved helper into the transaction
+  directory and uses that copy for every later barrier, so a concurrent
+  self-upgrade or a forced removal of `spm` cannot replace or delete the
+  helper mid-transaction.
 - One invocation takes many paths, so a transaction is not one process per
   file. Lists are flushed in bounded batches (byte budget, default 128 KiB)
   so a package with very many files cannot hit `E2BIG`/`ARG_MAX`; every
@@ -532,6 +536,9 @@ the number of distinct changed nodes, not files.
 - A failed automatic rollback during recovery leaves the journal guarded and
   preserved; the current command aborts instead of starting a new transaction
   on top of an unknown state (`spm recover` reports it).
+- A rollback that completed but whose journal retirement was lost to a power
+  cut carries a durable `.rollback-done` marker: recovery finishes the
+  retirement instead of replaying `created`/backup entries.
 - A rollback whose restore or barrier fails is marked
   `.rollback-incomplete`: the journal, backups and staging are preserved for
   manual recovery, and later mutating commands refuse to proceed.
@@ -554,9 +561,8 @@ directories, and the storage stack does not lie about cache flushes.
 - User configuration files, runtime state and cross-device moves (e.g. a
   separate `/boot` partition) have their own rules; a cross-device move is
   copy+unlink, not an atomic rename.
-- Self-upgrade replaces the helper while `spm` is running, and a forced
-  removal of the `spm` package removes it before post-commit cleanup; both
-  are documented limitations tracked with the self-upgrade safety work (the
-  intended fix is a per-transaction copy of the helper). The commit marker is
-  written before cleanup, so recovery can still finish the transaction once
-  a helper is available again.
+- Self-upgrade and forced removal of the `spm` package are covered for the
+  transaction itself by the pinned per-transaction helper copy. If the
+  package that provides `spm` is removed, running recovery afterwards still
+  requires an `spm` copy from outside the target root; the commit marker is
+  written before cleanup, so recovery can finish once one is available.

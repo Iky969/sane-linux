@@ -138,6 +138,9 @@ ROLLBACK_INCOMPLETE=false
 # 'spm recover'. Never fall back to a global sync().
 SPM_FSYNC_DEFAULT="/usr/libexec/spm-fsync"
 FSYNC_LIST=""
+# Transaction-local copy of the helper, set only by pin_fsync_helper().
+# Initialized here so an inherited environment variable cannot redirect it.
+SPM_FSYNC_TX_HELPER=""
 # Maximum argument bytes per helper invocation. A single package can have
 # enough files to exceed ARG_MAX, so lists are flushed in bounded batches;
 # every batch must succeed before the dependent mutation proceeds.
@@ -153,6 +156,13 @@ spm_is_root() {
 
 spm_fsync_helper() {
     local candidate="" sdir=""
+    # A pinned transaction copy always wins: self-upgrade/self-removal may
+    # replace or delete the installed helper while the transaction runs.
+    if [ -n "${SPM_FSYNC_TX_HELPER:-}" ] && \
+       [ -f "$SPM_FSYNC_TX_HELPER" ] && [ -x "$SPM_FSYNC_TX_HELPER" ]; then
+        printf '%s\n' "$SPM_FSYNC_TX_HELPER"
+        return 0
+    fi
     # SPM_FSYNC_HELPER/SPM_FSYNC are test and developer overrides. A root-run
     # spm must not execute an arbitrary path from its environment, so they are
     # ignored when running as root (the installed/fixed paths are used).
@@ -483,6 +493,24 @@ leave_for_recovery() {
     die "$detail"
 }
 
+# Copy the active helper into the transaction and use that copy for every
+# later barrier. A self-upgrade replaces /usr/libexec/spm-fsync and a forced
+# removal deletes it; neither may change or remove the helper mid-transaction.
+pin_fsync_helper() {
+    local staging_dir="$1" helper
+    helper="$(spm_fsync_helper)" || {
+        warn "durability helper 'spm-fsync' not found; cannot pin it for the transaction"
+        return 1
+    }
+    # cp -p keeps the helper's executable mode; the staging dir is 0700.
+    cp -p "$helper" "$staging_dir/.spm-fsync" 2>/dev/null || return 1
+    # Persist the copy (content + directory entry) with the current helper
+    # before switching every later barrier to it.
+    fsync_exec_paths "$staging_dir/.spm-fsync" "$staging_dir" || return 1
+    SPM_FSYNC_TX_HELPER="$staging_dir/.spm-fsync"
+    return 0
+}
+
 # A failed sentinel fsync plus a failed revert leaves .committed in place but
 # its durability is unconfirmed. Mark it so recovery retries the barrier
 # instead of treating it as an ordinary committed transaction; recovery may
@@ -721,6 +749,17 @@ do_rollback() {
         else
             warn "cannot prepare rollback durability barrier"
             rollback_fail "durability barrier"
+        fi
+    fi
+
+    if [ "$ROLLBACK_INCOMPLETE" = false ]; then
+        # Record a durable completion marker before the caller retires the
+        # journal. If a power cut loses the retirement rename, recovery must
+        # finish the retirement instead of replaying created/backup entries.
+        if ! printf '' > "$staging_dir/.rollback-done" 2>/dev/null || \
+           ! fsync_exec_paths "$staging_dir/.rollback-done" "$staging_dir"; then
+            warn "rollback completed but its completion marker is not durable"
+            rollback_fail "completion marker"
         fi
     fi
 
@@ -1142,7 +1181,13 @@ recover_interrupted_journals() {
 
             trap '' INT TERM
             ROLLBACK_INCOMPLETE=false
-            do_rollback "$staging_dir" "$pkg_name" || true
+            if [ -e "$staging_dir/.rollback-done" ]; then
+                # A previous recovery completed the rollback but its journal
+                # retirement was lost to a power cut: never replay it.
+                warn "Completed rollback found; finishing journal retirement: $staging_dir"
+            else
+                do_rollback "$staging_dir" "$pkg_name" || true
+            fi
             if [ "$ROLLBACK_INCOMPLETE" = true ]; then
                 warn "Interrupted transaction still needs recovery; journal preserved at $staging_dir"
                 FAILED_TX=$((FAILED_TX + 1))
@@ -2311,6 +2356,7 @@ cmd_install() {
     CURRENT_STAGING_DIR="$STAGING_DIR"
     # Persist the transaction directory entry and mode before staging payload.
     fsync_paths_require "tx directory creation" "$STAGING_BASE" "$STAGING_DIR"
+    pin_fsync_helper "$STAGING_DIR" || discard_staging_and_abort "Cannot pin durability helper"
     mv -fT "$tmp_effdeps" "$STAGING_DIR/.effective_deps"
 
     tar -C "$STAGING_DIR" --no-same-owner -xf "$archive_file"
@@ -2443,6 +2489,8 @@ cmd_install() {
     # one durable batch BEFORE any live target path is overwritten.
     fsync_list_init || durability_abort "payload preparation"
     local bak_idx=0
+    local bak_map="$STAGING_DIR/.bak_map"
+    : > "$bak_map" || durability_abort "payload preparation"
     while IFS= read -r fline || [ -n "$fline" ]; do
         [ -n "$fline" ] || continue
         case "$fline" in
@@ -2475,6 +2523,10 @@ cmd_install() {
             mkdir -p "$(dirname "$bak_path")" || rollback_transaction
             rm -rf "$bak_tmp"
             cp -a "$dst_path" "$bak_tmp" || { rm -rf "$bak_tmp"; rollback_transaction; }
+            # Record the temp->destination mapping now: the live path may
+            # disappear before publication and must never shift another
+            # file's backup onto a different path.
+            printf '%s %s\n' "$bak_tmp" "$bak_path" >> "$bak_map" || rollback_transaction
             fsync_add_file_node "$bak_tmp" || durability_abort "payload preparation"
         else
             printf '%s\n' "$dst_path" >> "$ROLLBACK_CREATED" || rollback_transaction
@@ -2486,28 +2538,20 @@ cmd_install() {
     fsync_add_file_node "$ROLLBACK_CREATED" || durability_abort "payload preparation"
     fsync_list_flush_require "payload preparation"
 
-    # Publish every backup into the journal backup tree and make those
-    # directory entries durable BEFORE overwriting live files.
+    # Publish every recorded backup into the journal backup tree and make
+    # those directory entries durable BEFORE overwriting live files. The
+    # mapping comes from preparation, never from re-checking live paths.
     fsync_list_init || durability_abort "backup publish"
-    bak_idx=0
-    while IFS= read -r fline || [ -n "$fline" ]; do
-        [ -n "$fline" ] || continue
-        case "$fline" in
-            */) continue ;;
-        esac
-        if [ "$fline" = "usr/bin/doas" ] && [ "$DOAS_SKIP_REPLACE" = true ]; then
-            continue
+    while read -r bak_tmp bak_path || [ -n "$bak_tmp" ]; do
+        [ -n "$bak_tmp" ] || continue
+        if [ ! -e "$bak_tmp" ] && [ ! -L "$bak_tmp" ]; then
+            warn "prepared backup disappeared: $bak_tmp"
+            rollback_transaction
         fi
-        local dst_path="${TARGET_ROOT}/$fline"
-        if [ -e "$dst_path" ] || [ -L "$dst_path" ]; then
-            bak_idx=$((bak_idx + 1))
-            local bak_path="$ROLLBACK_BACKUP/$fline"
-            local bak_tmp="$ROLLBACK_JOURNAL/.bak_tmp.$$.$bak_idx"
-            mv -fT "$bak_tmp" "$bak_path" || { rm -rf "$bak_tmp"; rollback_transaction; }
-            fsync_dir_chain_add "$(dirname "$bak_path")" "$ROLLBACK_JOURNAL" || \
-                durability_abort "backup publish"
-        fi
-    done < "$STAGING_DIR/.META/files"
+        mv -fT "$bak_tmp" "$bak_path" || { rm -rf "$bak_tmp"; rollback_transaction; }
+        fsync_dir_chain_add "$(dirname "$bak_path")" "$ROLLBACK_JOURNAL" || \
+            durability_abort "backup publish"
+    done < "$bak_map"
     fsync_list_flush_require "backup publish"
 
     # Atomically replace live payload paths, then make every deduplicated
@@ -2895,6 +2939,7 @@ cmd_remove() {
     # Persist the transaction directory creation and its 0700 mode before
     # preparation writes anything into it.
     fsync_paths_require "removal transaction directory" "$STAGING_BASE" "$STAGING_DIR"
+    pin_fsync_helper "$STAGING_DIR" || discard_staging_and_abort "Cannot pin durability helper"
 
     local ROLLBACK_PREP="$STAGING_DIR/.journal.prep"
     local ROLLBACK_JOURNAL="$STAGING_DIR/.journal"

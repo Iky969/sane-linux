@@ -5745,7 +5745,25 @@ test_fsync_recovery_ordering_and_guard() {
     if [ "$(cat "$root/usr/bin/keepme" 2>/dev/null)" != "replacement" ]; then
         test_fail "D7 recovery" "recovery replayed created entries and deleted replacement content"; return
     fi
-    test_pass "D7: recovery durably restores before retiring the journal, and a failed retirement stays guarded and non-replayable"
+
+    # A completed rollback whose journal retirement was lost to a power cut
+    # carries .rollback-done: recovery must finish the retirement, never
+    # replay created/backup entries.
+    local staging3="$root/var/lib/spm/staging/tx-recover-done"
+    mkdir -p "$staging3/.journal/backup" "$root/usr/bin"
+    printf 'replacement-3\n' > "$root/usr/bin/keepme3"
+    printf '%s\n' "$root/usr/bin/keepme3" > "$staging3/.journal/created"
+    : > "$staging3/.rollback-done"
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "D7 recovery" "recovery of a completed rollback failed"; return
+    fi
+    if [ "$(cat "$root/usr/bin/keepme3" 2>/dev/null)" != "replacement-3" ]; then
+        test_fail "D7 recovery" "recovery replayed a completed rollback"; return
+    fi
+    if [ -e "$staging3" ]; then
+        test_fail "D7 recovery" "completed rollback staging was not cleaned"; return
+    fi
+    test_pass "D7: recovery durably restores before retiring the journal, never replays a completed rollback, and guards a failed retirement"
 }
 
 test_fsync_root_override_gate() {
@@ -5785,6 +5803,10 @@ test_fsync_rollback_guard_durability() {
     make_durability_mocks "$bin"
     : > "$arm"
 
+    # Resolve the real tools before the mock bin enters PATH.
+    local real_mv real_rm
+    real_mv="$(command -v mv)"
+    real_rm="$(command -v rm)"
     local rc=0
     (
         PATH="$bin:$PATH"
@@ -5794,8 +5816,11 @@ test_fsync_rollback_guard_durability() {
         SPM_DURABILITY_LOG="$log"
         SPM_FSYNC_FAIL_MODE=guard
         SPM_FSYNC_FAIL_ARM="$arm"
+        SPM_REAL_MV="$real_mv"
+        SPM_REAL_RM="$real_rm"
         export PATH SPM_FSYNC_HELPER SPM_REAL_FSYNC SPM_FSYNC_LOG SPM_DURABILITY_LOG \
-            SPM_FSYNC_FAIL_MODE SPM_FSYNC_FAIL_ARM
+            SPM_FSYNC_FAIL_MODE SPM_FSYNC_FAIL_ARM SPM_REAL_MV SPM_REAL_RM
+        set -- list
         . "$tdir/spm-lib.sh"
         TARGET_ROOT="$root"
         INSTALLED_DIR="$root/var/lib/spm/installed"
@@ -5825,7 +5850,38 @@ test_fsync_rollback_guard_durability() {
     if [ -e "$staging/.rollback-incomplete" ]; then
         test_fail "D9 guard" "non-durable guard was left behind"; return
     fi
+    if [ -e "$arm" ]; then
+        test_fail "D9 guard" "fault arm was not consumed; the fixture proved nothing"; return
+    fi
     test_pass "D9: rollback refuses to start unless the recovery guard is durable"
+}
+
+test_fsync_pinned_helper() {
+    local tdir="$TEST_TMP/fsync_pin"
+    mkdir -p "$tdir/bin" "$tdir/tx"
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$tdir/spm-lib.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$tdir/bin/orig-helper"
+    chmod +x "$tdir/bin/orig-helper"
+
+    if ! (
+        set -- list
+        . "$tdir/spm-lib.sh"
+        SPM_FSYNC_HELPER="$tdir/bin/orig-helper"
+        export SPM_FSYNC_HELPER
+        TARGET_ROOT="$tdir"
+        pin_fsync_helper "$tdir/tx" || exit 1
+        [ -x "$tdir/tx/.spm-fsync" ] || exit 1
+        # The installed helper may be replaced or removed mid-transaction;
+        # the pinned copy must keep serving every later barrier.
+        rm -f "$tdir/bin/orig-helper"
+        resolved="$(spm_fsync_helper)" || exit 1
+        [ "$resolved" = "$tdir/tx/.spm-fsync" ] || exit 1
+        exit 0
+    ) >/dev/null 2>&1; then
+        test_fail "D11 pinned helper" "transaction did not keep using its pinned helper copy"
+        return
+    fi
+    test_pass "D11: the helper is pinned into the transaction before mutation and survives its removal"
 }
 
 test_fsync_failed_recovery_blocks_command() {
@@ -5932,6 +5988,7 @@ main() {
     test_fsync_recovery_ordering_and_guard
     test_fsync_root_override_gate
     test_fsync_rollback_guard_durability
+    test_fsync_pinned_helper
     test_fsync_failed_recovery_blocks_command
 
     printf '\n==================================================\n'
