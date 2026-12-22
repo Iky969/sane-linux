@@ -138,21 +138,39 @@ ROLLBACK_INCOMPLETE=false
 # 'spm recover'. Never fall back to a global sync().
 SPM_FSYNC_DEFAULT="/usr/libexec/spm-fsync"
 FSYNC_LIST=""
+# Maximum argument bytes per helper invocation. A single package can have
+# enough files to exceed ARG_MAX, so lists are flushed in bounded batches;
+# every batch must succeed before the dependent mutation proceeds.
+SPM_FSYNC_BATCH_BYTES=131072
+
+# Effective uid without relying on id(1) being in PATH. Unknown means root:
+# env overrides are a code-execution surface for a privileged spm.
+spm_is_root() {
+    local uid=""
+    uid="$(awk '/^Uid:/ { print $2; exit }' /proc/self/status 2>/dev/null || true)"
+    [ -z "$uid" ] || [ "$uid" = "0" ]
+}
 
 spm_fsync_helper() {
-    local candidate=""
-    if [ -n "${SPM_FSYNC_HELPER:-}" ]; then
-        candidate="$SPM_FSYNC_HELPER"
-    elif [ -n "${SPM_FSYNC:-}" ]; then
-        candidate="$SPM_FSYNC"
-    elif [ -f "$SPM_FSYNC_DEFAULT" ] && [ -x "$SPM_FSYNC_DEFAULT" ]; then
+    local candidate="" sdir=""
+    # SPM_FSYNC_HELPER/SPM_FSYNC are test and developer overrides. A root-run
+    # spm must not execute an arbitrary path from its environment, so they are
+    # ignored when running as root (the installed/fixed paths are used).
+    if ! spm_is_root; then
+        if [ -n "${SPM_FSYNC_HELPER:-}" ]; then
+            candidate="$SPM_FSYNC_HELPER"
+        elif [ -n "${SPM_FSYNC:-}" ]; then
+            candidate="$SPM_FSYNC"
+        fi
+    fi
+    if [ -z "$candidate" ] && [ -f "$SPM_FSYNC_DEFAULT" ] && [ -x "$SPM_FSYNC_DEFAULT" ]; then
         candidate="$SPM_FSYNC_DEFAULT"
-    else
-        local sdir=""
+    fi
+    if [ -z "$candidate" ]; then
         if [ -n "${0:-}" ]; then
             case "$0" in
                 */*)
-                    sdir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || sdir=""
+                    sdir="$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || sdir=""
                     ;;
             esac
         fi
@@ -275,10 +293,23 @@ spm_fsync_list_file() {
         rm -f "$uniq"
         return 0
     fi
+    # Bounded batches: one exec per batch, all batches before the dependent
+    # mutation, and any failed batch fails the whole barrier.
+    local batch_bytes=0 plen limit="$SPM_FSYNC_BATCH_BYTES"
     set --
     while IFS= read -r p || [ -n "$p" ]; do
         [ -n "$p" ] || continue
+        plen=$((${#p} + 1))
+        if [ $# -gt 0 ] && [ $((batch_bytes + plen)) -gt "$limit" ]; then
+            if ! "$helper" "$@"; then
+                rm -f "$uniq"
+                return 1
+            fi
+            set --
+            batch_bytes=0
+        fi
         set -- "$@" "$p"
+        batch_bytes=$((batch_bytes + plen))
     done < "$uniq"
     rm -f "$uniq"
     [ $# -gt 0 ] || return 0
@@ -450,6 +481,17 @@ leave_for_recovery() {
     IN_TRANSACTION=false
     release_lock
     die "$detail"
+}
+
+# A failed sentinel fsync plus a failed revert leaves .committed in place but
+# its durability is unconfirmed. Mark it so recovery retries the barrier
+# instead of treating it as an ordinary committed transaction; recovery may
+# still keep the COMPLETE new state (payload and DB were flushed first).
+mark_commit_uncertain() {
+    local staging_dir="$1"
+    printf '' > "$staging_dir/.commit-uncertain" 2>/dev/null || return 1
+    fsync_exec_paths "$staging_dir/.commit-uncertain" "$staging_dir" >/dev/null 2>&1 || return 1
+    return 0
 }
 
 atomic_restore_path() {
@@ -709,6 +751,16 @@ rollback_transaction() {
         release_lock
         die "Package deployment failed; rollback not started, journal retained at $staging_dir"
     fi
+    # The guard is the only marker that prevents a later recovery from
+    # replaying a partially completed rollback: persist it (file + directory
+    # entry) before any target state is touched. If that fails, do not start.
+    if ! fsync_exec_paths "$staging_dir/.rollback-incomplete" "$staging_dir"; then
+        ROLLBACK_INCOMPLETE=true
+        warn "rollback guard durability not confirmed; rollback not started: $staging_dir"
+        rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null || true
+        release_lock
+        die "Package deployment failed; rollback guard durability not confirmed, journal retained at $staging_dir"
+    fi
 
     if do_rollback "$staging_dir" "$pkg_name"; then
         # Retire the journal atomically before deleting staging. A crash or
@@ -778,7 +830,8 @@ cleanup_all() {
         # Guard before touching target state; removed only after the retired
         # journal marker is durable.
         if [ -n "$cs" ] && [ -d "$cs" ] && \
-           printf '' > "$cs/.rollback-incomplete" 2>/dev/null; then
+           printf '' > "$cs/.rollback-incomplete" 2>/dev/null && \
+           fsync_exec_paths "$cs/.rollback-incomplete" "$cs"; then
             if do_rollback "$cs" "${CURRENT_PKG_NAME:-}"; then
                 if [ -d "$cs/.journal" ] && \
                    mv -fT "$cs/.journal" "$cs/.committed" 2>/dev/null; then
@@ -809,7 +862,7 @@ cleanup_all() {
             fi
         else
             ROLLBACK_INCOMPLETE=true
-            warn "cannot create rollback guard; staging retained: ${cs:-unknown}"
+            warn "cannot create a durable rollback guard; staging retained: ${cs:-unknown}"
         fi
     fi
 
@@ -940,6 +993,11 @@ acquire_lock() {
         LOCK_MODE=dir
     fi
     recover_interrupted_journals
+    # A failed recovery leaves target/DB state unknown: never start a new
+    # transaction on top of it. 'spm recover' reports every leftover.
+    if [ "$FAILED_TX" -gt 0 ] && [ "$SPM_RECOVER_REPORT" != true ]; then
+        die "unfinished recovery ($FAILED_TX transaction(s) need attention); run 'spm recover'"
+    fi
 }
 
 acquire_shared_lock() {
@@ -1029,6 +1087,19 @@ recover_interrupted_journals() {
         # retirement but before guard removal leaves both markers, and that
         # state must be cleaned rather than blocking every later command.
         if [ -e "$staging_dir/.committed" ]; then
+            # An uncertain commit decision is only resolved once its barrier
+            # succeeds; until then retain the staging and let a later recovery
+            # retry. Once confirmed, the complete new state is kept.
+            if [ -e "$staging_dir/.commit-uncertain" ]; then
+                if fsync_exec_paths "$staging_dir/.committed" "$staging_dir"; then
+                    rm -f "$staging_dir/.commit-uncertain"
+                    warn "Resolved uncertain commit decision as committed: $staging_dir"
+                else
+                    warn "Commit decision still unresolved; staging retained: $staging_dir"
+                    FAILED_TX=$((FAILED_TX + 1))
+                    continue
+                fi
+            fi
             if rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null && \
                rm -rf "$staging_dir" 2>/dev/null; then
                 if fsync_exec_paths "$STAGING_BASE"; then
@@ -1079,9 +1150,16 @@ recover_interrupted_journals() {
                 warn "Recovery cleanup failed; journal preserved at $staging_dir"
                 FAILED_TX=$((FAILED_TX + 1))
             elif ! fsync_exec_paths "$staging_dir/.committed" "$staging_dir"; then
-                warn "Recovery retirement barrier failed; completed rollback preserved at $staging_dir"
-                if ! mv -fT "$staging_dir/.committed" "$staging_dir/.journal" 2>/dev/null; then
-                    warn "could not revert recovery completion marker: $staging_dir"
+                # The retirement rename may or may not survive a power cut.
+                # Never return a completed rollback to an unguarded journal:
+                # persist a guard (file + directory entry) and keep the
+                # .committed marker. A later recovery cleans it without
+                # replaying created/backup entries.
+                if printf '' > "$staging_dir/.rollback-incomplete" 2>/dev/null && \
+                   fsync_exec_paths "$staging_dir/.rollback-incomplete" "$staging_dir"; then
+                    warn "Recovery retirement barrier failed; guarded completed rollback retained at $staging_dir"
+                else
+                    warn "Recovery retirement barrier failed and guard durability is not confirmed: $staging_dir"
                 fi
                 FAILED_TX=$((FAILED_TX + 1))
             elif ! rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null; then
@@ -2454,6 +2532,9 @@ cmd_install() {
         fi
         # Atomic replacement via mv -fT (never moves into a symlink-to-directory)
         mv -fT "$src_path" "$dst_path" || rollback_transaction
+        # A cross-device mv copies to a NEW inode: the directory barrier alone
+        # would not flush its contents. fsync_add_file_node skips symlinks.
+        fsync_add_file_node "$dst_path" || durability_abort "payload commit"
         fsync_dir_chain_add "$dst_dir" "$(fsync_target_stop)" || \
             durability_abort "payload commit"
     done < "$STAGING_DIR/.META/files"
@@ -2722,6 +2803,8 @@ cmd_install() {
                 warn "could not persist sentinel revert; recovery will re-check: $STAGING_DIR"
         else
             warn "could not revert commit sentinel; recovery may see committed state: $STAGING_DIR"
+            mark_commit_uncertain "$STAGING_DIR" || \
+                warn "could not persist commit-uncertain marker: $STAGING_DIR"
         fi
         leave_for_recovery "commit sentinel durability barrier failed"
     fi
@@ -3031,6 +3114,8 @@ cmd_remove() {
                 warn "could not persist sentinel revert; recovery will re-check: $STAGING_DIR"
         else
             warn "could not revert removal commit sentinel; recovery may see committed state: $STAGING_DIR"
+            mark_commit_uncertain "$STAGING_DIR" || \
+                warn "could not persist commit-uncertain marker: $STAGING_DIR"
         fi
         leave_for_recovery "removal commit sentinel durability barrier failed"
     fi
@@ -3053,25 +3138,27 @@ cmd_remove() {
     # Best-effort prune of directories that are now empty (never rm -rf).
     # Persist every directory removal that actually happened, deduplicated.
     if [ -n "$tmp_dirs_rem" ] && [ -f "$tmp_dirs_rem" ]; then
-        fsync_list_init || committed_cleanup_abort "remove directory prune"
-        while IFS= read -r d || [ -n "$d" ]; do
-            [ -n "$d" ] || continue
-            local rdir="${TARGET_ROOT}/${d}"
-            if rmdir "$rdir" 2>/dev/null; then
-                fsync_dir_chain_add "$(dirname "$rdir")" "$(fsync_target_stop)" || \
-                    committed_cleanup_abort "remove directory prune"
+        # The removal is already committed and durable: nothing here can lose
+        # committed state, so every failure is a warning, never an abort.
+        if fsync_list_init; then
+            while IFS= read -r d || [ -n "$d" ]; do
+                [ -n "$d" ] || continue
+                local rdir="${TARGET_ROOT}/${d}"
+                if rmdir "$rdir" 2>/dev/null; then
+                    fsync_dir_chain_add "$(dirname "$rdir")" "$(fsync_target_stop)" || \
+                        warn "directory prune barrier could not record $rdir"
+                fi
+            done < "$tmp_dirs_rem"
+            fsync_list_add "$SPM_DB_DIR" || true
+            if fsync_list_filter_existing "$FSYNC_LIST" && fsync_list_flush_raw; then
+                fsync_list_clear
+            else
+                warn "directory prune durability barrier failed after commit"
             fi
-        done < "$tmp_dirs_rem"
-        rm -f "$tmp_dirs_rem"
-        fsync_list_add "$SPM_DB_DIR" || true
-        # The removal is already committed and durable: a prune barrier
-        # failure is reported but must never turn the successful removal into
-        # an error or trigger rollback.
-        if fsync_list_filter_existing "$FSYNC_LIST" && fsync_list_flush_raw; then
-            fsync_list_clear
         else
-            warn "directory prune durability barrier failed after commit"
+            warn "directory prune durability barrier could not start after commit"
         fi
+        rm -f "$tmp_dirs_rem"
     fi
 
     log "SUCCESS: Package '$pkg_name' successfully removed"

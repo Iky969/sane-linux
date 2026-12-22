@@ -7,6 +7,13 @@
     "first_party": true
   },
   {
+    "path": "packages/spm/x/usr/libexec/spm-fsync",
+    "component": "spm",
+    "license": "MIT",
+    "source_ref": "spm-fsync.c and scripts/ in this repository",
+    "first_party": true
+  },
+  {
     "path": "packages/busybox/x/**",
     "match": "glob",
     "component": "BusyBox (Ubuntu build)",

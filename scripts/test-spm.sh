@@ -5052,6 +5052,9 @@ if [ -n "$mode" ] && [ -n "$arm" ] && [ -f "$arm" ]; then
                 for a in "$@"; do [ "$a" = "$SPM_STAGING_PARENT" ] && fail=1; done
             fi
             ;;
+        guard)
+            for a in "$@"; do case "$a" in */.rollback-incomplete) fail=1 ;; esac; done
+            ;;
     esac
     if [ "$fail" = 1 ]; then
         rm -f "$arm"
@@ -5071,6 +5074,22 @@ if [ -n "${SPM_DURABILITY_LOG:-}" ]; then
         for a in "$@"; do printf ' %s' "$a"; done
         printf '\n'
     } >> "$SPM_DURABILITY_LOG"
+fi
+# Fail the SECOND mv that mentions .committed: the first is the sentinel
+# creation, the second is the revert under test.
+if [ -n "${SPM_MV_FAIL_COMMITTED_REVERT:-}" ]; then
+    for a in "$@"; do
+        case "$a" in
+            */.committed)
+                if [ -f "$SPM_MV_FAIL_COMMITTED_REVERT" ]; then
+                    rm -f "$SPM_MV_FAIL_COMMITTED_REVERT"
+                    echo "injected commit-sentinel revert failure" >&2
+                    exit 1
+                fi
+                : > "$SPM_MV_FAIL_COMMITTED_REVERT"
+                ;;
+        esac
+    done
 fi
 exec "$SPM_REAL_MV" "$@"
 SHIM
@@ -5173,6 +5192,13 @@ log_first_fsync_exact() {
     awk -v n="$2" -v p="$3" 'NR > n && $0 == "FSYNC " p { print NR; exit }' "$1"
 }
 
+# First FSYNC after line <n> that includes <path> as one of its arguments.
+log_first_fsync_field_after() {
+    awk -v n="$2" -v target="$3" 'NR > n && /^FSYNC / {
+        for (i = 2; i <= NF; i++) if ($i == target) { print NR; exit }
+    }' "$1"
+}
+
 dedupe_list_ok() {
     awk '/^FSYNC / {
         delete seen
@@ -5224,12 +5250,28 @@ test_fsync_helper_unit() {
     case "$err" in *missing-a*) ;; *) test_fail "D1 helper" "no diagnostic for missing-a: $err"; return ;; esac
     case "$err" in *missing-b*) ;; *) test_fail "D1 helper" "helper did not attempt every path: $err"; return ;; esac
 
+    # Non-fsyncable entries are skipped instead of opened: a dangling symlink
+    # must not fail, and a FIFO must not block (timeout fails the test if it does).
+    ln -s "$tdir/does-not-exist" "$tdir/dangling"
+    if ! "$helper" "$tdir/dangling" >/dev/null 2>&1; then
+        test_fail "D1 helper" "dangling symlink failed the helper"; return
+    fi
+    mkfifo "$tdir/fifo"
+    if ! timeout 5 "$helper" "$tdir/fifo" >/dev/null 2>&1; then
+        test_fail "D1 helper" "FIFO blocked or failed the helper"; return
+    fi
+
+    # No option parsing: a leading dash is a path, and an empty list is a no-op.
+    printf 'dash\n' > "$tdir/-dash"
+    if ! ( cd "$tdir" && "$helper" -dash ) >/dev/null 2>&1; then
+        test_fail "D1 helper" "leading-dash path was treated as an option"; return
+    fi
     rc=0
     "$helper" >/dev/null 2>&1 || rc=$?
-    if [ "$rc" -ne 2 ]; then
-        test_fail "D1 helper" "usage exit code was $rc, expected 2"; return
+    if [ "$rc" -ne 0 ]; then
+        test_fail "D1 helper" "empty path list was not a no-op (rc=$rc)"; return
     fi
-    test_pass "D1: spm-fsync fsyncs files/directories, batches paths, reports every missing path, usage=2"
+    test_pass "D1: spm-fsync fsyncs files/dirs, batches, skips symlinks/specials, no-op on empty list, reports every missing path"
 }
 
 test_fsync_barrier_ordering_install() {
@@ -5279,6 +5321,11 @@ test_fsync_barrier_ordering_install() {
     fi
     if [ -z "$staging_rm" ] || [ -z "$parent_fsync" ] || [ "$parent_fsync" -le "$staging_rm" ]; then
         test_fail "D2 order install" "staging parent not fsynced after cleanup (rm=$staging_rm fsync=$parent_fsync)"; return
+    fi
+    local published_fsync
+    published_fsync="$(log_first_fsync_field_after "$log" "$first_mv" "$root/usr/bin/tool")"
+    if [ -z "$published_fsync" ] || [ "$published_fsync" -le "$first_mv" ]; then
+        test_fail "D2 order install" "published payload inode not fsynced after rename (mv=$first_mv fsync=$published_fsync)"; return
     fi
     local dup
     if ! dup="$(dedupe_list_ok "$log")"; then
@@ -5354,6 +5401,8 @@ test_fsync_fault_install() {
         "durability v1" "usr/bin/tool:v1-content"
     python_pkg_helper create_valid "$tdir/v2.spm.tar.xz" "durable-pkg" "2.0.0" "false" \
         "durability v2" "usr/bin/tool:v2-content" "usr/bin/new:new-content"
+    python_pkg_helper create_valid "$tdir/v3.spm.tar.xz" "durable-pkg" "3.0.0" "false" \
+        "durability v3" "usr/bin/tool:v3-content" "usr/bin/new3:new3-content"
     "$SPM_BIN" install "$tdir/v1.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
         || { test_fail "D4 fault install" "v1 install failed"; return; }
     make_durability_mocks "$bin"
@@ -5408,24 +5457,53 @@ test_fsync_fault_install() {
     assert_v1_intact "$root" "durable-pkg" "usr/bin/tool" "v1-content" "D4 fault install" || return
     no_staging_tx "$root" || { test_fail "D4 fault install" "sentinel recovery left staging"; return; }
 
-    # (d) Cleanup barrier after commit: the new state must stay committed and
-    # must never be rolled back.
-    run_with_mocks "$root" "$bin" "$log" staging-parent "$arm" "$root/usr/bin/tool" "v2-content" "" \
+    # (c2) Sentinel persisted despite the failed barrier (revert also fails):
+    # the commit decision may be durable, so recovery must keep the COMPLETE
+    # new state instead of replaying a journal. Payload and DB were flushed
+    # before the sentinel, so this is safe.
+    SPM_MV_FAIL_COMMITTED_REVERT="$tdir/revert-marker"
+    export SPM_MV_FAIL_COMMITTED_REVERT
+    run_with_mocks "$root" "$bin" "$log" sentinel "$arm" "" "" "" \
         "$SPM_BIN" install "$tdir/v2.spm.tar.xz" --root "$root"
+    unset SPM_MV_FAIL_COMMITTED_REVERT
+    if [ "$DURABILITY_RC" -eq 0 ]; then
+        test_fail "D4 fault install" "sentinel revert failure did not abort"; return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1 ||
+       ! ls "$root"/var/lib/spm/staging/tx-*/.commit-uncertain >/dev/null 2>&1; then
+        test_fail "D4 fault install" "persisted sentinel was not marked uncertain for recovery"; return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 \
+        || { test_fail "D4 fault install" "recover failed with a persisted sentinel"; return; }
+    if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "v2-content" ] ||
+       [ "$(cat "$root/var/lib/spm/installed/durable-pkg/version" 2>/dev/null)" != "2.0.0-1" ] ||
+       [ ! -f "$root/usr/bin/new" ]; then
+        test_fail "D4 fault install" "recovery did not keep the complete new state"; return
+    fi
+    no_staging_tx "$root" || { test_fail "D4 fault install" "persisted sentinel staging not cleaned"; return; }
+
+    # (d) Cleanup barrier after commit: the new state must stay committed and
+    # must never be rolled back. The failure is reported as committed-but-
+    # cleanup-pending, not as a failed transaction.
+    run_with_mocks "$root" "$bin" "$log" staging-parent "$arm" "$root/usr/bin/tool" "v3-content" "" \
+        "$SPM_BIN" install "$tdir/v3.spm.tar.xz" --root "$root" 2>"$err"
     if [ "$DURABILITY_RC" -eq 0 ]; then
         test_fail "D4 fault install" "cleanup fsync failure was not reported"; return
     fi
-    if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "v2-content" ] ||
-       [ "$(cat "$root/var/lib/spm/installed/durable-pkg/version" 2>/dev/null)" != "2.0.0-1" ]; then
+    if ! grep -q 'cleanup durability barrier failed after commit' "$err"; then
+        test_fail "D4 fault install" "cleanup failure was not reported as post-commit: $(cat "$err")"; return
+    fi
+    if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "v3-content" ] ||
+       [ "$(cat "$root/var/lib/spm/installed/durable-pkg/version" 2>/dev/null)" != "3.0.0-1" ]; then
         test_fail "D4 fault install" "post-commit cleanup failure rolled back committed state"; return
     fi
     no_staging_tx "$root" || { test_fail "D4 fault install" "committed staging not removed"; return; }
     "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 \
         || { test_fail "D4 fault install" "recover after cleanup failure failed"; return; }
-    if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "v2-content" ]; then
+    if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "v3-content" ]; then
         test_fail "D4 fault install" "recover replayed a committed transaction"; return
     fi
-    test_pass "D4: install fault injection at journal/DB/sentinel/cleanup stops, never half-commits, and recovers"
+    test_pass "D4: install fault injection at journal/DB/sentinel(+persisted)/cleanup stops, never half-commits, and recovers"
 }
 
 test_fsync_fault_remove() {
@@ -5498,11 +5576,38 @@ test_fsync_fault_remove() {
     fi
     intact_after_recover "D5 fault remove" || return
 
-    # (e) Cleanup barrier after commit: removal stays committed.
-    run_with_mocks "$root" "$bin" "$log" staging-parent "$arm" "" "" "$root/usr/bin/tool" \
+    # (d2) Sentinel persisted despite the failed barrier (revert also fails):
+    # recovery keeps the complete removal instead of resurrecting the package.
+    SPM_MV_FAIL_COMMITTED_REVERT="$tdir/revert-marker"
+    export SPM_MV_FAIL_COMMITTED_REVERT
+    run_with_mocks "$root" "$bin" "$log" sentinel "$arm" "" "" "" \
         "$SPM_BIN" remove durable-pkg --root "$root"
+    unset SPM_MV_FAIL_COMMITTED_REVERT
+    if [ "$DURABILITY_RC" -eq 0 ]; then
+        test_fail "D5 fault remove" "sentinel revert failure did not abort"; return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1 ||
+       ! ls "$root"/var/lib/spm/staging/tx-*/.commit-uncertain >/dev/null 2>&1; then
+        test_fail "D5 fault remove" "persisted removal sentinel was not marked uncertain for recovery"; return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 \
+        || { test_fail "D5 fault remove" "recover failed with a persisted removal sentinel"; return; }
+    if [ -e "$root/usr/bin/tool" ] || [ -d "$root/var/lib/spm/installed/durable-pkg" ]; then
+        test_fail "D5 fault remove" "recovery resurrected a committed removal"; return
+    fi
+    no_staging_tx "$root" || { test_fail "D5 fault remove" "persisted removal sentinel staging not cleaned"; return; }
+
+    reinstall || { test_fail "D5 fault remove" "reinstall failed"; return; }
+
+    # (e) Cleanup barrier after commit: removal stays committed and is
+    # reported as committed-but-cleanup-pending.
+    run_with_mocks "$root" "$bin" "$log" staging-parent "$arm" "" "" "$root/usr/bin/tool" \
+        "$SPM_BIN" remove durable-pkg --root "$root" 2>"$tdir/cleanup.err"
     if [ "$DURABILITY_RC" -eq 0 ]; then
         test_fail "D5 fault remove" "cleanup fsync failure was not reported"; return
+    fi
+    if ! grep -q 'cleanup durability barrier failed after commit' "$tdir/cleanup.err"; then
+        test_fail "D5 fault remove" "cleanup failure was not reported as post-commit: $(cat "$tdir/cleanup.err")"; return
     fi
     if [ -e "$root/usr/bin/tool" ] || [ -d "$root/var/lib/spm/installed/durable-pkg" ]; then
         test_fail "D5 fault remove" "post-commit cleanup failure resurrected removed state"; return
@@ -5514,6 +5619,235 @@ test_fsync_fault_remove() {
         test_fail "D5 fault remove" "recover replayed a committed removal"; return
     fi
     test_pass "D5: remove fault injection at journal/DB/trash/sentinel/cleanup stops, restores or keeps complete state"
+}
+
+test_fsync_batch_chunking() {
+    local tdir="$TEST_TMP/fsync_batch"
+    local log="$tdir/log" count="$tdir/count"
+    mkdir -p "$tdir"
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$tdir/spm-lib.sh"
+    cat > "$tdir/spm-fsync" <<'SHIM'
+#!/bin/sh
+n=0
+[ -f "$SPM_BATCH_COUNT" ] && n="$(cat "$SPM_BATCH_COUNT")"
+n=$((n + 1))
+printf '%s\n' "$n" > "$SPM_BATCH_COUNT"
+printf '%s\n' "$#" >> "$SPM_BATCH_LOG"
+[ -n "${SPM_BATCH_FAIL_CALL:-}" ] && [ "$n" = "$SPM_BATCH_FAIL_CALL" ] && exit 1
+exit 0
+SHIM
+    chmod +x "$tdir/spm-fsync"
+    local list="$tdir/list" i=0
+    : > "$list"
+    while [ "$i" -lt 20 ]; do
+        printf '%s\n' "$tdir/path-$i-abcdefghijklmnopqrstuvwxyz" >> "$list"
+        i=$((i + 1))
+    done
+
+    run_batch() {
+        local fail_call="${1:-}"
+        (
+            set -- list
+            . "$tdir/spm-lib.sh"
+            SPM_FSYNC_BATCH_BYTES=150
+            SPM_FSYNC_HELPER="$tdir/spm-fsync"
+            SPM_BATCH_LOG="$log"
+            SPM_BATCH_COUNT="$count"
+            SPM_BATCH_FAIL_CALL="$fail_call"
+            export SPM_FSYNC_HELPER SPM_BATCH_LOG SPM_BATCH_COUNT SPM_BATCH_FAIL_CALL
+            spm_fsync_list_file "$list"
+        ) >/dev/null 2>&1
+    }
+
+    : > "$log"; : > "$count"
+    if ! run_batch; then
+        test_fail "D6 batch" "chunked helper invocation failed"; return
+    fi
+    local calls total maxargs
+    calls="$(wc -l < "$log")"
+    total="$(awk '{s += $1} END {print s}' "$log")"
+    maxargs="$(awk 'BEGIN{m=0} {if ($1 > m) m=$1} END{print m}' "$log")"
+    if [ "$calls" -lt 2 ] || [ "$total" -ne 20 ] || [ "$maxargs" -ge 20 ]; then
+        test_fail "D6 batch" "list was not split into bounded batches (calls=$calls total=$total maxargs=$maxargs)"; return
+    fi
+
+    # Any failed batch fails the whole barrier (fail-closed).
+    : > "$log"; : > "$count"
+    if run_batch 2; then
+        test_fail "D6 batch" "a failed batch did not fail the barrier"; return
+    fi
+    test_pass "D6: oversized durability lists are split into bounded batches and any failed batch fails closed"
+}
+
+test_fsync_recovery_ordering_and_guard() {
+    local tdir="$TEST_TMP/fsync_recovery"
+    local root="$tdir/root" bin="$tdir/bin" log="$tdir/log" arm="$tdir/arm"
+    mkdir -p "$root" "$bin"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "D7 recovery" "init failed"; return; }
+    make_durability_mocks "$bin"
+    local real_mv real_rm
+    real_mv="$(command -v mv)"
+    real_rm="$(command -v rm)"
+
+    local staging="$root/var/lib/spm/staging/tx-recover-order"
+    mkdir -p "$staging/.journal/backup/usr/bin" "$root/usr/bin"
+    printf 'old\n' > "$staging/.journal/backup/usr/bin/old"
+    printf 'new\n' > "$root/usr/bin/old"
+    printf 'created\n' > "$root/usr/bin/new"
+    printf '%s\n' "$root/usr/bin/new" > "$staging/.journal/created"
+
+    : > "$log"
+    if ! PATH="$bin:$PATH" SPM_FSYNC_HELPER="$bin/spm-fsync" \
+        SPM_REAL_FSYNC="$SPM_FSYNC_BIN" SPM_REAL_MV="$real_mv" SPM_REAL_RM="$real_rm" \
+        SPM_FSYNC_LOG="$log" SPM_DURABILITY_LOG="$log" \
+        "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "D7 recovery" "mocked recovery failed"; return
+    fi
+    local restored retire_mv retire_fsync staging_rm parent_fsync
+    restored="$(log_first "$log" "^FSYNC .*$root/usr/bin/old")"
+    retire_mv="$(log_first_mv_suffix "$log" '/.committed')"
+    retire_fsync="$(log_first_after "$log" "$retire_mv" '^FSYNC .*\.committed')"
+    staging_rm="$(log_first_rm_child "$log" "$retire_mv" "$root/var/lib/spm/staging" "tx-")"
+    parent_fsync="$(log_first_fsync_exact "$log" "$staging_rm" "$root/var/lib/spm/staging")"
+    if [ -z "$restored" ] || [ -z "$retire_mv" ] || [ "$restored" -ge "$retire_mv" ]; then
+        test_fail "D7 recovery" "restored payload not durable before journal retirement (fsync=$restored mv=$retire_mv)"; return
+    fi
+    if [ -z "$retire_fsync" ] || [ "$retire_mv" -ge "$retire_fsync" ]; then
+        test_fail "D7 recovery" "retirement marker not fsynced (mv=$retire_mv fsync=$retire_fsync)"; return
+    fi
+    if [ -z "$staging_rm" ] || [ "$retire_fsync" -ge "$staging_rm" ]; then
+        test_fail "D7 recovery" "staging removed before the retirement marker was durable"; return
+    fi
+    if [ -z "$parent_fsync" ] || [ "$parent_fsync" -le "$staging_rm" ]; then
+        test_fail "D7 recovery" "staging parent not fsynced after cleanup"; return
+    fi
+
+    # Retirement barrier failure must leave a guarded completed rollback, and
+    # the next recovery must clean it without replaying created/backup entries.
+    local staging2="$root/var/lib/spm/staging/tx-recover-barrier"
+    mkdir -p "$staging2/.journal/backup" "$root/usr/bin"
+    printf 'created\n' > "$root/usr/bin/keepme"
+    printf '%s\n' "$root/usr/bin/keepme" > "$staging2/.journal/created"
+    : > "$log"
+    run_with_mocks "$root" "$bin" "$log" sentinel "$arm" "" "" "" \
+        "$SPM_BIN" recover --root "$root"
+    if [ "$DURABILITY_RC" -eq 0 ]; then
+        test_fail "D7 recovery" "retirement barrier failure was not reported"; return
+    fi
+    if ! ls "$staging2/.committed" >/dev/null 2>&1 || [ ! -f "$staging2/.rollback-incomplete" ]; then
+        test_fail "D7 recovery" "completed rollback was returned to an unguarded state"; return
+    fi
+    printf 'replacement\n' > "$root/usr/bin/keepme"
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "D7 recovery" "guarded completed rollback was not cleaned"; return
+    fi
+    if [ "$(cat "$root/usr/bin/keepme" 2>/dev/null)" != "replacement" ]; then
+        test_fail "D7 recovery" "recovery replayed created entries and deleted replacement content"; return
+    fi
+    test_pass "D7: recovery durably restores before retiring the journal, and a failed retirement stays guarded and non-replayable"
+}
+
+test_fsync_root_override_gate() {
+    local tdir="$TEST_TMP/fsync_root_gate"
+    mkdir -p "$tdir/bin"
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$tdir/spm-lib.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$tdir/bin/evil-helper"
+    chmod +x "$tdir/bin/evil-helper"
+
+    if ! (
+        set -- list
+        . "$tdir/spm-lib.sh"
+        SPM_FSYNC_HELPER="$tdir/bin/evil-helper"
+        export SPM_FSYNC_HELPER
+        spm_is_root() { return 1; }
+        out="$(spm_fsync_helper)" || exit 1
+        [ "$out" = "$tdir/bin/evil-helper" ] || exit 1
+        spm_is_root() { return 0; }
+        out="$(spm_fsync_helper 2>/dev/null || true)"
+        [ "$out" != "$tdir/bin/evil-helper" ] || exit 1
+        exit 0
+    ) >/dev/null 2>&1; then
+        test_fail "D8 root override" "SPM_FSYNC_HELPER was not ignored for a root-run spm"
+        return
+    fi
+    test_pass "D8: environment helper overrides are honored for tests but ignored when spm runs as root"
+}
+
+test_fsync_rollback_guard_durability() {
+    local tdir="$TEST_TMP/fsync_guard"
+    local root="$tdir/root" bin="$tdir/bin" log="$tdir/log" arm="$tdir/arm"
+    local staging="$root/var/lib/spm/staging/tx-guard-durable"
+    mkdir -p "$staging/.journal/backup" "$root/usr/bin" "$bin"
+    printf '%s\n' "$root/usr/bin/created" > "$staging/.journal/created"
+    printf 'created\n' > "$root/usr/bin/created"
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$tdir/spm-lib.sh"
+    make_durability_mocks "$bin"
+    : > "$arm"
+
+    local rc=0
+    (
+        PATH="$bin:$PATH"
+        SPM_FSYNC_HELPER="$bin/spm-fsync"
+        SPM_REAL_FSYNC="$SPM_FSYNC_BIN"
+        SPM_FSYNC_LOG="$log"
+        SPM_DURABILITY_LOG="$log"
+        SPM_FSYNC_FAIL_MODE=guard
+        SPM_FSYNC_FAIL_ARM="$arm"
+        export PATH SPM_FSYNC_HELPER SPM_REAL_FSYNC SPM_FSYNC_LOG SPM_DURABILITY_LOG \
+            SPM_FSYNC_FAIL_MODE SPM_FSYNC_FAIL_ARM
+        . "$tdir/spm-lib.sh"
+        TARGET_ROOT="$root"
+        INSTALLED_DIR="$root/var/lib/spm/installed"
+        PROVIDERS_FILE="$root/var/lib/spm/providers"
+        RDEPS_DIR="$root/var/lib/spm/rdeps"
+        WORLD_FILE="$root/var/lib/spm/world"
+        STAGING_BASE="$root/var/lib/spm/staging"
+        CURRENT_STAGING_DIR="$staging"
+        CURRENT_PKG_NAME=""
+        IN_TRANSACTION=true
+        ROLLBACK_INCOMPLETE=false
+        export TARGET_ROOT INSTALLED_DIR PROVIDERS_FILE RDEPS_DIR WORLD_FILE STAGING_BASE
+        export CURRENT_STAGING_DIR CURRENT_PKG_NAME IN_TRANSACTION ROLLBACK_INCOMPLETE
+        set +e
+        rollback_transaction
+        exit 0
+    ) >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "D9 guard" "rollback started without a durable guard"; return
+    fi
+    if [ ! -f "$root/usr/bin/created" ]; then
+        test_fail "D9 guard" "rollback mutated target state before the guard was durable"; return
+    fi
+    if [ ! -d "$staging/.journal" ]; then
+        test_fail "D9 guard" "journal was discarded after the guard barrier failed"; return
+    fi
+    if [ -e "$staging/.rollback-incomplete" ]; then
+        test_fail "D9 guard" "non-durable guard was left behind"; return
+    fi
+    test_pass "D9: rollback refuses to start unless the recovery guard is durable"
+}
+
+test_fsync_failed_recovery_blocks_command() {
+    local tdir="$TEST_TMP/fsync_recovery_gate"
+    local root="$tdir/root"
+    local staging="$root/var/lib/spm/staging/tx-gate-recovery"
+    mkdir -p "$staging/.journal/backup/usr/bin" "$root/usr/bin/blocked/inner"
+    printf 'backup\n' > "$staging/.journal/backup/usr/bin/blocked"
+
+    local rc=0 err
+    err="$("$SPM_BIN" init --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "D10 recovery gate" "a command proceeded after a failed automatic rollback"; return
+    fi
+    case "$err" in
+        *"unfinished recovery"*) ;;
+        *) test_fail "D10 recovery gate" "no unfinished-recovery diagnostic: $err"; return ;;
+    esac
+    if [ ! -d "$staging/.journal" ] || [ ! -f "$staging/.rollback-incomplete" ]; then
+        test_fail "D10 recovery gate" "failed rollback was not preserved and guarded"; return
+    fi
+    test_pass "D10: a mutating command refuses to run on top of a failed automatic rollback"
 }
 
 # -----------------------------------------------------------------------------
@@ -5594,6 +5928,11 @@ main() {
     test_fsync_barrier_ordering_remove
     test_fsync_fault_install
     test_fsync_fault_remove
+    test_fsync_batch_chunking
+    test_fsync_recovery_ordering_and_guard
+    test_fsync_root_override_gate
+    test_fsync_rollback_guard_durability
+    test_fsync_failed_recovery_blocks_command
 
     printf '\n==================================================\n'
     printf 'SPM Test Suite Summary: %d passed, %d failed\n' "$PASSED_COUNT" "$FAILED_COUNT"

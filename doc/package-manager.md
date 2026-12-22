@@ -459,15 +459,26 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
 
 ### 9.1 The helper and its resolution
 
-- The helper opens each path (regular file or directory), calls
-  `fsync(2)` with `EINTR` handling, closes it, and exits non-zero after
-  reporting **every** path that failed. One invocation takes many paths, so a
-  transaction is not one process per file.
+- The helper `lstat`s each path and fsyncs only regular files and
+  directories. Symlinks (including dangling ones) and special files (FIFOs,
+  devices, sockets) are skipped: a symlink has no data of its own (its
+  directory entry is covered by the parent-directory barrier), and opening a
+  FIFO could block or a device could have side effects. It retries `EINTR`,
+  closes the descriptor, and exits non-zero after reporting **every** path
+  that failed. An empty path list is a successful no-op. Paths are passed
+  directly, so a leading `-` is a path, not an option.
+- One invocation takes many paths, so a transaction is not one process per
+  file. Lists are flushed in bounded batches (byte budget, default 128 KiB)
+  so a package with very many files cannot hit `E2BIG`/`ARG_MAX`; every
+  batch must succeed before the dependent mutation proceeds.
 - `spm` resolves the **host** helper: `SPM_FSYNC_HELPER` (tests),
   `SPM_FSYNC`, then `/usr/libexec/spm-fsync`, then the helper built next to
   the source tree (`packages/spm/x/usr/libexec/spm-fsync`). It never looks
   under `TARGET_ROOT`: when installing into an offline rootfs the target
-  helper could be for a different architecture.
+  helper could be for a different architecture. Both overrides are ignored
+  when `spm` runs as root: an environment-controlled executable path is not
+  a safe surface for a privileged process. The helper is linked statically
+  in the package, so a libc upgrade cannot change it mid-transaction.
 - There is **no `sync` fallback**. A missing helper or a failed `fsync` is
   fail-closed: the transaction stops before the next step and the journal is
   left for `spm recover`.
@@ -479,11 +490,11 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
 | Transaction directory | `mkdir staging/tx-*`, `chmod 700` | fsync the transaction dir and its ancestors up to `TARGET_ROOT` |
 | Journal activation | write `.journal.prep` (DB snapshots, `created`, recovery metadata), rename to `.journal` | fsync every prep file and directory, then fsync the transaction dir after the rename |
 | Old payload / trash | backup temp, rename into `.journal/backup/`, unlink live source | fsync temp file before rename; fsync backup dir chain after rename; fsync source dir chain after unlink |
-| Install payload | staged files renamed over live paths | fsync staged file contents (batched) before any rename; fsync deduplicated destination dir chains after |
+| Install payload | staged files renamed over live paths | fsync staged file contents (batched) before any rename; fsync each published destination file (a cross-device `mv` creates a new inode) and deduplicated destination dir chains after |
 | Database switch | package record, `providers`, `world`, `rdeps` via temp + rename | fsync every temp file before its rename; fsync the DB files/directories after |
 | Commit sentinel | rename `.journal` to `.committed` | fsync the sentinel file and the transaction dir |
 | Cleanup | purge staging/trash, remove journal | fsync the staging parent after the unlink |
-| Recovery rollback | restore payload/DB, remove journal | fsync restored files, directory chains and DB dirs; fsync parent after journal removal |
+| Recovery rollback | restore payload/DB, remove journal | fsync restored files, directory chains and DB dirs; fsync the recovery guard before rollback; fsync the retirement marker; fsync parent after journal removal |
 | Recovery post-commit | purge trash, remove journal | fsync parent after the unlink |
 
 Every barrier is batched per step and deduplicated (a directory that is the
@@ -506,13 +517,21 @@ the number of distinct changed nodes, not files.
 - A failed barrier **before** the sentinel stops the transaction and leaves
   the journal/staging for `spm recover` (which rolls back to the complete old
   state). It never continues to the next step.
-- A failed **sentinel** barrier means *not committed*: `.committed` is
-  reverted to `.journal` and the trash/staging are retained, so recovery rolls
-  back instead of purging.
+- A failed **sentinel** barrier means the commit decision is unknown: when
+  possible `.committed` is reverted to `.journal` and the trash/staging are
+  retained, so recovery rolls back instead of purging. If the revert itself
+  fails, the marker is tagged `.commit-uncertain`; recovery retries its
+  barrier and only then keeps the complete new state (never a half state), or
+  retains the staging for a later retry. Because payload and DB were made
+  durable *before* the sentinel, keeping the new state is safe.
 - A failed barrier **after** the sentinel (cleanup) never rolls back a
-  committed install/removal. The committed state is kept, the failure is
-  reported, and a retained `.committed` staging tree is finished by
-  `spm recover`.
+  committed install/removal. The committed state is kept, the command exits
+  non-zero with a message that says the transaction is committed but cleanup
+  is pending, and a retained `.committed` staging tree is finished
+  idempotently by `spm recover`.
+- A failed automatic rollback during recovery leaves the journal guarded and
+  preserved; the current command aborts instead of starting a new transaction
+  on top of an unknown state (`spm recover` reports it).
 - A rollback whose restore or barrier fails is marked
   `.rollback-incomplete`: the journal, backups and staging are preserved for
   manual recovery, and later mutating commands refuse to proceed.
@@ -535,5 +554,9 @@ directories, and the storage stack does not lie about cache flushes.
 - User configuration files, runtime state and cross-device moves (e.g. a
   separate `/boot` partition) have their own rules; a cross-device move is
   copy+unlink, not an atomic rename.
-- Self-upgrade replaces the helper while `spm` is running; that limitation is
-  tracked with the self-upgrade safety work.
+- Self-upgrade replaces the helper while `spm` is running, and a forced
+  removal of the `spm` package removes it before post-commit cleanup; both
+  are documented limitations tracked with the self-upgrade safety work (the
+  intended fix is a per-transaction copy of the helper). The commit marker is
+  written before cleanup, so recovery can still finish the transaction once
+  a helper is available again.
