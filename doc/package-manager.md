@@ -214,6 +214,7 @@ spm install /distro/packages/sane-hello-0.1.0-1-x86_64.spm.tar.xz [--root <path>
    - Updates `providers` index: removes all old package entries and registers new payload files.
    - Updates `rdeps/` reverse dependency index and `world` manifest.
    - Atomically completes transaction, cleans up staging scratch directory, and releases lock.
+   - Every commit point above is flushed through `spm-fsync` in dependency order; see §9 for the audit table and durability limits.
 
 ---
 
@@ -234,7 +235,7 @@ spm remove sane-hello [--root <path>]
 4. **Trash**: payload files and symlinks are moved (`rename`) into the transaction trash instead of being unlinked.
 5. **Commit**: a `.committed` sentinel is written, then the trash is purged and now-empty directories are pruned bottom-up (`rmdir` only).
 
-A crash before the sentinel is rolled back automatically (files and database restored from the journal by `spm recover`, also run at boot); after the sentinel, recovery only purges the trash.
+A crash before the sentinel is rolled back automatically (files and database restored from the journal by `spm recover`, also run at boot); after the sentinel, recovery only purges the trash. Journal activation, database detach, trash backups and the sentinel are fsync barriers (§9).
 
 Explicit semantics:
 - Removal is a purge: payload files under `/etc` are removed too, including user edits. A crash before the sentinel restores them together with their edits.
@@ -446,3 +447,93 @@ Client order is fixed: download index + signature, verify the signature with the
 - No post-install file integrity monitoring: recorded digests are verified at install time, not on later runs.
 - No SAT-grade dependency resolution, delta updates or multi-architecture support.
 - No PGP keyring: trust is a single minisign public key.
+
+---
+
+## 9. Transaction Durability (`fsync` commit points)
+
+`rename(2)` and `unlink(2)` are atomic but not durable: without a barrier the
+old or new directory entry can survive a power cut in either order. `spm`
+therefore flushes every commit point through a tiny helper, `spm-fsync
+PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
+
+### 9.1 The helper and its resolution
+
+- The helper opens each path (regular file or directory), calls
+  `fsync(2)` with `EINTR` handling, closes it, and exits non-zero after
+  reporting **every** path that failed. One invocation takes many paths, so a
+  transaction is not one process per file.
+- `spm` resolves the **host** helper: `SPM_FSYNC_HELPER` (tests),
+  `SPM_FSYNC`, then `/usr/libexec/spm-fsync`, then the helper built next to
+  the source tree (`packages/spm/x/usr/libexec/spm-fsync`). It never looks
+  under `TARGET_ROOT`: when installing into an offline rootfs the target
+  helper could be for a different architecture.
+- There is **no `sync` fallback**. A missing helper or a failed `fsync` is
+  fail-closed: the transaction stops before the next step and the journal is
+  left for `spm recover`.
+
+### 9.2 Commit-point audit table
+
+| Commit point | Mutation | Barrier before the next step depends on it |
+|---|---|---|
+| Transaction directory | `mkdir staging/tx-*`, `chmod 700` | fsync the transaction dir and its ancestors up to `TARGET_ROOT` |
+| Journal activation | write `.journal.prep` (DB snapshots, `created`, recovery metadata), rename to `.journal` | fsync every prep file and directory, then fsync the transaction dir after the rename |
+| Old payload / trash | backup temp, rename into `.journal/backup/`, unlink live source | fsync temp file before rename; fsync backup dir chain after rename; fsync source dir chain after unlink |
+| Install payload | staged files renamed over live paths | fsync staged file contents (batched) before any rename; fsync deduplicated destination dir chains after |
+| Database switch | package record, `providers`, `world`, `rdeps` via temp + rename | fsync every temp file before its rename; fsync the DB files/directories after |
+| Commit sentinel | rename `.journal` to `.committed` | fsync the sentinel file and the transaction dir |
+| Cleanup | purge staging/trash, remove journal | fsync the staging parent after the unlink |
+| Recovery rollback | restore payload/DB, remove journal | fsync restored files, directory chains and DB dirs; fsync parent after journal removal |
+| Recovery post-commit | purge trash, remove journal | fsync parent after the unlink |
+
+Every barrier is batched per step and deduplicated (a directory that is the
+parent of many payload files is flushed once), so the cost is proportional to
+the number of distinct changed nodes, not files.
+
+### 9.3 Ordering invariants
+
+1. **Journal durable before the first mutation.** No payload or DB entry is
+   changed before the activated journal survives a power cut.
+2. **Payload and DB durable before the sentinel.** The sentinel is the commit
+   decision. If it survived while the DB switch did not, recovery would purge
+   the trash and keep an inconsistent DB.
+3. **Newly created paths recorded before they are installed.** `created`
+   entries appended during payload installation are flushed before the
+   corresponding live renames.
+
+### 9.4 Failure semantics
+
+- A failed barrier **before** the sentinel stops the transaction and leaves
+  the journal/staging for `spm recover` (which rolls back to the complete old
+  state). It never continues to the next step.
+- A failed **sentinel** barrier means *not committed*: `.committed` is
+  reverted to `.journal` and the trash/staging are retained, so recovery rolls
+  back instead of purging.
+- A failed barrier **after** the sentinel (cleanup) never rolls back a
+  committed install/removal. The committed state is kept, the failure is
+  reported, and a retained `.committed` staging tree is finished by
+  `spm recover`.
+- A rollback whose restore or barrier fails is marked
+  `.rollback-incomplete`: the journal, backups and staging are preserved for
+  manual recovery, and later mutating commands refuse to proceed.
+
+### 9.5 What this does and does not guarantee
+
+Supported assumption: the filesystem honors `fsync` for files **and**
+directories, and the storage stack does not lie about cache flushes.
+
+- `fsync` does **not** make the multi-file DB switch atomic. The package
+  record, `providers`, `world` and `rdeps` remain separate renames; the
+  journal plus recovery reconciles them. `fsync` only ensures the decision
+  and the data being reconciled are not lost.
+- On filesystems where directory `fsync` is a no-op (`tmpfs`) or unsupported
+  (some `overlayfs` configurations return `EINVAL`), the helper either
+  succeeds without durability or fails. `spm` fails closed on an error, but a
+  no-op filesystem means the ordering tests prove *order*, not power-loss
+  durability. Real power-loss testing (QEMU with a log-writes device) is out
+  of scope for the transaction unit tests.
+- User configuration files, runtime state and cross-device moves (e.g. a
+  separate `/boot` partition) have their own rules; a cross-device move is
+  copy+unlink, not an atomic rename.
+- Self-upgrade replaces the helper while `spm` is running; that limitation is
+  tracked with the self-upgrade safety work.
