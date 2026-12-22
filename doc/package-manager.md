@@ -421,6 +421,10 @@ Versions in the examples are the ones published when this document was written; 
 
 `spm remove` refuses to remove a package that another installed package still depends on, and refuses to remove `base=true` packages without `--force`.
 
+`--force` bypasses only package-protection guards - the `base=true` guard and the guard for a package providing a trusted setuid `/usr/bin/doas` (the privileged escalation binary). It never bypasses authentication: spm already runs with the privileges you authenticated for (root or via doas), and `--force` only affects what the package manager is willing to uninstall. Reverse dependencies always block, even with `--force`: removing a package that others need is a different decision and must be made explicitly (remove the dependents first). Note that removing a base package such as `ninit` with `--force` leaves a system that cannot boot - the rescue shell is part of ninit; a fallback boot entry is planned separately.
+
+Package metadata format is canonical `key=value` lines, one per line, no trailing whitespace: the parser takes the first matching line and strips only CR/LF, so `base=true ` (trailing space) is NOT recognized as `true`.
+
 ### 8.2 Online repository (companion, not part of `spm`)
 
 The S.A.N.E package repository is a plain object store (currently `s3://spm-repo-sane`, served over HTTPS) holding immutable `packages/<name>-<version>-<release>-<arch>.spm.tar.xz` files plus a signed `index.json`. The companion scripts in this repository are:
