@@ -511,14 +511,35 @@ leave_for_recovery() {
     die "$detail"
 }
 
+# Resolve a writable host temporary directory outside TARGET_ROOT. TMPDIR is
+# honored only when it canonicalizes outside the target root; an offline rootfs
+# must never host the pinned helper even if TMPDIR points inside it.
+host_pin_temp_base() {
+    local base canon
+    for base in "${TMPDIR:-}" /tmp /var/tmp; do
+        [ -n "$base" ] || continue
+        [ -d "$base" ] && [ -w "$base" ] || continue
+        canon="$(CDPATH='' cd -- "$base" 2>/dev/null && pwd -P)" || continue
+        if [ -n "${TARGET_ROOT:-}" ]; then
+            case "$canon" in
+                "$TARGET_ROOT"|"$TARGET_ROOT"/*) continue ;;
+            esac
+        fi
+        printf '%s\n' "$canon"
+        return 0
+    done
+    return 1
+}
+
 # Copy the active helper into a private host-side directory and use that copy
-# for every later barrier. It lives outside TARGET_ROOT so package payload
-# publication cannot overwrite it, and it outlives staging cleanup so a forced
-# self-removal still has a helper for the final staging-parent barrier. A
-# self-upgrade or forced removal deletes the installed helper mid-transaction;
-# the pinned copy is removed only when this process exits (cleanup_all).
+# for every later barrier. It lives outside TARGET_ROOT (a TMPDIR inside the
+# target root is ignored) so package payload publication cannot overwrite it,
+# and it outlives staging cleanup so a forced self-removal still has a helper
+# for the final staging-parent barrier. A self-upgrade or forced removal
+# deletes the installed helper mid-transaction; the pinned copy is removed only
+# when this process exits (cleanup_all).
 pin_fsync_helper() {
-    local helper pin_dir
+    local helper pin_dir pin_base pin_canon
     # Clear any previous pin before resolving the source again, otherwise a
     # second pin would try to copy from the directory it is about to remove.
     if [ -n "${SPM_FSYNC_PIN_DIR:-}" ] && [ -d "$SPM_FSYNC_PIN_DIR" ]; then
@@ -530,9 +551,26 @@ pin_fsync_helper() {
         warn "durability helper 'spm-fsync' not found; cannot pin it for the transaction"
         return 1
     }
+    pin_base="$(host_pin_temp_base)" || {
+        warn "no writable host temp directory outside target root for durability helper pin"
+        return 1
+    }
     # mktemp gives an unpredictable name and 0700 directory; the target payload
     # cannot name or replace it. cp -p keeps the helper's executable mode.
-    pin_dir="$(mktemp -d "${TMPDIR:-/tmp}/spm-helper.XXXXXX")" || return 1
+    pin_dir="$(mktemp -d "$pin_base/spm-helper.XXXXXX")" || return 1
+    pin_canon="$(CDPATH='' cd -- "$pin_dir" 2>/dev/null && pwd -P)" || {
+        rm -rf "$pin_dir" 2>/dev/null || true
+        return 1
+    }
+    if [ -n "${TARGET_ROOT:-}" ]; then
+        case "$pin_canon" in
+            "$TARGET_ROOT"|"$TARGET_ROOT"/*)
+                rm -rf "$pin_dir" 2>/dev/null || true
+                return 1
+                ;;
+        esac
+    fi
+    pin_dir="$pin_canon"
     if ! cp -p "$helper" "$pin_dir/spm-fsync" 2>/dev/null; then
         rm -rf "$pin_dir" 2>/dev/null || true
         return 1
@@ -608,8 +646,18 @@ restore_backup_file() {
 # Conflict-aware replay helpers for rollback. A power cut can happen after
 # the rollback state was flushed but before .rollback-done became durable;
 # replay must not delete or overwrite paths that were recreated or edited
-# after the rollback finished. Real transactions always carry .META/sha256;
-# legacy/fixture journals without it retain the unconditional behavior.
+# after the rollback finished. Install journals carry .META/sha256; removal
+# journals do not (metadata is under .journal/installed_pkg), so removal
+# backups never overwrite an existing live path that differs from the backup.
+# Legacy/fixture install journals without .META/sha256 retain the
+# unconditional behavior.
+rollback_is_removal_journal() {
+    local staging_dir="$1"
+    [ ! -d "$staging_dir/.META" ] && \
+        { [ -f "$staging_dir/.files_list" ] || \
+          [ -f "$staging_dir/.journal/had_installed_pkg" ]; }
+}
+
 rollback_created_path_matches_manifest() {
     local staging_dir="$1" rel="$2" path="$3"
     local sha_file="$staging_dir/.META/sha256"
@@ -649,6 +697,12 @@ rollback_live_is_new_payload_or_absent() {
         return 0
     fi
     if [ ! -f "$sha_file" ] || [ -L "$sha_file" ]; then
+        # A removal journal never installs replacement payload: any live path
+        # that still exists after rollback_backup_matches_live() failed was
+        # changed away from the backup and must be preserved.
+        if rollback_is_removal_journal "$staging_dir"; then
+            return 1
+        fi
         return 0
     fi
     if [ -f "$path" ] && [ ! -L "$path" ]; then
@@ -701,6 +755,7 @@ do_rollback() {
                 if [ -e "$cfile" ] || [ -L "$cfile" ]; then
                     if ! rollback_created_path_matches_manifest "$staging_dir" "$crel" "$cfile"; then
                         warn "rollback replay preserved modified created path: $cfile"
+                        ROLLBACK_INCOMPLETE=true
                         remove_created=false
                     elif ! rm -f -- "$cfile" 2>/dev/null; then
                         rollback_fail "created path $cfile"
@@ -736,6 +791,7 @@ do_rollback() {
                 if ! rollback_backup_matches_live "$bfile" "$rdst" && \
                    ! rollback_live_is_new_payload_or_absent "$staging_dir" "$brel" "$rdst"; then
                     warn "rollback replay preserved externally modified path: $rdst"
+                    ROLLBACK_INCOMPLETE=true
                     spm_test_crash rollback-mid
                     continue
                 fi
@@ -1462,6 +1518,9 @@ verify_symlink_safety() {
                 /etc/shadow*|/etc/passwd*|/etc/sudoers*|/etc/gshadow*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/root|/root/*|/home|/home/*)
                     die "Symlink escape attack: forbidden system target $link_target"
                     ;;
+                /var/lib/spm|/var/lib/spm/*)
+                    die "Reserved package-manager path forbidden in symlink target: $link_path -> $link_target"
+                    ;;
             esac
             # Absolute targets must point to standard system root directories
             case "$link_target" in
@@ -1491,6 +1550,8 @@ verify_symlink_safety() {
     fi
 
     local cur_depth=$depth
+    local dest="$dir_part"
+    [ "$dest" != "." ] || dest=""
     local old_ifs="$IFS"
     IFS='/'
     set -f
@@ -1505,10 +1566,24 @@ verify_symlink_safety() {
             if [ $cur_depth -lt 0 ]; then
                 die "Relative symlink escapes target payload root: $link_path -> $link_target"
             fi
+            case "$dest" in
+                */*) dest="${dest%/*}" ;;
+                *) dest="" ;;
+            esac
         elif [ -n "$p" ] && [ "$p" != "." ]; then
             cur_depth=$((cur_depth + 1))
+            if [ -n "$dest" ]; then
+                dest="$dest/$p"
+            else
+                dest="$p"
+            fi
         fi
     done
+    case "$dest" in
+        var/lib/spm|var/lib/spm/*)
+            die "Reserved package-manager path forbidden in symlink target: $link_path -> $link_target"
+            ;;
+    esac
     return 0
 }
 
@@ -1522,7 +1597,8 @@ pkg = sys.argv[1]
 TAR_SOCKET_TYPE = b"s"  # tarfile has no socket constant; use the tar typeflag.
 FORBIDDEN = ("/etc/shadow*", "/etc/passwd*", "/etc/sudoers*", "/etc/gshadow*",
              "/proc", "/proc/*", "/sys", "/sys/*", "/dev", "/dev/*",
-             "/root", "/root/*", "/home", "/home/*")
+             "/root", "/root/*", "/home", "/home/*",
+             "/var/lib/spm", "/var/lib/spm/*")
 ALLOWED = ("/bin/*", "/sbin/*", "/usr/bin/*", "/usr/sbin/*", "/usr/share/*",
            "/lib/*", "/usr/lib/*", "/boot/*", "/opt/*")
 def die(msg):
@@ -1539,21 +1615,29 @@ def check(link_path, link_target):
         parts = [p for p in link_target.split("/") if p]
         if any(p == ".." for p in parts):
             die("Path traversal detected in absolute symlink target: %s -> %s" % (link_path, link_target))
+        if link_target == "/var/lib/spm" or link_target.startswith("/var/lib/spm/"):
+            die("Reserved package-manager path forbidden in symlink target: %s -> %s" % (link_path, link_target))
         if any(fnmatch.fnmatch(link_target, pat) for pat in FORBIDDEN):
             die("Symlink escape attack: forbidden system target " + link_target)
         if not any(fnmatch.fnmatch(link_target, pat) for pat in ALLOWED):
             die("Symlink escape attack: absolute target outside allowed system directories: " + link_target)
         return
     d = rel.rsplit("/", 1)[0] if "/" in rel else "."
-    depth = 0 if d == "." else len([p for p in d.split("/") if p])
-    cur = depth
+    parts = [p for p in d.split("/") if p not in ("", ".")]
+    cur = len(parts)
     for p in link_target.split("/"):
         if p == "..":
             cur -= 1
             if cur < 0:
                 die("Relative symlink escapes target payload root: %s -> %s" % (link_path, link_target))
+            if parts:
+                parts.pop()
         elif p not in ("", "."):
             cur += 1
+            parts.append(p)
+    dest = "/".join(parts)
+    if dest == "var/lib/spm" or dest.startswith("var/lib/spm/"):
+        die("Reserved package-manager path forbidden in symlink target: %s -> %s" % (link_path, link_target))
 try:
     with tarfile.open(pkg) as tf:
         members = tf.getmembers()
@@ -1845,6 +1929,11 @@ verify_payload_checksums() {
 verify_destination_path_safety() {
     local rel_entry="$1"
     local clean_entry="${rel_entry%/}"
+    case "$clean_entry" in
+        var/lib/spm|var/lib/spm/*)
+            die "Reserved package-manager path forbidden in destination: $rel_entry"
+            ;;
+    esac
     local rel_dir
     case "$rel_entry" in
         */)
@@ -1859,6 +1948,7 @@ verify_destination_path_safety() {
     local base_root="${TARGET_ROOT:-/}"
     local cur_path="$base_root"
     local canon_root="${TARGET_ROOT:-/}"
+    local reserved_dir="${canon_root%/}/var/lib/spm"
 
     local old_ifs="$IFS"
     IFS='/'
@@ -1895,6 +1985,11 @@ verify_destination_path_safety() {
                         ;;
                 esac
             fi
+            case "$resolved" in
+                "$reserved_dir"|"$reserved_dir"/*)
+                    die "Reserved package-manager path forbidden in destination: $rel_entry resolves to $resolved"
+                    ;;
+            esac
         elif [ ! -e "$cur_path" ]; then
             break
         fi

@@ -5206,6 +5206,22 @@ SH
 touch $marker
 "
     python_pkg_helper create_reserved_payload "$pkg" "evil-pkg" "$rel" "$payload"
+    # Resume only once the runner has actually stopped itself; a SIGCONT sent
+    # before kill -STOP is discarded and would leave wait blocked forever.
+    local stop_tries=0 spm_state=""
+    while [ "$stop_tries" -lt 1000 ]; do
+        spm_state="$(sed 's/.*) //' "/proc/$spm_pid/stat" 2>/dev/null | awk '{print $1}' || true)"
+        [ "$spm_state" = "T" ] && break
+        kill -0 "$spm_pid" 2>/dev/null || break
+        sleep 0.01
+        stop_tries=$((stop_tries + 1))
+    done
+    if [ "$spm_state" != "T" ]; then
+        kill -KILL "$spm_pid" 2>/dev/null || true
+        wait "$job" 2>/dev/null || true
+        test_fail "Reserved payload namespace" "runner did not reach the stopped state"
+        return
+    fi
     kill -CONT "$spm_pid" 2>/dev/null || {
         wait "$job" 2>/dev/null || true
         test_fail "Reserved payload namespace" "could not resume stopped child"
@@ -5243,7 +5259,41 @@ touch $marker
         test_fail "Reserved payload namespace" "validate-source accepted reserved payload path: $err_src"
         return
     fi
-    test_pass "Reserved payload namespace: var/lib/spm payload rejected before publication and host helper untouched"
+
+    # Symlinks from payload cannot point into the reserved state namespace.
+    local linkpkg="$base/evil-link.spm.tar.xz" rc_link=0 err_link
+    python_pkg_helper create_symlink_escape "$linkpkg" "evil-link" "usr/bin/link" "../../var/lib/spm/staging"
+    err_link="$("$SPM_BIN" install "$linkpkg" --root "$root" 2>&1)" || rc_link=$?
+    if [ "$rc_link" -eq 0 ] ||
+       ! printf '%s\n' "$err_link" | grep -q "Reserved package-manager path"; then
+        test_fail "Reserved payload namespace" "symlink into reserved namespace was accepted: $err_link"
+        return
+    fi
+    if [ -L "$root/usr/bin/link" ]; then
+        test_fail "Reserved payload namespace" "reserved symlink was installed"
+        return
+    fi
+
+    # A pre-existing filesystem symlink into var/lib/spm must not let a later
+    # package write through it: destination safety resolves components.
+    mkdir -p "$root/usr/bin"
+    rm -f "$root/usr/bin/link"
+    ln -s ../../var/lib/spm/staging "$root/usr/bin/link"
+    local through_pkg="$base/through-link.spm.tar.xz" rc_through=0 err_through
+    python_pkg_helper create_reserved_payload "$through_pkg" "evil-through" \
+        "usr/bin/link/evil.txt" "payload"
+    err_through="$("$SPM_BIN" install "$through_pkg" --root "$root" 2>&1)" || rc_through=$?
+    if [ "$rc_through" -eq 0 ] ||
+       ! printf '%s\n' "$err_through" | grep -q "Reserved package-manager path"; then
+        test_fail "Reserved payload namespace" "symlink-indirected write into reserved namespace was accepted: $err_through"
+        return
+    fi
+    if [ -e "$root/var/lib/spm/staging/evil.txt" ] ||
+       [ -d "$root/var/lib/spm/installed/evil-through" ]; then
+        test_fail "Reserved payload namespace" "symlink-indirected payload reached reserved namespace"
+        return
+    fi
+    test_pass "Reserved payload namespace: var/lib/spm payload, symlink targets and symlink-resolved destinations rejected"
 }
 
 # -----------------------------------------------------------------------------
@@ -5348,12 +5398,18 @@ test_rollback_replay_conflict_aware() {
     printf '%s  usr/bin/tool\n%s  usr/bin/created\n%s  usr/bin/created-unmodified\n' \
         "$sha_tool" "$sha_created" "$sha_unmod" > "$staging/.META/sha256"
 
-    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
-        test_fail "Replay conflict" "recovery failed on conflict-aware fixture"
+    local rc=0 err
+    err="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Replay conflict" "recovery reported success despite preserving conflicting paths"
         return
     fi
-    if [ -e "$staging" ]; then
-        test_fail "Replay conflict" "staging not cleaned after recovery"
+    if [ ! -d "$staging/.journal" ] || [ ! -f "$staging/.rollback-incomplete" ]; then
+        test_fail "Replay conflict" "conflicting rollback journal was not preserved and guarded"
+        return
+    fi
+    if [ -e "$staging/.rollback-done" ]; then
+        test_fail "Replay conflict" "incomplete rollback wrote a completion marker"
         return
     fi
     if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "old-tool" ]; then
@@ -5372,7 +5428,117 @@ test_rollback_replay_conflict_aware() {
         test_fail "Replay conflict" "replay overwrote an externally edited obsolete file"
         return
     fi
-    test_pass "Replay conflict: rollback replay removes only unchanged created payload and preserves external edits"
+    if [ "$(cat "$staging/.journal/backup/etc/obsolete" 2>/dev/null)" != "old-conf" ] ||
+       [ "$(cat "$staging/.journal/backup/usr/bin/tool" 2>/dev/null)" != "old-tool" ]; then
+        test_fail "Replay conflict" "preserved rollback discarded its backups"
+        return
+    fi
+    printf 'admin-edit-2\n' > "$root/etc/obsolete"
+    rc=0
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$(cat "$root/etc/obsolete" 2>/dev/null)" != "admin-edit-2" ]; then
+        test_fail "Replay conflict" "a guarded retry replayed or overwrote the external edit"
+        return
+    fi
+
+    # Direct failed-commit rollback must likewise retain the journal and backup
+    # when a live path conflicts, instead of treating the rollback as complete.
+    local direct_root="$base/direct_root"
+    local direct_staging="$direct_root/var/lib/spm/staging/tx-direct-conflict"
+    local direct_sha
+    direct_sha="$(printf 'new-direct-payload\n' | sha256sum | awk '{ print $1 }')"
+    mkdir -p "$direct_root/var/lib/spm/installed" "$direct_root/var/lib/spm/staging" \
+        "$direct_staging/.journal/backup/usr/bin" "$direct_staging/.META" "$direct_root/usr/bin"
+    printf 'old-direct\n' > "$direct_staging/.journal/backup/usr/bin/conflict"
+    printf 'external-edit\n' > "$direct_root/usr/bin/conflict"
+    : > "$direct_staging/.journal/created"
+    printf 'usr/bin/conflict\n' > "$direct_staging/.META/files"
+    printf '%s  usr/bin/conflict\n' "$direct_sha" > "$direct_staging/.META/sha256"
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$base/spm-lib.sh"
+    if (
+        set -- list
+        . "$base/spm-lib.sh"
+        TARGET_ROOT="$direct_root"
+        SPM_DB_DIR="$direct_root/var/lib/spm"
+        INSTALLED_DIR="$SPM_DB_DIR/installed"
+        PROVIDERS_FILE="$SPM_DB_DIR/providers"
+        RDEPS_DIR="$SPM_DB_DIR/rdeps"
+        WORLD_FILE="$SPM_DB_DIR/world"
+        STAGING_BASE="$SPM_DB_DIR/staging"
+        CURRENT_STAGING_DIR="$direct_staging"
+        CURRENT_PKG_NAME=""
+        IN_TRANSACTION=true
+        ROLLBACK_INCOMPLETE=false
+        SPM_FSYNC_HELPER="$SPM_FSYNC_BIN"
+        export TARGET_ROOT SPM_DB_DIR INSTALLED_DIR PROVIDERS_FILE RDEPS_DIR \
+            WORLD_FILE STAGING_BASE CURRENT_STAGING_DIR CURRENT_PKG_NAME \
+            IN_TRANSACTION ROLLBACK_INCOMPLETE SPM_FSYNC_HELPER
+        set +e
+        rollback_transaction
+        exit 0
+    ) >"$base/direct.out" 2>"$base/direct.err"; then
+        test_fail "Replay conflict" "direct rollback unexpectedly succeeded on conflicting path"
+        return
+    fi
+    if [ ! -d "$direct_staging/.journal" ] ||
+       [ ! -f "$direct_staging/.rollback-incomplete" ] ||
+       [ -e "$direct_staging/.rollback-done" ] ||
+       [ ! -f "$direct_staging/.journal/backup/usr/bin/conflict" ] ||
+       [ "$(cat "$direct_root/usr/bin/conflict" 2>/dev/null)" != "external-edit" ]; then
+        test_fail "Replay conflict" "direct failed rollback discarded journal/backup or overwrote conflict"
+        return
+    fi
+    test_pass "Replay conflict: preserved paths mark rollback incomplete and retain journal/backups for manual recovery"
+}
+
+# -----------------------------------------------------------------------------
+# Removal journal replay: no .META/sha256, but external edits still preserved
+# -----------------------------------------------------------------------------
+test_rollback_replay_removal_conflict() {
+    local base="$TEST_TMP/replay_removal_conflict"
+    local root="$base/root"
+    local staging="$root/var/lib/spm/staging/tx-removal-conflict"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Replay removal conflict" "init failed"; return; }
+    mkdir -p "$staging/.journal/backup/etc" "$staging/.journal/backup/usr/bin" \
+        "$staging/.journal/installed_pkg" "$root/etc" "$root/usr/bin"
+    printf 'old-removal\n' > "$staging/.journal/backup/etc/rem.conf"
+    printf 'admin-edit\n' > "$root/etc/rem.conf"
+    printf 'restore-me\n' > "$staging/.journal/backup/usr/bin/removed"
+    printf 'etc/rem.conf\nusr/bin/removed\n' > "$staging/.files_list"
+    : > "$staging/.journal/created"
+    cat > "$staging/.journal/installed_pkg/package" <<'EOF'
+name=rem-fixture
+version=1.0.0
+release=1
+arch=x86_64
+description=fixture
+base=false
+EOF
+    : > "$staging/.journal/had_installed_pkg"
+
+    local rc=0 err
+    err="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Replay removal conflict" "removal recovery reported success despite preserved edit"
+        return
+    fi
+    if [ "$(cat "$root/etc/rem.conf" 2>/dev/null)" != "admin-edit" ]; then
+        test_fail "Replay removal conflict" "removal rollback overwrote an intervening edit"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/removed" 2>/dev/null)" != "restore-me" ]; then
+        test_fail "Replay removal conflict" "removal rollback did not restore an absent package file"
+        return
+    fi
+    if [ ! -d "$staging/.journal" ] || [ ! -f "$staging/.rollback-incomplete" ] ||
+       [ -e "$staging/.rollback-done" ] ||
+       [ "$(cat "$staging/.journal/backup/etc/rem.conf" 2>/dev/null)" != "old-removal" ]; then
+        test_fail "Replay removal conflict" "removal rollback discarded journal or backup on conflict"
+        return
+    fi
+    test_pass "Replay removal conflict: removal journal preserves intervening edits and retains backups"
 }
 
 # -----------------------------------------------------------------------------
@@ -6331,6 +6497,31 @@ test_fsync_pinned_helper() {
         return
     fi
 
+    # A TMPDIR inside TARGET_ROOT must be ignored so the pinned helper never
+    # lands inside the package-controlled target namespace.
+    mkdir -p "$root/tmp"
+    if ! (
+        set -- list
+        . "$tdir/spm-lib.sh"
+        SPM_FSYNC_HELPER="$tdir/bin2/bare-helper"
+        TMPDIR="$root/tmp"
+        export SPM_FSYNC_HELPER TMPDIR
+        TARGET_ROOT="$root"
+        trap '[ -z "${SPM_FSYNC_PIN_DIR:-}" ] || rm -rf "$SPM_FSYNC_PIN_DIR"' EXIT
+        pin_fsync_helper "$tdir/tx" || exit 1
+        pin="$SPM_FSYNC_PIN_DIR"
+        [ -n "$pin" ] && [ -d "$pin" ] || exit 1
+        case "$pin" in
+            "$root"|"$root"/*) exit 1 ;;
+        esac
+        [ "$(stat -c '%a' "$pin")" = "700" ] || exit 1
+        [ -x "$pin/spm-fsync" ] || exit 1
+        exit 0
+    ) >/dev/null 2>&1; then
+        test_fail "D11 TMPDIR pin" "pin directory followed TMPDIR inside TARGET_ROOT"
+        return
+    fi
+
     # Bare helper names must resolve via PATH to an absolute path before cp;
     # absolute overrides remain unchanged.
     if ! (
@@ -6500,6 +6691,7 @@ main() {
     test_reserved_payload_namespace_rejected
     test_root_with_spaces_backup_mapping
     test_rollback_replay_conflict_aware
+    test_rollback_replay_removal_conflict
     test_power_cut_journal_recovery
     test_invalid_metadata_rejection
     test_failed_upgrade_rollback

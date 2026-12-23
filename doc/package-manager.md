@@ -190,8 +190,8 @@ spm install /distro/packages/sane-hello-0.1.0-1-x86_64.spm.tar.xz [--root <path>
 1. **Archive Security Audit**: Pre-inspects archive member names and symlink targets with `tar -tf` and `tar -tvf` before uncompressing payload. Rejects path traversal (`..`), leading slashes, and escaping symlinks.
 2. **Metadata & Dependency Audit**: Reads `.META/package` and `.META/depends` directly from archive. Validates name syntax, architecture compatibility (`x86_64` or `all`), and verifies all required dependency packages are already present in `/var/lib/spm/installed/`.
 3. **Collision Detection & Destination Symlink Guard**:
-   - Inspects `.META/files` line-by-line: rejects empty entries, leading slashes, double slashes (`//`), path traversal (`..`), dot segments, invalid characters (`^[a-zA-Z0-9._/+-]+$`), and any payload path under the reserved package-manager namespace `var/lib/spm/`.
-   - Deep inspection of all destination directory path components under `TARGET_ROOT`: rejects any path component resolving outside `TARGET_ROOT` via existing filesystem symlinks.
+   - Inspects `.META/files` line-by-line: rejects empty entries, leading slashes, double slashes (`//`), path traversal (`..`), dot segments, invalid characters (`^[a-zA-Z0-9._/+-]+$`), and any payload path under the reserved package-manager namespace `var/lib/spm/`. Payload symlinks whose targets resolve into `var/lib/spm/` are rejected too.
+   - Deep inspection of all destination directory path components under `TARGET_ROOT`: rejects any path component resolving outside `TARGET_ROOT` or into the reserved `var/lib/spm/` namespace via existing filesystem symlinks.
    - Audits payload paths against `/var/lib/spm/providers`:
      - If a path is already owned by another package: **ABORT (Conflict)**.
      - If a path exists on disk but is unrecorded in `providers`:
@@ -367,11 +367,11 @@ flowchart TD
 |---|---|---|
 | **Tar-Slip Directory Traversal** | Pre-extraction inspection of member names with `tar -tf`. Rejection of `..` and leading `/`. | Stage 1 (Pre-extraction) |
 | **Manifest Path Traversal & Injection** | Line-by-line validation of `.META/files`: rejection of leading slashes, double slashes (`//`), `..`, dot segments, characters outside `[a-zA-Z0-9._/+-]`, and payload paths under the reserved `var/lib/spm/` namespace. | Stage 3 (Pre-extraction) & Stage 4 |
-| **Package-Manager Namespace Overwrite** | Payload entries under `var/lib/spm/` are rejected. The durability helper is pinned in a private host-side `mktemp` directory (`0700`, outside `TARGET_ROOT`), so payload publication cannot replace it. | Stage 3 (Manifest) & transaction start |
+| **Package-Manager Namespace Overwrite** | Payload entries under `var/lib/spm/`, symlink targets resolving there, and symlinked destinations resolving there are rejected. The durability helper is pinned in a private host-side `mktemp` directory (`0700`, outside `TARGET_ROOT`; a `TMPDIR` inside the target root is ignored). | Stage 1, Stage 3 (Manifest) & transaction start |
 | **Payload Manifest Parity Desync** | Bidirectional 1:1 verification between `.META/files` and extracted `./x/` payload. Rejects ghost manifest entries and unrecorded payload files. | Stage 4 (Staging verification) |
 | **Fail-Closed Checksum Bypass** | Mandatory `.META/sha256` manifest, 64-character hex format validation, and strict 1:1 match for every regular file in payload. | Stage 4 (Staging verification) |
-| **Symlink Escape Attack (Payload)** | Traversal calculation of relative symlinks (`cur_depth >= 0`). Whitelisting of absolute symlink roots (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/lib`, `/usr/lib`, `/usr/share`). Explicit ban on sensitive paths (`/etc/shadow`, `/etc/passwd`, `/proc`, `/sys`, `/dev`, `/root`, `/home`). | Stage 1 (Pre-extraction) |
-| **Destination Directory Symlink Escape** | Deep inspection of all directory path components under `TARGET_ROOT` prior to writing; aborts if any component resolves outside target root. | Stage 3 (Pre-extraction) & Stage 5 |
+| **Symlink Escape Attack (Payload)** | Traversal calculation of relative symlinks (`cur_depth >= 0`). Whitelisting of absolute symlink roots (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/lib`, `/usr/lib`, `/usr/share`). Explicit ban on sensitive paths (`/etc/shadow`, `/etc/passwd`, `/proc`, `/sys`, `/dev`, `/root`, `/home`) and the reserved `var/lib/spm/` namespace. | Stage 1 (Pre-extraction) |
+| **Destination Directory Symlink Escape** | Deep inspection of all directory path components under `TARGET_ROOT` prior to writing; aborts if any component resolves outside target root or into reserved `var/lib/spm/`. | Stage 3 (Pre-extraction) & Stage 5 |
 | **Package Upgrade File Residue** | Automatic delta analysis between old `files.list` and new manifest; obsolete files are safely pruned bottom-up and stripped from `providers`. | Stage 5 (Commit) & Stage 6 (DB) |
 | **Concurrent Mutation Race** | Kernel `flock(1)` exclusive locks on `/var/lib/spm/spm.lock`. Shared locks for reads. | Lock initialization |
 | **ETXTBSY on Running Daemons** | Atomic replacement via `mv -f` (`rename(2)` dentry replacement) instead of in-place `cp`. | Stage 5 (Commit) |
@@ -470,10 +470,14 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
   directly, so a leading `-` is a path, not an option.
 - At transaction start `spm` copies the resolved helper into a private
   host-side directory created with `mktemp -d` (`0700`, outside
-  `TARGET_ROOT`) and uses that pinned copy for every later barrier. A
-  concurrent self-upgrade or forced removal of `spm` cannot replace or delete
-  it, and package payload publication cannot overwrite it (the unpredictable
-  host path is outside the target and payload paths under `var/lib/spm/` are
+  `TARGET_ROOT`) and uses that pinned copy for every later barrier. The temp
+  base honors `TMPDIR` only when it canonicalizes outside `TARGET_ROOT`;
+  otherwise it falls back to `/tmp` or `/var/tmp`, and fails closed if no
+  host directory outside the target root is usable. A concurrent
+  self-upgrade or forced removal of `spm` cannot replace or delete it, and
+  package payload publication cannot overwrite it (the unpredictable host
+  path is outside the target, literal payload paths and symlink targets under
+  `var/lib/spm/` are rejected, and symlinked destinations resolving there are
   rejected). The pinned copy is removed only after every barrier, including
   the staging-parent barrier after cleanup, has completed; a `SIGKILL` may
   leave an unused private temporary directory behind.
@@ -563,16 +567,23 @@ the number of distinct changed nodes, not files.
   a created regular file is removed only while its SHA-256 still matches the
   package payload recorded in `.META/sha256`; a backup restore is idempotent
   when the live path already equals the backup and preserves a regular file
-  modified away from both the backup and the new payload. Legacy/fixture
-  journals without `.META/sha256` retain the unconditional rollback behavior.
-  Backups and DB snapshots stay retained until journal retirement. A power cut
-  after rollback state is durable but before `.rollback-done` is durable can
-  still replay the idempotent backup/DB restore steps, and created symlinks
-  are removed while still listed in the package manifest; per-entry rollback
-  progress journaling is not implemented.
-- A rollback whose restore or barrier fails is marked
-  `.rollback-incomplete`: the journal, backups and staging are preserved for
-  manual recovery, and later mutating commands refuse to proceed.
+  modified away from both the backup and the new payload. Removal journals
+  do not carry `.META/sha256` (package metadata is snapshotted under
+  `.journal/installed_pkg`); for a removal journal, an existing live path
+  that differs from its backup is likewise preserved instead of overwritten.
+  Legacy/fixture install journals without `.META/sha256` retain the
+  unconditional restore behavior. A preserved conflict is treated as an
+  incomplete rollback: `.rollback-done` is not written and the journal and
+  backups stay retained for manual recovery. Backups and DB snapshots stay
+  retained until journal retirement. A power cut after rollback state is
+  durable but before `.rollback-done` is durable can still replay the
+  idempotent backup/DB restore steps, and created symlinks are removed while
+  still listed in the package manifest; per-entry rollback progress
+  journaling is not implemented.
+- A rollback whose restore or barrier fails, or that preserves a conflicting
+  path instead of restoring it, is marked `.rollback-incomplete`: the journal,
+  backups and staging are preserved for manual recovery, and later mutating
+  commands refuse to proceed.
 
 ### 9.5 What this does and does not guarantee
 
@@ -593,9 +604,9 @@ directories, and the storage stack does not lie about cache flushes.
   separate `/boot` partition) have their own rules; a cross-device move is
   copy+unlink, not an atomic rename.
 - Self-upgrade and forced removal of the `spm` package are covered for the
-  transaction itself by the private host-side pinned helper copy, which
-  survives removal of the installed helper until the final staging-parent
-  barrier finishes. If the package that provides `spm` is removed, running
+  transaction itself by the private host-side pinned helper copy outside
+  `TARGET_ROOT`, which survives removal of the installed helper until the
+  final staging-parent barrier finishes. If the package that provides `spm` is removed, running
   recovery afterward still requires an `spm` copy from outside the target
   root **and** a resolvable host `spm-fsync` helper for the new process's
   barriers (for example, place `spm-fsync` next to the external `spm` script,
