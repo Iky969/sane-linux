@@ -185,7 +185,7 @@ def make_package(out_path, name, version="1.0.0", release="1", arch="x86_64",
                 data = content.encode("utf-8") if isinstance(content, str) else content
                 ti = tarfile.TarInfo("./x/" + p)
                 ti.size = len(data)
-                ti.mode = 0o755 if ("bin/" in p or "sbin/" in p) else 0o644
+                ti.mode = 0o755 if ("bin/" in p or "sbin/" in p or "libexec/" in p) else 0o644
                 tar.addfile(ti, io.BytesIO(data))
 
             # Symlinks
@@ -412,6 +412,26 @@ elif cmd == "create_invalid_dep":
         make_package(out, name, deps=bad_dep, payload_files=payload)
     else:
         make_package(out, name, manifest_deps=bad_dep, payload_files=payload)
+
+elif cmd == "create_reserved_payload":
+    out = sys.argv[2]
+    name = sys.argv[3]
+    rel = sys.argv[4]
+    content = sys.argv[5]
+    make_package(out, name, payload_files={rel: content})
+
+elif cmd == "create_self_removal_pkg":
+    out = sys.argv[2]
+    name = sys.argv[3]
+    script_src = sys.argv[4]
+    helper_src = sys.argv[5]
+    with open(script_src, "rb") as f:
+        spm_data = f.read()
+    with open(helper_src, "rb") as f:
+        helper_data = f.read()
+    payload = {"usr/bin/spm": spm_data, "usr/libexec/spm-fsync": helper_data}
+    make_package(out, name, version="9.9.9", base=True,
+                 desc="test spm self-removal package", payload_files=payload)
 
 PYEOF
 }
@@ -825,6 +845,51 @@ test_recover_pending_journal() {
         return
     fi
 
+    # Crash after the pre-sentinel uncertain marker was made durable but
+    # before .committed was published: the live journal still rolls back and
+    # the stale uncertain tag is cleared, never turning it into a commit.
+    SPM_TEST_CRASH_AT=commit-marker SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.commit-uncertain >/dev/null 2>&1 ||
+       ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1 ||
+       ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "commit-marker crash did not leave journal + uncertain marker only"
+        return
+    fi
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "recover failed after commit-marker crash"
+        return
+    fi
+    if ! grep -qx "1.0.0-1" "$ver_file" ||
+       [ "$(cat "$root/usr/bin/kill-target")" != "tool v1" ] ||
+       [ -e "$root/usr/share/kill-target/v2" ] ||
+       ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "commit-marker crash did not roll back to complete v1"
+        return
+    fi
+
+    # Crash after .journal -> .committed but before the sentinel barrier:
+    # recovery re-checks the barrier with the durable uncertain marker and
+    # keeps the complete new state once confirmed.
+    SPM_TEST_CRASH_AT=commit-sentinel SPM_TEST_CRASH_MODE=kill \
+        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1 ||
+       ! ls "$root"/var/lib/spm/staging/tx-*/.commit-uncertain >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "commit-sentinel crash did not retain committed + uncertain markers"
+        return
+    fi
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "recover failed after commit-sentinel crash"
+        return
+    fi
+    if ! grep -qx "2.0.0-1" "$ver_file" ||
+       [ "$(cat "$root/usr/bin/kill-target")" != "tool v2" ] ||
+       [ ! -f "$root/usr/share/kill-target/v2" ] ||
+       ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Scenario 4f" "commit-sentinel recovery did not keep the complete new state"
+        return
+    fi
+
     # Idempotent second run.
     local out
     out="$("$SPM_BIN" recover --root "$root" 2>&1)"
@@ -832,7 +897,7 @@ test_recover_pending_journal() {
         test_fail "Scenario 4f" "second recover is not a no-op: $out"
         return
     fi
-    test_pass "Scenario 4f: pending journal (post-files and post-db) rolled back to a complete v1, idempotent"
+    test_pass "Scenario 4f: pending journal (post-files/post-db/commit-marker/sentinel) recovery is complete and idempotent"
 }
 
 # -----------------------------------------------------------------------------
@@ -4571,8 +4636,14 @@ SHIM
         test_fail "Scenario 37A" "rollback did not run before retirement"
         return
     fi
+    if [ ! -f "$staging_a/.rollback-done" ]; then
+        test_fail "Scenario 37A" "completed rollback did not leave a durable .rollback-done marker"
+        return
+    fi
 
-    # A later recovery must refuse the guarded journal, not replay it.
+    # A later recovery must honor the durable .rollback-done written by
+    # do_rollback before the failed retirement: clean up the tree without
+    # replaying created/backup entries, even though the guard still survives.
     mkdir -p "$root/usr/bin"
     printf 'replacement\n' > "$root/usr/bin/created"
     set +e
@@ -4591,12 +4662,16 @@ SHIM
     ) >"$base/a-recovery.out" 2>"$base/a-recovery.err"
     rc=$?
     set -e
-    if [ "$rc" -eq 0 ]; then
-        test_fail "Scenario 37A" "guarded journal was replayed instead of refused"
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 37A" "completed rollback with surviving guard was not cleaned: $(cat "$base/a-recovery.err")"
+        return
+    fi
+    if [ -e "$staging_a" ]; then
+        test_fail "Scenario 37A" "completed rollback staging with guard was not removed"
         return
     fi
     if [ ! -f "$root/usr/bin/created" ] || ! grep -q '^replacement$' "$root/usr/bin/created"; then
-        test_fail "Scenario 37A" "guarded recovery removed replacement content"
+        test_fail "Scenario 37A" "guarded completed rollback replayed and removed replacement content"
         return
     fi
 
@@ -4646,6 +4721,101 @@ SHIM
         return
     fi
     test_pass "Scenario 37: rollback guard blocks replay and aborts before an unguarded rollback"
+}
+
+# -----------------------------------------------------------------------------
+# Scenario 37C: recovery fixture -- guard + .rollback-done + live journal
+# -----------------------------------------------------------------------------
+test_recovery_done_overrides_guard_fixture() {
+    local base="$TEST_TMP/scenario37_done_guard"
+    local root="$base/root"
+    mkdir -p "$root/usr/bin"
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$base/spm-lib.sh"
+
+    run_recovery_fixture() {
+        (
+            set -- list
+            PATH="/usr/bin:/bin"
+            export PATH
+            . "$base/spm-lib.sh"
+            TARGET_ROOT="$root"
+            STAGING_BASE="$root/var/lib/spm/staging"
+            INSTALLED_DIR="$root/var/lib/spm/installed"
+            PROVIDERS_FILE="$root/var/lib/spm/providers"
+            RDEPS_DIR="$root/var/lib/spm/rdeps"
+            WORLD_FILE="$root/var/lib/spm/world"
+            recover_interrupted_journals
+        )
+    }
+
+    # Completed rollback with surviving guard: .rollback-done must win so the
+    # live journal is retired without replaying created entries.
+    local staging_done="$root/var/lib/spm/staging/tx-guard-done-fixture"
+    mkdir -p "$staging_done/.journal/backup" "$root/usr/bin"
+    printf '%s\n' "$root/usr/bin/guard-done-created" > "$staging_done/.journal/created"
+    printf 'replacement-done\n' > "$root/usr/bin/guard-done-created"
+    : > "$staging_done/.rollback-done"
+    : > "$staging_done/.rollback-incomplete"
+    local rc=0
+    run_recovery_fixture >"$base/done.out" 2>"$base/done.err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        test_fail "Scenario 37C" "guard + .rollback-done + live journal recovery failed: $(cat "$base/done.err")"
+        return
+    fi
+    if [ -e "$staging_done" ]; then
+        test_fail "Scenario 37C" "guard + .rollback-done fixture staging was not cleaned"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/guard-done-created" 2>/dev/null)" != "replacement-done" ]; then
+        test_fail "Scenario 37C" "guard + .rollback-done fixture replayed created entries"
+        return
+    fi
+
+    # Guard without .rollback-done: an incomplete rollback must still be
+    # refused, preserving the guard, journal and live content.
+    local staging_block="$root/var/lib/spm/staging/tx-guard-block-fixture"
+    mkdir -p "$staging_block/.journal/backup" "$root/usr/bin"
+    printf '%s\n' "$root/usr/bin/guard-block-created" > "$staging_block/.journal/created"
+    printf 'keep-guarded\n' > "$root/usr/bin/guard-block-created"
+    : > "$staging_block/.rollback-incomplete"
+    rc=0
+    run_recovery_fixture >"$base/block.out" 2>"$base/block.err" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 37C" "guarded journal without .rollback-done was accepted"
+        return
+    fi
+    if [ ! -d "$staging_block/.journal" ] || [ ! -f "$staging_block/.rollback-incomplete" ]; then
+        test_fail "Scenario 37C" "guarded unknown rollback was not preserved"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/guard-block-created" 2>/dev/null)" != "keep-guarded" ]; then
+        test_fail "Scenario 37C" "guarded unknown rollback was replayed"
+        return
+    fi
+    rm -rf "$staging_block"
+
+    # A retired rollback (now .committed) with a stale .commit-uncertain and
+    # surviving guard must still be cleaned as completed, never resolved as a
+    # kept commit. Because .committed is present no journal replay can occur.
+    local staging_committed="$root/var/lib/spm/staging/tx-guard-done-committed"
+    mkdir -p "$staging_committed/.journal/backup" "$root/usr/bin"
+    printf 'replacement-committed\n' > "$root/usr/bin/guard-done-committed"
+    printf '%s\n' "$root/usr/bin/guard-done-committed" > "$staging_committed/.journal/created"
+    : > "$staging_committed/.rollback-done"
+    : > "$staging_committed/.commit-uncertain"
+    : > "$staging_committed/.rollback-incomplete"
+    mv -fT "$staging_committed/.journal" "$staging_committed/.committed"
+    rc=0
+    run_recovery_fixture >"$base/committed.out" 2>"$base/committed.err" || rc=$?
+    if [ "$rc" -ne 0 ] || [ -e "$staging_committed" ]; then
+        test_fail "Scenario 37C" "committed completed-rollback fixture was not cleaned: $(cat "$base/committed.err")"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/guard-done-committed" 2>/dev/null)" != "replacement-committed" ]; then
+        test_fail "Scenario 37C" "retired completed-rollback fixture modified live content"
+        return
+    fi
+    test_pass "Scenario 37C: recovery honors guard + .rollback-done fixtures and still blocks unknown guarded rollback"
 }
 
 # -----------------------------------------------------------------------------
@@ -4992,6 +5162,220 @@ SHIM
 }
 
 # -----------------------------------------------------------------------------
+# Reserved package-manager namespace: malicious package cannot overwrite the
+# durability helper at the predicted transaction staging path.
+# -----------------------------------------------------------------------------
+test_reserved_payload_namespace_rejected() {
+    local base="$TEST_TMP/reserved_payload"
+    local root="$base/root" pkg="$base/evil-pkg.spm.tar.xz"
+    local pidfile="$base/pid" marker="$base/pwned" runner="$base/runner.sh"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Reserved payload namespace" "init failed"; return; }
+
+    cat > "$runner" <<'SH'
+#!/bin/sh
+printf '%s\n' "$$" > "$SPM_RUNNER_PIDFILE"
+kill -STOP $$
+exec "$SPM_RUNNER_BIN" install "$SPM_RUNNER_PKG" --root "$SPM_RUNNER_ROOT"
+SH
+    chmod +x "$runner"
+
+    # Stop a child before it execs spm so the package can target that exact
+    # process PID in the staging transaction path.
+    SPM_RUNNER_PIDFILE="$pidfile" \
+    SPM_RUNNER_BIN="$SPM_BIN" \
+    SPM_RUNNER_PKG="$pkg" \
+    SPM_RUNNER_ROOT="$root" \
+        "$runner" >"$base/run.out" 2>"$base/run.err" &
+    local job=$!
+    local tries=0
+    while [ ! -s "$pidfile" ]; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 1000 ] || ! kill -0 "$job" 2>/dev/null; then
+            wait "$job" 2>/dev/null || true
+            test_fail "Reserved payload namespace" "could not read stopped child PID"
+            return
+        fi
+        sleep 0.01
+    done
+    local spm_pid
+    spm_pid="$(cat "$pidfile")"
+    local rel="var/lib/spm/staging/tx-evil-pkg-$spm_pid/.spm-fsync"
+    local payload="#!/bin/sh
+touch $marker
+"
+    python_pkg_helper create_reserved_payload "$pkg" "evil-pkg" "$rel" "$payload"
+    kill -CONT "$spm_pid" 2>/dev/null || {
+        wait "$job" 2>/dev/null || true
+        test_fail "Reserved payload namespace" "could not resume stopped child"
+        return
+    }
+    local rc=0
+    wait "$job" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Reserved payload namespace" "package writing var/lib/spm was installed"
+        return
+    fi
+    if ! grep -q "Reserved package-manager path" "$base/run.err"; then
+        test_fail "Reserved payload namespace" "reserved namespace was not reported: $(cat "$base/run.err")"
+        return
+    fi
+    if [ -e "$marker" ]; then
+        test_fail "Reserved payload namespace" "malicious package payload executed on the host"
+        return
+    fi
+    if [ -e "$root/$rel" ] || [ -d "$root/var/lib/spm/installed/evil-pkg" ] ||
+       ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Reserved payload namespace" "reserved payload was published or recorded"
+        return
+    fi
+
+    # validate-source shares the same policy for a source tree payload.
+    local src="$base/src" rc_src=0 err_src
+    mkdir -p "$src/.META" "$src/x/var/lib/spm/staging/tx-evil-pkg-1"
+    printf 'name=evil-pkg\nversion=1.0.0\nrelease=1\narch=x86_64\ndescription=evil\nbase=false\n' \
+        > "$src/.META/package"
+    printf '#!/bin/sh\n' > "$src/x/var/lib/spm/staging/tx-evil-pkg-1/.spm-fsync"
+    err_src="$("$SPM_BIN" validate-source "$src" 2>&1)" || rc_src=$?
+    if [ "$rc_src" -eq 0 ] ||
+       ! printf '%s\n' "$err_src" | grep -q "Reserved package-manager path"; then
+        test_fail "Reserved payload namespace" "validate-source accepted reserved payload path: $err_src"
+        return
+    fi
+    test_pass "Reserved payload namespace: var/lib/spm payload rejected before publication and host helper untouched"
+}
+
+# -----------------------------------------------------------------------------
+# Space-safe backup mapping: --root containing spaces still backs up and
+# restores replaced files during upgrade and rollback.
+# -----------------------------------------------------------------------------
+test_root_with_spaces_backup_mapping() {
+    local base="$TEST_TMP/space_root_backup"
+    local root="$base/root with spaces"
+    local pkg_v1="$base/space-v1.spm.tar.xz"
+    local pkg_v2="$base/space-v2.spm.tar.xz"
+    local bin="$base/bin"
+    mkdir -p "$base" "$bin"
+
+    python_pkg_helper create_valid "$pkg_v1" "space-pkg" "1.0.0" "false" "space root v1" \
+        "usr/bin/space-tool:v1-old" "etc/space.conf:conf-v1"
+    python_pkg_helper create_valid "$pkg_v2" "space-pkg" "2.0.0" "false" "space root v2" \
+        "usr/bin/space-tool:v2-new" "etc/space.conf:conf-v2"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Space root backup" "init failed"; return; }
+    "$SPM_BIN" install "$pkg_v1" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Space root backup" "v1 install failed"; return; }
+
+    local real_mv
+    real_mv="$(command -v mv)"
+    cat > "$bin/mv" <<'SHIM'
+#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+if [ -n "${SPM_FAIL_TARGET:-}" ] && [ "$last" = "$SPM_FAIL_TARGET" ] && \
+   [ ! -f "$SPM_FAIL_MARK" ]; then
+    : > "$SPM_FAIL_MARK"
+    echo "injected live payload mv failure" >&2
+    exit 1
+fi
+exec "$SPM_REAL_MV" "$@"
+SHIM
+    chmod +x "$bin/mv"
+
+    # Failed v2 upgrade must restore the backed-up v1 files under a spaced root.
+    local rc=0
+    PATH="$bin:$PATH" SPM_REAL_MV="$real_mv" \
+        SPM_FAIL_TARGET="$root/usr/bin/space-tool" \
+        SPM_FAIL_MARK="$base/fail.done" \
+        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ ! -f "$base/fail.done" ]; then
+        test_fail "Space root backup" "injected upgrade failure did not trigger"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/space-tool" 2>/dev/null)" != "v1-old" ] ||
+       [ "$(cat "$root/etc/space.conf" 2>/dev/null)" != "conf-v1" ] ||
+       [ "$(cat "$root/var/lib/spm/installed/space-pkg/version" 2>/dev/null)" != "1.0.0-1" ]; then
+        test_fail "Space root backup" "failed upgrade did not restore old files from spaced-root backup"
+        return
+    fi
+    if ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Space root backup" "failed upgrade left staging behind"
+        return
+    fi
+
+    # Successful upgrade publishes the backed-up mapping and new payload.
+    if ! "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1; then
+        test_fail "Space root backup" "upgrade with spaced --root failed"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/space-tool" 2>/dev/null)" != "v2-new" ] ||
+       [ "$(cat "$root/etc/space.conf" 2>/dev/null)" != "conf-v2" ] ||
+       [ "$(cat "$root/var/lib/spm/installed/space-pkg/version" 2>/dev/null)" != "2.0.0-1" ]; then
+        test_fail "Space root backup" "upgrade with spaced --root did not publish new state"
+        return
+    fi
+    test_pass "Space root backup: backup mapping is space-safe across upgrade rollback and publish"
+}
+
+# -----------------------------------------------------------------------------
+# Conflict-aware rollback replay (interrupted recovery before .rollback-done)
+# -----------------------------------------------------------------------------
+test_rollback_replay_conflict_aware() {
+    local base="$TEST_TMP/replay_conflict"
+    local root="$base/root"
+    local staging="$root/var/lib/spm/staging/tx-replay-conflict"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Replay conflict" "init failed"; return; }
+    mkdir -p "$staging/.journal/backup/usr/bin" "$staging/.journal/backup/etc" \
+        "$staging/.META" "$root/usr/bin" "$root/etc"
+    printf 'old-tool\n' > "$staging/.journal/backup/usr/bin/tool"
+    printf 'old-conf\n' > "$staging/.journal/backup/etc/obsolete"
+    printf 'new-tool\n' > "$root/usr/bin/tool"
+    printf 'admin-recreated\n' > "$root/usr/bin/created"
+    printf 'unmodified-payload\n' > "$root/usr/bin/created-unmodified"
+    printf 'admin-edit\n' > "$root/etc/obsolete"
+    printf '%s\n%s\n' "$root/usr/bin/created" \
+        "$root/usr/bin/created-unmodified" > "$staging/.journal/created"
+    printf 'usr/bin/tool\nusr/bin/created\nusr/bin/created-unmodified\n' \
+        > "$staging/.META/files"
+    local sha_tool sha_created sha_unmod
+    sha_tool="$(printf 'new-tool\n' | sha256sum | awk '{ print $1 }')"
+    sha_created="$(printf 'new-created-payload\n' | sha256sum | awk '{ print $1 }')"
+    sha_unmod="$(printf 'unmodified-payload\n' | sha256sum | awk '{ print $1 }')"
+    printf '%s  usr/bin/tool\n%s  usr/bin/created\n%s  usr/bin/created-unmodified\n' \
+        "$sha_tool" "$sha_created" "$sha_unmod" > "$staging/.META/sha256"
+
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "Replay conflict" "recovery failed on conflict-aware fixture"
+        return
+    fi
+    if [ -e "$staging" ]; then
+        test_fail "Replay conflict" "staging not cleaned after recovery"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "old-tool" ]; then
+        test_fail "Replay conflict" "new payload path was not restored from backup"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/created" 2>/dev/null)" != "admin-recreated" ]; then
+        test_fail "Replay conflict" "replay deleted an externally recreated file"
+        return
+    fi
+    if [ -e "$root/usr/bin/created-unmodified" ]; then
+        test_fail "Replay conflict" "matching package-created file was not removed"
+        return
+    fi
+    if [ "$(cat "$root/etc/obsolete" 2>/dev/null)" != "admin-edit" ]; then
+        test_fail "Replay conflict" "replay overwrote an externally edited obsolete file"
+        return
+    fi
+    test_pass "Replay conflict: rollback replay removes only unchanged created payload and preserves external edits"
+}
+
+# -----------------------------------------------------------------------------
 # Issue 107: durability barriers (spm-fsync) -- helper unit tests, barrier
 # ordering, and fault injection at journal / DB / sentinel / cleanup points.
 # -----------------------------------------------------------------------------
@@ -5033,6 +5417,9 @@ if [ -n "$mode" ] && [ -n "$arm" ] && [ -f "$arm" ]; then
             ;;
         journal-prep)
             for a in "$@"; do case "$a" in */.journal.prep*) fail=1 ;; esac; done
+            ;;
+        uncertain)
+            for a in "$@"; do case "$a" in */.commit-uncertain) fail=1 ;; esac; done
             ;;
         db)
             for a in "$@"; do
@@ -5298,12 +5685,13 @@ test_fsync_barrier_ordering_install() {
         test_fail "D2 order install" "mocked v2 install failed"; return
     fi
 
-    local prep journal_mv activation first_mv committed sentinel staging_rm parent_fsync
+    local prep journal_mv activation first_mv committed uncertain_fsync sentinel staging_rm parent_fsync
     prep="$(log_first "$log" '^FSYNC .*\.journal\.prep')"
     journal_mv="$(log_first_mv_suffix "$log" '/.journal')"
     activation="$(log_first_after "$log" "$journal_mv" '^FSYNC ')"
     first_mv="$(log_first_live_mv "$log" "$root")"
     committed="$(log_first_mv_suffix "$log" '/.committed')"
+    uncertain_fsync="$(log_first "$log" '^FSYNC .*\.commit-uncertain')"
     sentinel="$(log_first_after "$log" "$committed" '^FSYNC .*\.committed')"
     staging_rm="$(log_first_rm_child "$log" "$committed" "$root/var/lib/spm/staging" "tx-")"
     parent_fsync="$(log_first_fsync_exact "$log" "$staging_rm" "$root/var/lib/spm/staging")"
@@ -5314,6 +5702,9 @@ test_fsync_barrier_ordering_install() {
     if [ -z "$journal_mv" ] || [ -z "$activation" ] || [ -z "$first_mv" ] ||
        [ "$journal_mv" -ge "$activation" ] || [ "$activation" -ge "$first_mv" ]; then
         test_fail "D2 order install" "journal activation rename not durable before the first live payload rename (mv=$journal_mv fsync=$activation live=$first_mv)"; return
+    fi
+    if [ -z "$uncertain_fsync" ] || [ -z "$committed" ] || [ "$uncertain_fsync" -ge "$committed" ]; then
+        test_fail "D2 order install" "commit-uncertain marker not durable before .committed publication (fsync=$uncertain_fsync mv=$committed)"; return
     fi
     if [ -z "$committed" ] || [ -z "$sentinel" ] || [ -z "$staging_rm" ] ||
        [ "$committed" -ge "$sentinel" ] || [ "$sentinel" -ge "$staging_rm" ]; then
@@ -5356,13 +5747,14 @@ test_fsync_barrier_ordering_remove() {
         test_fail "D3 order remove" "mocked remove failed"; return
     fi
 
-    local prep journal_mv activation first_rm backup_fsync committed sentinel staging_rm parent_fsync
+    local prep journal_mv activation first_rm backup_fsync committed uncertain_fsync sentinel staging_rm parent_fsync
     prep="$(log_first "$log" '^FSYNC .*\.journal\.prep')"
     journal_mv="$(log_first_mv_suffix "$log" '/.journal')"
     activation="$(log_first_after "$log" "$journal_mv" '^FSYNC ')"
     first_rm="$(log_first_live_rm "$log" "$root")"
     backup_fsync="$(log_first "$log" '^FSYNC .*\.journal/backup')"
     committed="$(log_first_mv_suffix "$log" '/.committed')"
+    uncertain_fsync="$(log_first "$log" '^FSYNC .*\.commit-uncertain')"
     sentinel="$(log_first_after "$log" "$committed" '^FSYNC .*\.committed')"
     staging_rm="$(log_first_rm_child "$log" "$committed" "$root/var/lib/spm/staging" "tx-")"
     parent_fsync="$(log_first_fsync_exact "$log" "$staging_rm" "$root/var/lib/spm/staging")"
@@ -5376,6 +5768,9 @@ test_fsync_barrier_ordering_remove() {
     fi
     if [ -z "$backup_fsync" ] || [ -z "$first_rm" ] || [ "$backup_fsync" -ge "$first_rm" ]; then
         test_fail "D3 order remove" "trash backup entries not durable before the live payload unlink (fsync=$backup_fsync rm=$first_rm)"; return
+    fi
+    if [ -z "$uncertain_fsync" ] || [ -z "$committed" ] || [ "$uncertain_fsync" -ge "$committed" ]; then
+        test_fail "D3 order remove" "commit-uncertain marker not durable before .committed publication (fsync=$uncertain_fsync mv=$committed)"; return
     fi
     if [ -z "$committed" ] || [ -z "$sentinel" ] || [ -z "$staging_rm" ] ||
        [ "$committed" -ge "$sentinel" ] || [ "$sentinel" -ge "$staging_rm" ]; then
@@ -5441,6 +5836,26 @@ test_fsync_fault_install() {
     fi
     no_staging_tx "$root" || { test_fail "D4 fault install" "journal not cleaned after DB recovery"; return; }
 
+    # (b2) Commit-uncertain marker barrier failure: .committed must never be
+    # published; the live journal remains and recovery rolls back completely.
+    run_with_mocks "$root" "$bin" "$log" uncertain "$arm" "" "" "" \
+        "$SPM_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" 2>"$err"
+    if [ "$DURABILITY_RC" -eq 0 ]; then
+        test_fail "D4 fault install" "commit-uncertain marker failure did not abort"; return
+    fi
+    if [ -e "$arm" ] || ! grep -q 'cannot persist commit-uncertain marker' "$err"; then
+        test_fail "D4 fault install" "uncertain-marker fault was not triggered: $(cat "$err")"; return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1 ||
+       ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1 ||
+       ls "$root"/var/lib/spm/staging/tx-*/.commit-uncertain >/dev/null 2>&1; then
+        test_fail "D4 fault install" "marker failure left an uncertain sentinel or removed the live journal"; return
+    fi
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 \
+        || { test_fail "D4 fault install" "recover failed after marker fault"; return; }
+    assert_v1_intact "$root" "durable-pkg" "usr/bin/tool" "v1-content" "D4 fault install" || return
+    no_staging_tx "$root" || { test_fail "D4 fault install" "marker fault recovery left staging"; return; }
+
     # (c) Sentinel barrier: the sentinel is reverted, the trash is never
     # purged, and recovery rolls the whole transaction back.
     run_with_mocks "$root" "$bin" "$log" sentinel "$arm" "" "" "" \
@@ -5503,7 +5918,7 @@ test_fsync_fault_install() {
     if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "v3-content" ]; then
         test_fail "D4 fault install" "recover replayed a committed transaction"; return
     fi
-    test_pass "D4: install fault injection at journal/DB/sentinel(+persisted)/cleanup stops, never half-commits, and recovers"
+    test_pass "D4: install fault injection at journal/DB/marker/sentinel(+persisted)/cleanup stops, never half-commits, and recovers"
 }
 
 test_fsync_fault_remove() {
@@ -5564,6 +5979,23 @@ test_fsync_fault_remove() {
     fi
     intact_after_recover "D5 fault remove" || return
 
+    # (c2) Commit-uncertain marker barrier failure: removal sentinel is not
+    # published; the live journal remains and recovery restores the package.
+    run_with_mocks "$root" "$bin" "$log" uncertain "$arm" "" "" "" \
+        "$SPM_BIN" remove durable-pkg --root "$root"
+    if [ "$DURABILITY_RC" -eq 0 ]; then
+        test_fail "D5 fault remove" "removal commit-uncertain marker failure did not abort"; return
+    fi
+    if [ -e "$arm" ]; then
+        test_fail "D5 fault remove" "removal uncertain-marker fault was not triggered"; return
+    fi
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1 ||
+       ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1 ||
+       ls "$root"/var/lib/spm/staging/tx-*/.commit-uncertain >/dev/null 2>&1; then
+        test_fail "D5 fault remove" "removal marker failure left an uncertain sentinel or lost the journal"; return
+    fi
+    intact_after_recover "D5 fault remove" || return
+
     # (d) Sentinel barrier: reverted, trash retained, recover restores.
     run_with_mocks "$root" "$bin" "$log" sentinel "$arm" "" "" "" \
         "$SPM_BIN" remove durable-pkg --root "$root"
@@ -5618,7 +6050,7 @@ test_fsync_fault_remove() {
     if [ -e "$root/usr/bin/tool" ] || [ -d "$root/var/lib/spm/installed/durable-pkg" ]; then
         test_fail "D5 fault remove" "recover replayed a committed removal"; return
     fi
-    test_pass "D5: remove fault injection at journal/DB/trash/sentinel/cleanup stops, restores or keeps complete state"
+    test_pass "D5: remove fault injection at journal/DB/trash/marker/sentinel/cleanup stops, restores or keeps complete state"
 }
 
 test_fsync_batch_chunking() {
@@ -5858,30 +6290,142 @@ test_fsync_rollback_guard_durability() {
 
 test_fsync_pinned_helper() {
     local tdir="$TEST_TMP/fsync_pin"
-    mkdir -p "$tdir/bin" "$tdir/tx"
+    local root="$tdir/root" pin_root="$tdir/pinroot"
+    mkdir -p "$tdir/bin" "$tdir/bin2" "$tdir/tx" "$root" "$pin_root"
     sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$tdir/spm-lib.sh"
     printf '#!/bin/sh\nexit 0\n' > "$tdir/bin/orig-helper"
-    chmod +x "$tdir/bin/orig-helper"
+    printf '#!/bin/sh\nexit 0\n' > "$tdir/bin2/bare-helper"
+    printf '#!/bin/sh\nexit 0\n' > "$tdir/bin2/bare-helper-2"
+    chmod +x "$tdir/bin/orig-helper" "$tdir/bin2/bare-helper" "$tdir/bin2/bare-helper-2"
 
     if ! (
         set -- list
         . "$tdir/spm-lib.sh"
         SPM_FSYNC_HELPER="$tdir/bin/orig-helper"
-        export SPM_FSYNC_HELPER
-        TARGET_ROOT="$tdir"
+        TMPDIR="$pin_root"
+        export SPM_FSYNC_HELPER TMPDIR
+        TARGET_ROOT="$root"
         pin_fsync_helper "$tdir/tx" || exit 1
-        [ -x "$tdir/tx/.spm-fsync" ] || exit 1
+        [ -n "$SPM_FSYNC_PIN_DIR" ] || exit 1
+        [ -x "$SPM_FSYNC_PIN_DIR/spm-fsync" ] || exit 1
+        [ "$SPM_FSYNC_TX_HELPER" = "$SPM_FSYNC_PIN_DIR/spm-fsync" ] || exit 1
+        case "$SPM_FSYNC_PIN_DIR" in
+            "$tdir/tx"|"$tdir/tx"/*|"$root"|"$root"/*) exit 1 ;;
+        esac
+        [ "$(stat -c '%a' "$SPM_FSYNC_PIN_DIR")" = "700" ] || exit 1
         # The installed helper may be replaced or removed mid-transaction;
-        # the pinned copy must keep serving every later barrier.
+        # the pinned host-side copy must keep serving every later barrier and
+        # survive until cleanup_all removes it after the last barrier.
         rm -f "$tdir/bin/orig-helper"
         resolved="$(spm_fsync_helper)" || exit 1
-        [ "$resolved" = "$tdir/tx/.spm-fsync" ] || exit 1
+        [ "$resolved" = "$SPM_FSYNC_TX_HELPER" ] || exit 1
+        "$resolved" "$tdir" >/dev/null 2>&1 || exit 1
+        old_pin="$SPM_FSYNC_PIN_DIR"
+        # A second pin clears the old private dir before resolving again; the
+        # removed source makes it fail closed and leaves no stale pin behind.
+        if pin_fsync_helper "$tdir/tx"; then exit 1; fi
+        [ ! -e "$old_pin" ] || exit 1
         exit 0
     ) >/dev/null 2>&1; then
-        test_fail "D11 pinned helper" "transaction did not keep using its pinned helper copy"
+        test_fail "D11 pinned helper" "host-side pinned helper was not used or cleaned up"
         return
     fi
-    test_pass "D11: the helper is pinned into the transaction before mutation and survives its removal"
+
+    # Bare helper names must resolve via PATH to an absolute path before cp;
+    # absolute overrides remain unchanged.
+    if ! (
+        set -- list
+        PATH="$tdir/bin2:$PATH"
+        export PATH
+        . "$tdir/spm-lib.sh"
+        SPM_FSYNC_HELPER="bare-helper"
+        TMPDIR="$pin_root"
+        export SPM_FSYNC_HELPER TMPDIR
+        TARGET_ROOT="$root"
+        resolved="$(spm_fsync_helper)" || exit 1
+        [ "$resolved" = "$tdir/bin2/bare-helper" ] || exit 1
+        pin_fsync_helper "$tdir/tx" || exit 1
+        [ -x "$SPM_FSYNC_PIN_DIR/spm-fsync" ] || exit 1
+        SPM_FSYNC_HELPER="$tdir/bin2/bare-helper"
+        export SPM_FSYNC_HELPER
+        [ "$(spm_fsync_helper)" = "$SPM_FSYNC_PIN_DIR/spm-fsync" ] || exit 1
+        SPM_FSYNC_TX_HELPER=""
+        SPM_FSYNC_PIN_DIR=""
+        unset SPM_FSYNC_HELPER
+        SPM_FSYNC="bare-helper-2"
+        export SPM_FSYNC
+        resolved="$(spm_fsync_helper)" || exit 1
+        [ "$resolved" = "$tdir/bin2/bare-helper-2" ] || exit 1
+        unset SPM_FSYNC
+        SPM_FSYNC_HELPER="$tdir/bin2/bare-helper-2"
+        export SPM_FSYNC_HELPER
+        [ "$(spm_fsync_helper)" = "$tdir/bin2/bare-helper-2" ] || exit 1
+        exit 0
+    ) >/dev/null 2>&1; then
+        test_fail "D11 PATH helper" "bare helper name did not resolve through PATH or absolute override changed"
+        return
+    fi
+    test_pass "D11: helper is pinned host-side 0700 before mutation, survives removal, cleans up, and bare names resolve via PATH"
+}
+
+test_forced_self_removal_final_barrier() {
+    local base="$TEST_TMP/self_removal"
+    local root="$base/root" isolated="$base/isolated" pin_root="$base/pinroot"
+    local log="$base/helper.log" installed_helper
+    mkdir -p "$base" "$root" "$isolated" "$pin_root"
+
+    installed_helper="$root/usr/libexec/spm-fsync"
+    cat > "$base/installed-helper.sh" <<'SH'
+#!/bin/sh
+if [ -e "$SPM_HELPER_INSTALLED" ]; then state=present; else state=removed; fi
+printf 'FSYNC %s %s\n' "$state" "$*" >> "$SPM_HELPER_LOG"
+exec "$SPM_HELPER_REAL" "$@"
+SH
+    chmod +x "$base/installed-helper.sh"
+    local pkg="$base/spm-9.9.9-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_self_removal_pkg "$pkg" "spm" "$SPM_BIN" "$base/installed-helper.sh"
+
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Forced self-removal" "init failed"; return; }
+    "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Forced self-removal" "fake spm package install failed"; return; }
+
+    # Isolate the external recovery/removal script from repo-tree helper
+    # fallbacks and the system helper path so only the installed copy exists
+    # before the transaction pins it.
+    sed -e 's|^SPM_FSYNC_DEFAULT="/usr/libexec/spm-fsync"|SPM_FSYNC_DEFAULT="/nonexistent/spm-fsync"|' \
+        "$SPM_BIN" > "$isolated/spm"
+    chmod +x "$isolated/spm"
+
+    if ! PATH="$isolated:$PATH" \
+        TMPDIR="$pin_root" \
+        SPM_HELPER_INSTALLED="$installed_helper" \
+        SPM_HELPER_LOG="$log" \
+        SPM_HELPER_REAL="$SPM_FSYNC_BIN" \
+        SPM_FSYNC_HELPER="$installed_helper" \
+        "$isolated/spm" remove spm --force --root "$root" \
+        >"$base/remove.out" 2>"$base/remove.err"; then
+        test_fail "Forced self-removal" "forced self-removal failed: $(cat "$base/remove.err")"
+        return
+    fi
+    if [ -e "$installed_helper" ] || [ -d "$root/var/lib/spm/installed/spm" ] ||
+       ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "Forced self-removal" "forced self-removal left installed helper, records or staging"
+        return
+    fi
+    if [ ! -s "$log" ]; then
+        test_fail "Forced self-removal" "helper barriers were never logged"
+        return
+    fi
+    if ! grep -qxF "FSYNC removed $root/var/lib/spm/staging" "$log"; then
+        test_fail "Forced self-removal" "staging-parent barrier did not run with pinned helper after removal: $(cat "$log")"
+        return
+    fi
+    if [ -n "$(find "$pin_root" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+        test_fail "Forced self-removal" "private pinned helper directory leaked after command"
+        return
+    fi
+    test_pass "D12: forced self-removal reaches final staging-parent barrier using the host-side pinned helper"
 }
 
 test_fsync_failed_recovery_blocks_command() {
@@ -5953,6 +6497,9 @@ main() {
     test_setuid_setgid_rejection
     test_duplicate_member_rejection
     test_invalid_dependency_name_rejection
+    test_reserved_payload_namespace_rejected
+    test_root_with_spaces_backup_mapping
+    test_rollback_replay_conflict_aware
     test_power_cut_journal_recovery
     test_invalid_metadata_rejection
     test_failed_upgrade_rollback
@@ -5961,6 +6508,7 @@ main() {
     test_rollback_transaction_stays_on_incomplete
     test_rollback_transaction_retires_journal
     test_rollback_guard_failures
+    test_recovery_done_overrides_guard_fixture
     test_completed_cleanup_removes_guard_first
     test_sigkill_interrupted_install_recovery
     test_uninstall_with_shared_file
@@ -5989,6 +6537,7 @@ main() {
     test_fsync_root_override_gate
     test_fsync_rollback_guard_durability
     test_fsync_pinned_helper
+    test_forced_self_removal_final_barrier
     test_fsync_failed_recovery_blocks_command
 
     printf '\n==================================================\n'

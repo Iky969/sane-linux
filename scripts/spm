@@ -138,8 +138,10 @@ ROLLBACK_INCOMPLETE=false
 # 'spm recover'. Never fall back to a global sync().
 SPM_FSYNC_DEFAULT="/usr/libexec/spm-fsync"
 FSYNC_LIST=""
-# Transaction-local copy of the helper, set only by pin_fsync_helper().
-# Initialized here so an inherited environment variable cannot redirect it.
+# Host-side private directory and pinned copy of the helper, set only by
+# pin_fsync_helper(). Initialized here so an inherited environment variable
+# cannot redirect them.
+SPM_FSYNC_PIN_DIR=""
 SPM_FSYNC_TX_HELPER=""
 # Maximum argument bytes per helper invocation. A single package can have
 # enough files to exceed ARG_MAX, so lists are flushed in bounded batches;
@@ -155,7 +157,7 @@ spm_is_root() {
 }
 
 spm_fsync_helper() {
-    local candidate="" sdir=""
+    local candidate="" sdir="" resolved="" rdir="" rbase=""
     # A pinned transaction copy always wins: self-upgrade/self-removal may
     # replace or delete the installed helper while the transaction runs.
     if [ -n "${SPM_FSYNC_TX_HELPER:-}" ] && \
@@ -198,13 +200,29 @@ spm_fsync_helper() {
     [ -n "$candidate" ] || return 1
     case "$candidate" in
         */*)
-            [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
+            resolved="$candidate"
             ;;
         *)
-            command -v "$candidate" >/dev/null 2>&1 || return 1
+            resolved="$(command -v "$candidate" 2>/dev/null || true)"
+            case "$resolved" in
+                */*) ;;
+                *) return 1 ;;
+            esac
             ;;
     esac
-    printf '%s\n' "$candidate"
+    # cp does not search PATH, so return an absolute filesystem path for
+    # pinning while preserving absolute overrides as given.
+    case "$resolved" in
+        /*) ;;
+        *)
+            rdir="$(dirname -- "$resolved")" || return 1
+            rbase="${resolved##*/}"
+            rdir="$(CDPATH='' cd -- "$rdir" 2>/dev/null && pwd -P)" || return 1
+            resolved="$rdir/$rbase"
+            ;;
+    esac
+    [ -f "$resolved" ] && [ -x "$resolved" ] || return 1
+    printf '%s\n' "$resolved"
 }
 
 fsync_list_init() {
@@ -493,28 +511,54 @@ leave_for_recovery() {
     die "$detail"
 }
 
-# Copy the active helper into the transaction and use that copy for every
-# later barrier. A self-upgrade replaces /usr/libexec/spm-fsync and a forced
-# removal deletes it; neither may change or remove the helper mid-transaction.
+# Copy the active helper into a private host-side directory and use that copy
+# for every later barrier. It lives outside TARGET_ROOT so package payload
+# publication cannot overwrite it, and it outlives staging cleanup so a forced
+# self-removal still has a helper for the final staging-parent barrier. A
+# self-upgrade or forced removal deletes the installed helper mid-transaction;
+# the pinned copy is removed only when this process exits (cleanup_all).
 pin_fsync_helper() {
-    local staging_dir="$1" helper
+    local helper pin_dir
+    # Clear any previous pin before resolving the source again, otherwise a
+    # second pin would try to copy from the directory it is about to remove.
+    if [ -n "${SPM_FSYNC_PIN_DIR:-}" ] && [ -d "$SPM_FSYNC_PIN_DIR" ]; then
+        rm -rf "$SPM_FSYNC_PIN_DIR" 2>/dev/null || true
+    fi
+    SPM_FSYNC_PIN_DIR=""
+    SPM_FSYNC_TX_HELPER=""
     helper="$(spm_fsync_helper)" || {
         warn "durability helper 'spm-fsync' not found; cannot pin it for the transaction"
         return 1
     }
-    # cp -p keeps the helper's executable mode; the staging dir is 0700.
-    cp -p "$helper" "$staging_dir/.spm-fsync" 2>/dev/null || return 1
+    # mktemp gives an unpredictable name and 0700 directory; the target payload
+    # cannot name or replace it. cp -p keeps the helper's executable mode.
+    pin_dir="$(mktemp -d "${TMPDIR:-/tmp}/spm-helper.XXXXXX")" || return 1
+    if ! cp -p "$helper" "$pin_dir/spm-fsync" 2>/dev/null; then
+        rm -rf "$pin_dir" 2>/dev/null || true
+        return 1
+    fi
+    # mktemp -d creates the directory 0700; harden it when chmod is available
+    # without making minimal test PATHs (which may omit chmod) fail.
+    if command -v chmod >/dev/null 2>&1; then
+        if ! chmod 700 "$pin_dir" 2>/dev/null; then
+            rm -rf "$pin_dir" 2>/dev/null || true
+            return 1
+        fi
+    fi
     # Persist the copy (content + directory entry) with the current helper
     # before switching every later barrier to it.
-    fsync_exec_paths "$staging_dir/.spm-fsync" "$staging_dir" || return 1
-    SPM_FSYNC_TX_HELPER="$staging_dir/.spm-fsync"
+    if ! fsync_exec_paths "$pin_dir/spm-fsync" "$pin_dir"; then
+        rm -rf "$pin_dir" 2>/dev/null || true
+        return 1
+    fi
+    SPM_FSYNC_PIN_DIR="$pin_dir"
+    SPM_FSYNC_TX_HELPER="$pin_dir/spm-fsync"
     return 0
 }
 
-# A failed sentinel fsync plus a failed revert leaves .committed in place but
-# its durability is unconfirmed. Mark it so recovery retries the barrier
-# instead of treating it as an ordinary committed transaction; recovery may
-# still keep the COMPLETE new state (payload and DB were flushed first).
+# Durably record that the commit decision is not yet confirmed. It is written
+# BEFORE .committed is published, so even a crash or a failure to write a
+# marker later cannot leave an ordinary-looking .committed marker without one.
 mark_commit_uncertain() {
     local staging_dir="$1"
     printf '' > "$staging_dir/.commit-uncertain" 2>/dev/null || return 1
@@ -561,6 +605,71 @@ restore_backup_file() {
     return 1
 }
 
+# Conflict-aware replay helpers for rollback. A power cut can happen after
+# the rollback state was flushed but before .rollback-done became durable;
+# replay must not delete or overwrite paths that were recreated or edited
+# after the rollback finished. Real transactions always carry .META/sha256;
+# legacy/fixture journals without it retain the unconditional behavior.
+rollback_created_path_matches_manifest() {
+    local staging_dir="$1" rel="$2" path="$3"
+    local sha_file="$staging_dir/.META/sha256"
+    local files_list="$staging_dir/.META/files"
+
+    if [ ! -f "$sha_file" ] || [ -L "$sha_file" ]; then
+        return 0
+    fi
+    if [ -L "$path" ]; then
+        # Symlinks have no checksum entry; remove only while the path is still
+        # a manifest entry of the package.
+        [ -f "$files_list" ] && grep -qxF -e "$rel" "$files_list" 2>/dev/null
+        return $?
+    fi
+    [ -f "$path" ] || return 1
+    local expected actual
+    expected="$(awk -v p="$rel" '$2 == p { print tolower($1); found=1; exit } END { if (!found) exit 1 }' "$sha_file" 2>/dev/null)" || return 1
+    actual="$(sha256sum -- "$path" 2>/dev/null | awk '{ print tolower($1) }')" || return 1
+    [ -n "$expected" ] && [ "$actual" = "$expected" ]
+}
+
+rollback_backup_matches_live() {
+    local backup="$1" dst="$2"
+    if [ -L "$backup" ]; then
+        [ -L "$dst" ] && \
+            [ "$(readlink "$backup" 2>/dev/null)" = "$(readlink "$dst" 2>/dev/null)" ]
+        return $?
+    fi
+    [ -f "$backup" ] && [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s -- "$backup" "$dst"
+}
+
+rollback_live_is_new_payload_or_absent() {
+    local staging_dir="$1" rel="$2" path="$3"
+    local sha_file="$staging_dir/.META/sha256"
+    local files_list="$staging_dir/.META/files"
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        return 0
+    fi
+    if [ ! -f "$sha_file" ] || [ -L "$sha_file" ]; then
+        return 0
+    fi
+    if [ -f "$path" ] && [ ! -L "$path" ]; then
+        local expected actual
+        expected="$(awk -v p="$rel" '$2 == p { print tolower($1); found=1; exit } END { if (!found) exit 1 }' "$sha_file" 2>/dev/null)" || expected=""
+        if [ -n "$expected" ]; then
+            actual="$(sha256sum -- "$path" 2>/dev/null | awk '{ print tolower($1) }')" || return 1
+            [ "$actual" = "$expected" ]
+            return $?
+        fi
+    fi
+    # No digest for this entry: if the new manifest lists it, it was a
+    # symlink/non-regular payload entry and the backup restore can proceed.
+    # If not listed, the new package dropped the path; a live path here was
+    # created externally and must be preserved.
+    if [ -f "$files_list" ] && grep -qxF -e "$rel" "$files_list" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
 do_rollback() {
     local staging_dir="${1:-$CURRENT_STAGING_DIR}"
     local pkg="${2:-$CURRENT_PKG_NAME}"
@@ -572,6 +681,7 @@ do_rollback() {
     local rjournal="$staging_dir/.journal"
     local rbackup="$rjournal/backup"
     local rcreated="$rjournal/created"
+    local root_prefix="${TARGET_ROOT%/}"
 
     if ! fsync_list_init; then
         rollback_fail "durability list"
@@ -586,9 +696,18 @@ do_rollback() {
         else
             while IFS= read -r cfile || [ -n "$cfile" ]; do
                 [ -n "$cfile" ] || continue
-                if ! rm -f -- "$cfile" 2>/dev/null; then
-                    rollback_fail "created path $cfile"
-                else
+                local crel="${cfile#"$root_prefix"/}"
+                local remove_created=true
+                if [ -e "$cfile" ] || [ -L "$cfile" ]; then
+                    if ! rollback_created_path_matches_manifest "$staging_dir" "$crel" "$cfile"; then
+                        warn "rollback replay preserved modified created path: $cfile"
+                        remove_created=false
+                    elif ! rm -f -- "$cfile" 2>/dev/null; then
+                        rollback_fail "created path $cfile"
+                        continue
+                    fi
+                fi
+                if [ "$remove_created" = true ]; then
                     local cdir
                     cdir="$(dirname "$cfile")"
                     if rmdir "$cdir" 2>/dev/null; then
@@ -614,6 +733,12 @@ do_rollback() {
                 [ -n "$bfile" ] || continue
                 local brel="${bfile#"$rbackup"/}"
                 local rdst="${TARGET_ROOT}/$brel"
+                if ! rollback_backup_matches_live "$bfile" "$rdst" && \
+                   ! rollback_live_is_new_payload_or_absent "$staging_dir" "$brel" "$rdst"; then
+                    warn "rollback replay preserved externally modified path: $rdst"
+                    spm_test_crash rollback-mid
+                    continue
+                fi
                 if ! mkdir -p "$(dirname "$rdst")" 2>/dev/null || \
                    ! restore_backup_file "$bfile" "$rdst"; then
                     rollback_fail "$brel"
@@ -805,6 +930,7 @@ rollback_transaction() {
         # Retire the journal atomically before deleting staging. A crash or
         # cleanup failure after this point must never replay a rollback that
         # already completed.
+        rm -f "$staging_dir/.commit-uncertain" 2>/dev/null || true
         if ! mv -fT "$staging_dir/.journal" "$staging_dir/.committed" 2>/dev/null; then
             ROLLBACK_INCOMPLETE=true
             printf '' > "$staging_dir/.rollback-incomplete" 2>/dev/null || true
@@ -872,6 +998,7 @@ cleanup_all() {
            printf '' > "$cs/.rollback-incomplete" 2>/dev/null && \
            fsync_exec_paths "$cs/.rollback-incomplete" "$cs"; then
             if do_rollback "$cs" "${CURRENT_PKG_NAME:-}"; then
+                rm -f "$cs/.commit-uncertain" 2>/dev/null || true
                 if [ -d "$cs/.journal" ] && \
                    mv -fT "$cs/.journal" "$cs/.committed" 2>/dev/null; then
                     if ! fsync_exec_paths "$cs/.committed" "$cs"; then
@@ -921,6 +1048,13 @@ cleanup_all() {
             fi
         fi
     fi
+    # Remove the host-side pinned helper only after every barrier (including
+    # the staging-parent barrier after cleanup) has completed.
+    if [ -n "${SPM_FSYNC_PIN_DIR:-}" ]; then
+        rm -rf "$SPM_FSYNC_PIN_DIR" 2>/dev/null || true
+        SPM_FSYNC_PIN_DIR=""
+    fi
+    SPM_FSYNC_TX_HELPER=""
     release_lock
 }
 
@@ -1128,8 +1262,12 @@ recover_interrupted_journals() {
         if [ -e "$staging_dir/.committed" ]; then
             # An uncertain commit decision is only resolved once its barrier
             # succeeds; until then retain the staging and let a later recovery
-            # retry. Once confirmed, the complete new state is kept.
-            if [ -e "$staging_dir/.commit-uncertain" ]; then
+            # retry. Once confirmed, the complete new state is kept. A durable
+            # .rollback-done proves this .committed came from retiring a
+            # completed rollback, so never turn it back into a kept commit.
+            if [ -e "$staging_dir/.rollback-done" ]; then
+                warn "Completed rollback found; finishing cleanup: $staging_dir"
+            elif [ -e "$staging_dir/.commit-uncertain" ]; then
                 if fsync_exec_paths "$staging_dir/.committed" "$staging_dir"; then
                     rm -f "$staging_dir/.commit-uncertain"
                     warn "Resolved uncertain commit decision as committed: $staging_dir"
@@ -1155,7 +1293,17 @@ recover_interrupted_journals() {
             continue
         fi
 
-        if [ -f "$staging_dir/.rollback-incomplete" ]; then
+        # A durable .rollback-done with a live journal proves the rollback
+        # completed; it takes precedence over a surviving guard (a crash can
+        # leave .journal, .rollback-done and .rollback-incomplete together).
+        # The guard still blocks unknown/incomplete rollback journals.
+        local rollback_proven_complete=false
+        if [ -d "$staging_dir/.journal" ] && [ -e "$staging_dir/.rollback-done" ]; then
+            rollback_proven_complete=true
+        fi
+
+        if [ -f "$staging_dir/.rollback-incomplete" ] && \
+           [ "$rollback_proven_complete" = false ]; then
             if [ "$SPM_RECOVER_REPORT" = true ]; then
                 warn "Incomplete rollback journal preserved at $staging_dir; manual recovery required"
                 FAILED_TX=$((FAILED_TX + 1))
@@ -1181,13 +1329,16 @@ recover_interrupted_journals() {
 
             trap '' INT TERM
             ROLLBACK_INCOMPLETE=false
-            if [ -e "$staging_dir/.rollback-done" ]; then
-                # A previous recovery completed the rollback but its journal
-                # retirement was lost to a power cut: never replay it.
+            if [ "$rollback_proven_complete" = true ]; then
+                # A previous rollback completed but its journal retirement was
+                # lost to a power cut: never replay it.
                 warn "Completed rollback found; finishing journal retirement: $staging_dir"
             else
                 do_rollback "$staging_dir" "$pkg_name" || true
             fi
+            # A stale uncertain tag from an unpublished/failed commit must
+            # never make a retired rollback journal look like a commit.
+            rm -f "$staging_dir/.commit-uncertain" 2>/dev/null || true
             if [ "$ROLLBACK_INCOMPLETE" = true ]; then
                 warn "Interrupted transaction still needs recovery; journal preserved at $staging_dir"
                 FAILED_TX=$((FAILED_TX + 1))
@@ -1537,6 +1688,18 @@ verify_staged_symlinks() {
     rm -f "$tmp_list"
 }
 
+# Package payloads must never write into spm's own state namespace: the DB,
+# journals, staging trees and lock live there. Refusing the whole namespace
+# also protects future state files, not only the pinned durability helper.
+validate_reserved_payload_path() {
+    local path="${1%/}"
+    case "$path" in
+        var/lib/spm|var/lib/spm/*)
+            die "Reserved package-manager path forbidden in payload: $1"
+            ;;
+    esac
+}
+
 # Helper to validate an individual entry in .META/files
 validate_manifest_entry() {
     local fline="$1"
@@ -1558,6 +1721,7 @@ validate_manifest_entry() {
     if ! printf '%s\n' "$fline" | grep -qE '^[a-zA-Z0-9._/+-]+$'; then
         die "Invalid characters detected in .META/files: $fline"
     fi
+    validate_reserved_payload_path "$fline"
 }
 
 # Helper to verify 1:1 bidirectional match between .META/files and $STAGING_DIR/x/
@@ -2489,8 +2653,9 @@ cmd_install() {
     # one durable batch BEFORE any live target path is overwritten.
     fsync_list_init || durability_abort "payload preparation"
     local bak_idx=0
-    local bak_map="$STAGING_DIR/.bak_map"
-    : > "$bak_map" || durability_abort "payload preparation"
+    local bak_map_dir="$STAGING_DIR/.bak_map"
+    rm -rf "$bak_map_dir"
+    mkdir -p "$bak_map_dir" || durability_abort "payload preparation"
     while IFS= read -r fline || [ -n "$fline" ]; do
         [ -n "$fline" ] || continue
         case "$fline" in
@@ -2525,8 +2690,9 @@ cmd_install() {
             cp -a "$dst_path" "$bak_tmp" || { rm -rf "$bak_tmp"; rollback_transaction; }
             # Record the temp->destination mapping now: the live path may
             # disappear before publication and must never shift another
-            # file's backup onto a different path.
-            printf '%s %s\n' "$bak_tmp" "$bak_path" >> "$bak_map" || rollback_transaction
+            # file's backup onto a different path. One file per entry holds
+            # the destination as exact bytes, preserving spaces in --root.
+            printf '%s' "$bak_path" > "$bak_map_dir/$bak_idx" || rollback_transaction
             fsync_add_file_node "$bak_tmp" || durability_abort "payload preparation"
         else
             printf '%s\n' "$dst_path" >> "$ROLLBACK_CREATED" || rollback_transaction
@@ -2542,8 +2708,23 @@ cmd_install() {
     # those directory entries durable BEFORE overwriting live files. The
     # mapping comes from preparation, never from re-checking live paths.
     fsync_list_init || durability_abort "backup publish"
-    while read -r bak_tmp bak_path || [ -n "$bak_tmp" ]; do
-        [ -n "$bak_tmp" ] || continue
+    local bak_i=1
+    while [ "$bak_i" -le "$bak_idx" ]; do
+        local bak_tmp="$ROLLBACK_JOURNAL/.bak_tmp.$$.$bak_i"
+        local bak_map_file="$bak_map_dir/$bak_i"
+        if [ ! -f "$bak_map_file" ] || [ -L "$bak_map_file" ]; then
+            warn "prepared backup mapping disappeared: $bak_map_file"
+            rollback_transaction
+        fi
+        # Command substitution would strip trailing newlines; append a
+        # sentinel byte so every possible path round-trips exactly.
+        local bak_path
+        bak_path="$(cat "$bak_map_file" 2>/dev/null; printf x)"
+        bak_path="${bak_path%x}"
+        if [ -z "$bak_path" ]; then
+            warn "prepared backup mapping is empty or unreadable: $bak_map_file"
+            rollback_transaction
+        fi
         if [ ! -e "$bak_tmp" ] && [ ! -L "$bak_tmp" ]; then
             warn "prepared backup disappeared: $bak_tmp"
             rollback_transaction
@@ -2551,7 +2732,8 @@ cmd_install() {
         mv -fT "$bak_tmp" "$bak_path" || { rm -rf "$bak_tmp"; rollback_transaction; }
         fsync_dir_chain_add "$(dirname "$bak_path")" "$ROLLBACK_JOURNAL" || \
             durability_abort "backup publish"
-    done < "$bak_map"
+        bak_i=$((bak_i + 1))
+    done
     fsync_list_flush_require "backup publish"
 
     # Atomically replace live payload paths, then make every deduplicated
@@ -2832,26 +3014,45 @@ cmd_install() {
     IN_TRANSACTION=false
     spm_test_crash post-db
 
+    # Mark the commit decision unresolved BEFORE publishing .committed. If
+    # the marker cannot be made durable, do not publish the sentinel: the live
+    # journal stays for recovery to roll back.
+    if ! mark_commit_uncertain "$STAGING_DIR"; then
+        rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
+        leave_for_recovery "cannot persist commit-uncertain marker"
+    fi
+    spm_test_crash commit-marker
     if ! mv -fT "$ROLLBACK_JOURNAL" "$STAGING_DIR/.committed" 2>/dev/null; then
+        rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
         leave_for_recovery "cannot create commit sentinel"
     fi
+    spm_test_crash commit-sentinel
     # The sentinel decides commit. If its fsync fails, revert it to a live
     # journal and stop before cleanup so recover rolls the transaction back
     # (trash/staging retained, never purged).
     if ! fsync_exec_paths "$STAGING_DIR/.committed" "$STAGING_DIR"; then
         warn "commit sentinel durability barrier failed; reverting to uncommitted journal: $STAGING_DIR"
         if mv -fT "$STAGING_DIR/.committed" "$STAGING_DIR/.journal" 2>/dev/null; then
+            rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
             # Best effort: persist the revert so recovery cannot see a stale
             # committed marker and purge the trash after a power loss.
             fsync_exec_paths "$STAGING_DIR" >/dev/null 2>&1 || \
                 warn "could not persist sentinel revert; recovery will re-check: $STAGING_DIR"
         else
-            warn "could not revert commit sentinel; recovery may see committed state: $STAGING_DIR"
-            mark_commit_uncertain "$STAGING_DIR" || \
-                warn "could not persist commit-uncertain marker: $STAGING_DIR"
+            warn "could not revert commit sentinel; commit decision remains uncertain: $STAGING_DIR"
+            # The marker was made durable before the sentinel was published;
+            # retry only if it somehow disappeared.
+            if [ ! -e "$STAGING_DIR/.commit-uncertain" ]; then
+                mark_commit_uncertain "$STAGING_DIR" || \
+                    warn "could not persist commit-uncertain marker: $STAGING_DIR"
+            fi
         fi
         leave_for_recovery "commit sentinel durability barrier failed"
     fi
+    # The sentinel barrier is confirmed durable; drop the uncertain tag. A
+    # crash before this removal only makes recovery recheck the barrier, which
+    # keeps the same complete new state.
+    rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
 
     CURRENT_STAGING_DIR=""
     CURRENT_PKG_NAME=""
@@ -3149,21 +3350,32 @@ cmd_remove() {
     # Two-phase commit sentinel: all detached DB state and source directory
     # removals are durable before .committed can be published.
     IN_TRANSACTION=false
+    if ! mark_commit_uncertain "$STAGING_DIR"; then
+        rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
+        leave_for_recovery "cannot persist removal commit-uncertain marker"
+    fi
+    spm_test_crash commit-marker
     if ! mv -fT "$ROLLBACK_JOURNAL" "$STAGING_DIR/.committed" 2>/dev/null; then
+        rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
         leave_for_recovery "cannot create removal commit sentinel"
     fi
+    spm_test_crash commit-sentinel
     if ! fsync_exec_paths "$STAGING_DIR/.committed" "$STAGING_DIR"; then
         warn "removal commit sentinel durability barrier failed; reverting to uncommitted journal: $STAGING_DIR"
         if mv -fT "$STAGING_DIR/.committed" "$STAGING_DIR/.journal" 2>/dev/null; then
+            rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
             fsync_exec_paths "$STAGING_DIR" >/dev/null 2>&1 || \
                 warn "could not persist sentinel revert; recovery will re-check: $STAGING_DIR"
         else
-            warn "could not revert removal commit sentinel; recovery may see committed state: $STAGING_DIR"
-            mark_commit_uncertain "$STAGING_DIR" || \
-                warn "could not persist commit-uncertain marker: $STAGING_DIR"
+            warn "could not revert removal commit sentinel; commit decision remains uncertain: $STAGING_DIR"
+            if [ ! -e "$STAGING_DIR/.commit-uncertain" ]; then
+                mark_commit_uncertain "$STAGING_DIR" || \
+                    warn "could not persist commit-uncertain marker: $STAGING_DIR"
+            fi
         fi
         leave_for_recovery "removal commit sentinel durability barrier failed"
     fi
+    rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
     spm_test_crash remove-post-commit
 
     # Directory list for the post-commit prune (the staging tree goes away).
@@ -3259,6 +3471,7 @@ cmd_validate_source() {
         case "$rel" in
             *//*|*/./*|*/.) die "Invalid dot component in source entry: $rel" ;;
         esac
+        validate_reserved_payload_path "$rel"
         if [ -L "$entry" ]; then
             verify_symlink_safety "./x/$rel" "$(readlink "$entry")"
         fi
