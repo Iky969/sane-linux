@@ -77,7 +77,7 @@ The disk image is formatted with a standard GUID Partition Table (GPT) to suppor
   - Configuration files:
     - `/etc/fstab`: Documentation-only table. The root filesystem is mounted by the initramfs through `root=PARTUUID=...`, so there is deliberately no active `/` entry (ninit mounts pseudo-filesystems itself and detaches recorded entries on shutdown).
     - `/etc/hostname`: Host identity (`S.A.N.E`).
-    - `/etc/init.conf`: Service definitions for `reliability`, `recovery`, `firstboot`, `network`, `tty1` and `console` (the same definitions are written by `scripts/make-image.sh` and `scripts/sane-install.sh`).
+    - `/etc/init.conf`: Service definitions for `reliability`, `spm-recover`, `recovery`, `firstboot`, `network`, `tty1` and `console` (the same definitions are written by `scripts/make-image.sh` and `scripts/sane-install.sh`; both builders verify `spm check-helper` before their destructive disk/image steps).
 
 ### 2.4 Partition 3: BIOS Boot Partition (`bios_boot`)
 - **Partition Type**: BIOS Boot Partition (`ef02`, GUID `21686148-6449-6E6F-744E-656564454649`).

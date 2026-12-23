@@ -43,6 +43,7 @@ Subcommands:
   remove <pkg-name>        Safely remove a package and clean empty directories bottom-up
   recover                  Roll back interrupted transactions left by a crash
   validate-source <dir>    Read-only shared audit of a package source tree (x/ + .META)
+  check-helper             Verify the host durability helper resolves and runs
 
 Options:
   -f, --force              Force removal of packages marked base=true
@@ -89,7 +90,7 @@ while [ $nargs -gt 0 ]; do
             printf 'spm 1.2.0 (S.A.N.E Package Manager)\n'
             exit 0
             ;;
-        init|list|info|query|install|remove|recover|validate-source)
+        init|list|info|query|install|remove|recover|validate-source|check-helper)
             if [ -z "$SUBCOMMAND" ]; then
                 SUBCOMMAND="$arg"
             else
@@ -104,9 +105,9 @@ done
 
 [ -n "$SUBCOMMAND" ] || { usage >&2; exit 1; }
 
-# Normalize TARGET_ROOT -- never create a target root for the read-only
-# validate-source subcommand.
-if [ -n "$TARGET_ROOT" ] && [ "$TARGET_ROOT" != "/" ] && [ "$SUBCOMMAND" != "validate-source" ]; then
+# Normalize TARGET_ROOT -- never create a target root for read-only subcommands.
+if [ -n "$TARGET_ROOT" ] && [ "$TARGET_ROOT" != "/" ] && \
+   [ "$SUBCOMMAND" != "validate-source" ] && [ "$SUBCOMMAND" != "check-helper" ]; then
     mkdir -p "$TARGET_ROOT"
     TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd -P)"
     TARGET_ROOT="${TARGET_ROOT%/}"
@@ -646,11 +647,13 @@ restore_backup_file() {
 # Conflict-aware replay helpers for rollback. A power cut can happen after
 # the rollback state was flushed but before .rollback-done became durable;
 # replay must not delete or overwrite paths that were recreated or edited
-# after the rollback finished. Install journals carry .META/sha256; removal
-# journals do not (metadata is under .journal/installed_pkg), so removal
-# backups never overwrite an existing live path that differs from the backup.
-# Legacy/fixture install journals without .META/sha256 retain the
-# unconditional behavior.
+# after the rollback finished. Regular files are compared by content and
+# mode/uid/gid; symlinks are compared by target (and metadata) as well, and a
+# replacement/created link is only acted on while its target matches the
+# staged payload link. Install journals carry .META/sha256; removal journals
+# do not (metadata is under .journal/installed_pkg), so removal backups never
+# overwrite an existing live path that differs from the backup. Legacy/fixture
+# install journals without .META/sha256 retain the unconditional behavior.
 rollback_is_removal_journal() {
     local staging_dir="$1"
     [ ! -d "$staging_dir/.META" ] && \
@@ -658,18 +661,26 @@ rollback_is_removal_journal() {
           [ -f "$staging_dir/.journal/had_installed_pkg" ]; }
 }
 
+# A live symlink is still the package's own installed link only when its target
+# matches the staged payload symlink. A symlink has no digest entry, so without
+# this check a newer administrator/service symlink at the same path would be
+# mistaken for the new payload and overwritten by the backup.
+rollback_live_symlink_matches_payload() {
+    local staging_dir="$1" rel="$2" path="$3"
+    local staged="$staging_dir/x/$rel"
+    [ -L "$path" ] && [ -L "$staged" ] || return 1
+    [ "$(readlink "$path" 2>/dev/null)" = "$(readlink "$staged" 2>/dev/null)" ]
+}
+
 rollback_created_path_matches_manifest() {
     local staging_dir="$1" rel="$2" path="$3"
     local sha_file="$staging_dir/.META/sha256"
-    local files_list="$staging_dir/.META/files"
 
     if [ ! -f "$sha_file" ] || [ -L "$sha_file" ]; then
         return 0
     fi
     if [ -L "$path" ]; then
-        # Symlinks have no checksum entry; remove only while the path is still
-        # a manifest entry of the package.
-        [ -f "$files_list" ] && grep -qxF -e "$rel" "$files_list" 2>/dev/null
+        rollback_live_symlink_matches_payload "$staging_dir" "$rel" "$path"
         return $?
     fi
     [ -f "$path" ] || return 1
@@ -680,7 +691,19 @@ rollback_created_path_matches_manifest() {
 }
 
 rollback_backup_matches_live() {
-    local backup="$1" dst="$2"
+    local backup="$1" dst="$2" bmeta dmeta
+    if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
+        return 1
+    fi
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+        return 1
+    fi
+    # Content equality is not enough: a chmod/chown on a live path must count as
+    # an intervening edit, otherwise replaying the backup would silently restore
+    # the older metadata (e.g. a tighter mode set by an administrator).
+    bmeta="$(stat -c '%a %u %g' "$backup" 2>/dev/null)" || return 1
+    dmeta="$(stat -c '%a %u %g' "$dst" 2>/dev/null)" || return 1
+    [ "$bmeta" = "$dmeta" ] || return 1
     if [ -L "$backup" ]; then
         [ -L "$dst" ] && \
             [ "$(readlink "$backup" 2>/dev/null)" = "$(readlink "$dst" 2>/dev/null)" ]
@@ -704,6 +727,12 @@ rollback_live_is_new_payload_or_absent() {
             return 1
         fi
         return 0
+    fi
+    if [ -L "$path" ]; then
+        # Restore a replaced symlink only while the live link is still the one
+        # the package installed; a newer link is an external replacement.
+        rollback_live_symlink_matches_payload "$staging_dir" "$rel" "$path"
+        return $?
     fi
     if [ -f "$path" ] && [ ! -L "$path" ]; then
         local expected actual
@@ -1390,6 +1419,16 @@ recover_interrupted_journals() {
                 # lost to a power cut: never replay it.
                 warn "Completed rollback found; finishing journal retirement: $staging_dir"
             else
+                # do_rollback mutates live paths before its final durability
+                # barrier. If no helper can be resolved at all, stop before
+                # touching them so the unguarded journal stays retryable once
+                # the helper is restored.
+                if ! spm_fsync_helper >/dev/null; then
+                    warn "durability helper 'spm-fsync' unavailable; rollback not started, journal retained at $staging_dir"
+                    FAILED_TX=$((FAILED_TX + 1))
+                    trap on_signal INT TERM
+                    continue
+                fi
                 do_rollback "$staging_dir" "$pkg_name" || true
             fi
             # A stale uncertain tag from an unpublished/failed commit must
@@ -3586,6 +3625,20 @@ cmd_validate_source() {
     log "Source tree validated by spm (read-only): $source_dir"
 }
 
+# Subcommand: check-helper
+# Resolve the host durability helper using the exact selection and privilege
+# policy a transaction uses, then execute it with an empty path list. This lets
+# provisioning callers fail before destructive disk/image replacement.
+cmd_check_helper() {
+    [ $# -eq 0 ] || die "check-helper takes no arguments"
+    local helper
+    helper="$(spm_fsync_helper)" || die "durability helper 'spm-fsync' not found or not executable"
+    if ! "$helper" >/dev/null 2>&1; then
+        die "durability helper failed to execute: $helper"
+    fi
+    log "Durability helper available: $helper"
+}
+
 # Main dispatcher
 cmd_recover() {
     [ $# -eq 0 ] || die "recover takes no arguments"
@@ -3633,6 +3686,9 @@ case "$SUBCOMMAND" in
         ;;
     validate-source)
         cmd_validate_source "$@"
+        ;;
+    check-helper)
+        cmd_check_helper "$@"
         ;;
     *)
         die "Unknown subcommand: $SUBCOMMAND (see --help)"

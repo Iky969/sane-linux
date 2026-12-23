@@ -5506,7 +5506,11 @@ test_rollback_replay_removal_conflict() {
     printf 'old-removal\n' > "$staging/.journal/backup/etc/rem.conf"
     printf 'admin-edit\n' > "$root/etc/rem.conf"
     printf 'restore-me\n' > "$staging/.journal/backup/usr/bin/removed"
-    printf 'etc/rem.conf\nusr/bin/removed\n' > "$staging/.files_list"
+    printf 'same-bytes\n' > "$staging/.journal/backup/usr/bin/mode-only"
+    chmod 0644 "$staging/.journal/backup/usr/bin/mode-only"
+    printf 'same-bytes\n' > "$root/usr/bin/mode-only"
+    chmod 0600 "$root/usr/bin/mode-only"
+    printf 'etc/rem.conf\nusr/bin/removed\nusr/bin/mode-only\n' > "$staging/.files_list"
     : > "$staging/.journal/created"
     cat > "$staging/.journal/installed_pkg/package" <<'EOF'
 name=rem-fixture
@@ -5532,13 +5536,214 @@ EOF
         test_fail "Replay removal conflict" "removal rollback did not restore an absent package file"
         return
     fi
+    if [ "$(cat "$root/usr/bin/mode-only" 2>/dev/null)" != "same-bytes" ] ||
+       [ "$(stat -c '%a' "$root/usr/bin/mode-only" 2>/dev/null)" != "600" ]; then
+        test_fail "Replay removal conflict" "removal rollback overwrote an administrator's permission-only change"
+        return
+    fi
     if [ ! -d "$staging/.journal" ] || [ ! -f "$staging/.rollback-incomplete" ] ||
        [ -e "$staging/.rollback-done" ] ||
        [ "$(cat "$staging/.journal/backup/etc/rem.conf" 2>/dev/null)" != "old-removal" ]; then
         test_fail "Replay removal conflict" "removal rollback discarded journal or backup on conflict"
         return
     fi
-    test_pass "Replay removal conflict: removal journal preserves intervening edits and retains backups"
+    test_pass "Replay removal conflict: removal journal preserves intervening content/permission edits and retains backups"
+}
+
+# ----------------------------------------------------------------------------
+# Symlink replay: backup/created symlinks are matched against staged payload
+# targets, not merely manifest membership.
+# ----------------------------------------------------------------------------
+test_rollback_replay_symlink_targets() {
+    local base="$TEST_TMP/replay_symlink_targets"
+    local root="$base/root"
+    local staging="$root/var/lib/spm/staging/tx-symlink-replay"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Replay symlink" "init failed"; return; }
+    mkdir -p "$staging/.journal/backup/usr/bin" "$staging/x/usr/bin" \
+        "$staging/.META" "$root/usr/bin"
+    ln -s old-target "$staging/.journal/backup/usr/bin/current"
+    ln -s new-target "$staging/x/usr/bin/current"
+    ln -s admin-target "$root/usr/bin/current"
+    printf 'usr/bin/current\n' > "$staging/.META/files"
+    : > "$staging/.META/sha256"
+    : > "$staging/.journal/created"
+    cat > "$staging/.META/package" <<'EOF'
+name=symlink-fixture
+version=1.0.0
+release=1
+arch=x86_64
+description=fixture
+base=false
+EOF
+
+    local rc=0 err
+    err="$("$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       [ "$(readlink "$root/usr/bin/current" 2>/dev/null)" != "admin-target" ]; then
+        test_fail "Replay symlink" "recovery overwrote a newer symlink: rc=$rc err=$err"
+        return
+    fi
+    if [ ! -L "$staging/.journal/backup/usr/bin/current" ] ||
+       [ ! -f "$staging/.rollback-incomplete" ] ||
+       [ -e "$staging/.rollback-done" ]; then
+        test_fail "Replay symlink" "preserved symlink rollback did not retain/guard the journal"
+        return
+    fi
+
+    # If the live link still matches the staged new payload, restore the backup
+    # and finish normally.
+    local root2="$base/root2"
+    local staging2="$root2/var/lib/spm/staging/tx-symlink-replay2"
+    mkdir -p "$root2"
+    "$SPM_BIN" init --root "$root2" >/dev/null 2>&1 \
+        || { test_fail "Replay symlink" "init root2 failed"; return; }
+    mkdir -p "$staging2/.journal/backup/usr/bin" "$staging2/x/usr/bin" \
+        "$staging2/.META" "$root2/usr/bin"
+    ln -s old-target "$staging2/.journal/backup/usr/bin/current"
+    ln -s new-target "$staging2/x/usr/bin/current"
+    ln -s new-target "$root2/usr/bin/current"
+    printf 'usr/bin/current\n' > "$staging2/.META/files"
+    : > "$staging2/.META/sha256"
+    : > "$staging2/.journal/created"
+    cat > "$staging2/.META/package" <<'EOF'
+name=symlink-fixture2
+version=1.0.0
+release=1
+arch=x86_64
+description=fixture
+base=false
+EOF
+    rc=0
+    "$SPM_BIN" recover --root "$root2" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] ||
+       [ "$(readlink "$root2/usr/bin/current" 2>/dev/null)" != "old-target" ] ||
+       [ -e "$staging2" ]; then
+        test_fail "Replay symlink" "rollback did not restore the package's own symlink and finish"
+        return
+    fi
+
+    # Created symlink: a newer external target is preserved; the package's own
+    # created target is still removed.
+    local root3="$base/root3"
+    local staging3="$root3/var/lib/spm/staging/tx-created-link"
+    mkdir -p "$root3"
+    "$SPM_BIN" init --root "$root3" >/dev/null 2>&1 \
+        || { test_fail "Replay symlink" "init root3 failed"; return; }
+    mkdir -p "$staging3/.journal/backup" "$staging3/x/usr/bin" \
+        "$staging3/.META" "$root3/usr/bin"
+    ln -s new-created "$staging3/x/usr/bin/created-link"
+    ln -s admin-created "$root3/usr/bin/created-link"
+    printf 'usr/bin/created-link\n' > "$staging3/.META/files"
+    : > "$staging3/.META/sha256"
+    printf '%s\n' "$root3/usr/bin/created-link" > "$staging3/.journal/created"
+    cat > "$staging3/.META/package" <<'EOF'
+name=created-link-fixture
+version=1.0.0
+release=1
+arch=x86_64
+description=fixture
+base=false
+EOF
+    rc=0
+    err="$("$SPM_BIN" recover --root "$root3" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       [ "$(readlink "$root3/usr/bin/created-link" 2>/dev/null)" != "admin-created" ] ||
+       [ ! -f "$staging3/.rollback-incomplete" ] ||
+       [ -e "$staging3/.rollback-done" ]; then
+        test_fail "Replay symlink" "recovery removed a newer created symlink or retired its journal: rc=$rc err=$err"
+        return
+    fi
+
+    local root4="$base/root4"
+    local staging4="$root4/var/lib/spm/staging/tx-created-link2"
+    mkdir -p "$root4"
+    "$SPM_BIN" init --root "$root4" >/dev/null 2>&1 \
+        || { test_fail "Replay symlink" "init root4 failed"; return; }
+    mkdir -p "$staging4/.journal/backup" "$staging4/x/usr/bin" \
+        "$staging4/.META" "$root4/usr/bin"
+    ln -s new-created "$staging4/x/usr/bin/created-link"
+    ln -s new-created "$root4/usr/bin/created-link"
+    printf 'usr/bin/created-link\n' > "$staging4/.META/files"
+    : > "$staging4/.META/sha256"
+    printf '%s\n' "$root4/usr/bin/created-link" > "$staging4/.journal/created"
+    cat > "$staging4/.META/package" <<'EOF'
+name=created-link-fixture2
+version=1.0.0
+release=1
+arch=x86_64
+description=fixture
+base=false
+EOF
+    rc=0
+    "$SPM_BIN" recover --root "$root4" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] || [ -e "$root4/usr/bin/created-link" ] || [ -e "$staging4" ]; then
+        test_fail "Replay symlink" "matching created symlink was not removed and recovered"
+        return
+    fi
+    test_pass "Replay symlink: newer backup/created symlinks preserved; matching package links restore/remove cleanly"
+}
+
+# -----------------------------------------------------------------------------
+# Automatic recovery must resolve the durability helper before do_rollback can
+# mutate live state; otherwise a missing helper would leave a guarded journal.
+# -----------------------------------------------------------------------------
+test_recovery_requires_helper_before_mutation() {
+    local base="$TEST_TMP/recovery_helper_preflight"
+    local root="$base/root"
+    local staging="$root/var/lib/spm/staging/tx-help-pkg-1"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "Recovery helper preflight" "init failed"; return; }
+    mkdir -p "$staging/.journal/backup/usr/bin" "$staging/.META" "$root/usr/bin"
+    printf 'old-helper-target\n' > "$staging/.journal/backup/usr/bin/tool"
+    printf 'new-helper-target\n' > "$root/usr/bin/tool"
+    printf 'usr/bin/tool\n' > "$staging/.META/files"
+    local sha
+    sha="$(printf 'new-helper-target\n' | sha256sum | awk '{ print $1 }')"
+    printf '%s  usr/bin/tool\n' "$sha" > "$staging/.META/sha256"
+    : > "$staging/.journal/created"
+    cat > "$staging/.META/package" <<'EOF'
+name=help-pkg
+version=1.0.0
+release=1
+arch=x86_64
+description=fixture
+base=false
+EOF
+
+    local missing="$base/missing-helper"
+    local rc=0 err
+    err="$(SPM_FSYNC_HELPER="$missing" "$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Recovery helper preflight" "recovery succeeded without a durability helper"
+        return
+    fi
+    if ! printf '%s\n' "$err" | grep -q "durability helper 'spm-fsync' unavailable"; then
+        test_fail "Recovery helper preflight" "missing helper was not reported before rollback: $err"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "new-helper-target" ]; then
+        test_fail "Recovery helper preflight" "recovery mutated a live path before resolving the helper"
+        return
+    fi
+    if [ -e "$staging/.rollback-incomplete" ] || [ -e "$staging/.rollback-done" ] ||
+       [ ! -f "$staging/.journal/backup/usr/bin/tool" ]; then
+        test_fail "Recovery helper preflight" "missing-helper recovery wrote a guard/done marker or lost the backup"
+        return
+    fi
+
+    # The journal must stay retryable once the helper is available again.
+    rc=0
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] ||
+       [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "old-helper-target" ] ||
+       [ -e "$staging" ]; then
+        test_fail "Recovery helper preflight" "retry after restoring the helper did not recover"
+        return
+    fi
+    test_pass "Recovery helper preflight: missing helper leaves journal unguarded/retryable and live paths untouched"
 }
 
 # -----------------------------------------------------------------------------
@@ -6390,6 +6595,48 @@ test_fsync_root_override_gate() {
     test_pass "D8: environment helper overrides are honored for tests but ignored when spm runs as root"
 }
 
+test_check_helper_subcommand() {
+    local tdir="$TEST_TMP/check_helper"
+    local good="$tdir/good-helper" bad="$tdir/bad-helper" missing="$tdir/missing-helper"
+    local root="$tdir/must-not-exist"
+    mkdir -p "$tdir"
+    printf '#!/bin/sh\nexit 0\n' > "$good"
+    printf '#!/bin/sh\nexit 1\n' > "$bad"
+    chmod +x "$good" "$bad"
+
+    local rc=0 out
+    out="$(SPM_FSYNC_HELPER="$good" "$SPM_BIN" check-helper 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] ||
+       ! printf '%s\n' "$out" | grep -q "Durability helper available: $good"; then
+        test_fail "check-helper" "valid helper was not resolved/reported: rc=$rc out=$out"
+        return
+    fi
+
+    rc=0
+    out="$(SPM_FSYNC_HELPER="$bad" "$SPM_BIN" check-helper 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       ! printf '%s\n' "$out" | grep -q "durability helper failed to execute"; then
+        test_fail "check-helper" "failing helper was accepted: rc=$rc out=$out"
+        return
+    fi
+
+    rc=0
+    out="$(SPM_FSYNC_HELPER="$missing" "$SPM_BIN" check-helper 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       ! printf '%s\n' "$out" | grep -q "durability helper 'spm-fsync' not found"; then
+        test_fail "check-helper" "missing helper was accepted: rc=$rc out=$out"
+        return
+    fi
+
+    rc=0
+    SPM_FSYNC_HELPER="$good" "$SPM_BIN" --root "$root" check-helper >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] || [ -e "$root" ]; then
+        test_fail "check-helper" "check-helper created a target root or failed"
+        return
+    fi
+    test_pass "check-helper: resolves/executes the helper with root policy and stays read-only"
+}
+
 test_fsync_rollback_guard_durability() {
     local tdir="$TEST_TMP/fsync_guard"
     local root="$tdir/root" bin="$tdir/bin" log="$tdir/log" arm="$tdir/arm"
@@ -6692,6 +6939,8 @@ main() {
     test_root_with_spaces_backup_mapping
     test_rollback_replay_conflict_aware
     test_rollback_replay_removal_conflict
+    test_rollback_replay_symlink_targets
+    test_recovery_requires_helper_before_mutation
     test_power_cut_journal_recovery
     test_invalid_metadata_rejection
     test_failed_upgrade_rollback
@@ -6727,6 +6976,7 @@ main() {
     test_fsync_batch_chunking
     test_fsync_recovery_ordering_and_guard
     test_fsync_root_override_gate
+    test_check_helper_subcommand
     test_fsync_rollback_guard_durability
     test_fsync_pinned_helper
     test_forced_self_removal_final_barrier

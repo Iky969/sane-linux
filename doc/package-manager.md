@@ -254,6 +254,19 @@ spm recover [--root <path>]
 - Uncommitted journals are rolled back; committed-but-uncleaned transactions are cleaned.
 - Exit code is non-zero while any transaction still needs attention; the journal is preserved as evidence for manual handling.
 - Read-only commands (`list`, `info`, `query`) warn when a pending transaction exists, because the database may be stale until `spm recover` runs.
+- Before automatic recovery starts a rollback, it resolves the host durability helper. If none is resolvable it reports the transaction as needing attention and leaves the journal untouched and retryable once the helper is available.
+
+---
+
+### 4.8 `spm check-helper`
+Verifies that this `spm` executable can resolve and execute the host durability helper using the same resolution and root/non-root override policy as a transaction, without touching any target root or database.
+
+```bash
+spm check-helper
+```
+
+- Provisioning callers (`scripts/make-image.sh`, `scripts/sane-install.sh`) run this before destructive disk or output-image replacement so a missing/unrunnable `spm-fsync` cannot be discovered only after the target was replaced.
+- Exits `0` and prints the resolved helper path when it is available and runs successfully; exits `1` otherwise.
 
 ---
 
@@ -495,6 +508,9 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
   when `spm` runs as root: an environment-controlled executable path is not
   a safe surface for a privileged process. The helper is linked statically
   in the package, so a libc upgrade cannot change it mid-transaction.
+- `spm check-helper` resolves and executes this helper through the same policy
+  (including ignoring the overrides for a root-run `spm`) so provisioning
+  callers can prove the helper works before they destroy a disk or image.
 - There is **no `sync` fallback**. A missing helper or a failed `fsync` is
   fail-closed: the transaction stops before the next step and the journal is
   left for `spm recover`.
@@ -566,24 +582,30 @@ the number of distinct changed nodes, not files.
 - Rollback replay after an interrupted automatic recovery is conflict-aware:
   a created regular file is removed only while its SHA-256 still matches the
   package payload recorded in `.META/sha256`; a backup restore is idempotent
-  when the live path already equals the backup and preserves a regular file
-  modified away from both the backup and the new payload. Removal journals
-  do not carry `.META/sha256` (package metadata is snapshotted under
+  only when the live path matches the backup's content and mode/uid/gid,
+  and preserves any path modified away from both the backup and the new
+  payload. A replacement symlink is restored only while the live link target
+  still matches the staged payload symlink; a created symlink is removed only
+  while its target still matches the staged payload symlink too. A newer or
+  externally replaced symlink is preserved instead of overwritten. Removal
+  journals do not carry `.META/sha256` (package metadata is snapshotted under
   `.journal/installed_pkg`); for a removal journal, an existing live path
-  that differs from its backup is likewise preserved instead of overwritten.
-  Legacy/fixture install journals without `.META/sha256` retain the
-  unconditional restore behavior. A preserved conflict is treated as an
-  incomplete rollback: `.rollback-done` is not written and the journal and
-  backups stay retained for manual recovery. Backups and DB snapshots stay
-  retained until journal retirement. A power cut after rollback state is
-  durable but before `.rollback-done` is durable can still replay the
-  idempotent backup/DB restore steps, and created symlinks are removed while
-  still listed in the package manifest; per-entry rollback progress
-  journaling is not implemented.
+  that differs from its backup in content or metadata is likewise preserved
+  instead of overwritten. Legacy/fixture install journals without
+  `.META/sha256` retain the unconditional restore behavior. A preserved
+  conflict is treated as an incomplete rollback: `.rollback-done` is not
+  written and the journal and backups stay retained for manual recovery.
+  Backups and DB snapshots stay retained until journal retirement. A power
+  cut after rollback state is durable but before `.rollback-done` is durable
+  can still replay the idempotent backup/DB restore steps; per-entry rollback
+  progress journaling is not implemented.
 - A rollback whose restore or barrier fails, or that preserves a conflicting
   path instead of restoring it, is marked `.rollback-incomplete`: the journal,
   backups and staging are preserved for manual recovery, and later mutating
   commands refuse to proceed.
+- Automatic recovery resolves the host helper before calling `do_rollback`.
+  Without a resolvable helper it leaves the journal unguarded and retryable
+  instead of mutating live paths and only then failing the final barrier.
 
 ### 9.5 What this does and does not guarantee
 

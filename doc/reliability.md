@@ -364,10 +364,23 @@ with `:on_fail=rescue` and `timeout=0`, which disables ninit's default 30 s
 once-service timeout so a slow recovery is not killed mid-transaction while
 guaranteeing an interactive supervised rescue shell if recovery fails.
 
-Ordering: `recovery:once` (account recovery) carries
-`requires=reliability`; `firstboot` carries `requires=recovery`; `network:respawn`
-and `tty1`/console carry `requires=firstboot`. Consequently `reliability` runs
-**before** account recovery, firstboot, network, and getty.
+Ordering in the `make-image.sh` and `sane-install.sh` configurations:
+`spm-recover:once` (`/usr/bin/spm recover`) carries `requires=reliability`;
+`recovery:once` (account recovery) carries `requires=spm-recover`; `firstboot`
+carries `requires=recovery`; `network:respawn` and `tty1`/console carry
+`requires=firstboot`. Consequently `reliability` and then SPM journal recovery
+run **before** account recovery, firstboot, network, and getty. (The minimal
+`build-rootfs.sh` rootfs predates SPM and only wires `recovery` directly after
+`reliability`.) `spm-recover` is fail-closed (`on_fail=rescue`, `timeout=0`),
+so an unrecovered SPM journal enters rescue instead of starting dependent
+services.
+
+Systems installed by an older `sane-install.sh` need their existing
+`/etc/init.conf` migrated: add
+`spm-recover:once:/usr/bin/spm recover:requires=reliability:on_fail=rescue:timeout=0`
+after the `reliability:once` line and change the account-recovery service from
+`requires=reliability` to `requires=spm-recover` (matching `scripts/make-image.sh`).
+Installing a newer `spm` package alone does not rewrite `/etc/init.conf`.
 
 Failure behaviour: ninit marks a once service `FAILED` on a nonzero exit (or
 spawn failure) and cancels its transitive dependents — so `network`,
