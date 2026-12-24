@@ -224,6 +224,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # scripts/spm is run straight from the source tree below; it resolves
+      # the durability helper from the repo tree, so build the host helper
+      # first (never from the target root, whose arch may differ).
+      - name: Build host spm-fsync durability helper
+        run: |
+          mkdir -p packages/spm/x/usr/libexec
+          cc -O2 -Wall -Wextra -Werror -std=c11 \
+            packages/spm/spm-fsync.c \
+            -o packages/spm/x/usr/libexec/spm-fsync
+
       - name: Build all three recipe packages
         run: |
           set -euo pipefail

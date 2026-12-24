@@ -259,6 +259,7 @@ STATIC_GLIBC_BINARIES = (
     "packages/disk-tools/x/usr/sbin/mke2fs",
     "packages/disk-tools/x/usr/sbin/sgdisk",
     "packages/limine-static/x/usr/bin/limine",
+    "packages/spm/x/usr/libexec/spm-fsync",
 )
 GLIBC_VERSIONS = ("2.43-2ubuntu2.9",)
 

@@ -10,8 +10,17 @@ mkdir -p "$OUT_DIR"
 
 # spm is a POSIX sh script: install it as-is (no compile step).
 rm -rf "$PKG_DIR/x"
-mkdir -p "$PKG_DIR/x/usr/bin"
+mkdir -p "$PKG_DIR/x/usr/bin" "$PKG_DIR/x/usr/libexec"
 install -m 0755 "$REPO_ROOT/scripts/spm" "$PKG_DIR/x/usr/bin/spm"
 sh -n "$PKG_DIR/x/usr/bin/spm"
+
+# spm-fsync is the tiny durability barrier helper invoked by spm before/after
+# rename/unlink commit points. Build it statically so it also runs inside the
+# minimal target rootfs without a dynamic loader.
+CC="${CC:-cc}"
+"$CC" -O2 -Wall -Wextra -Werror -std=c11 -static \
+    -Wl,--build-id=none \
+    "$PKG_DIR/spm-fsync.c" -o "$PKG_DIR/x/usr/libexec/spm-fsync"
+chmod 0755 "$PKG_DIR/x/usr/libexec/spm-fsync"
 
 "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR"

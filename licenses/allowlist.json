@@ -20,6 +20,24 @@
     }
   },
   {
+    "path": "packages/spm/x/usr/libexec/spm-fsync",
+    "component": "spm",
+    "license": "MIT (first-party) + LGPL-2.1 (embedded static glibc)",
+    "source_ref": "spm-fsync.c and scripts/ in this repository; embedded glibc source/relink offer in SOURCE-OFFER.md",
+    "first_party": true,
+    "static_glibc": {
+      "package": "GNU C Library (glibc)",
+      "version": "2.43-2ubuntu2.9",
+      "source_ref": "build-host static glibc; see SOURCE-OFFER.md#complete-corresponding-glibc-source",
+      "relink_ref": "SOURCE-OFFER.md#relink-kit-offer",
+      "copyright_refs": [
+        "licenses/LGPL-2.1.txt",
+        "licenses/glibc-LICENSES.txt",
+        "licenses/glibc-2.43-COPYRIGHT.txt"
+      ]
+    }
+  },
+  {
     "path": "packages/busybox/x/**",
     "match": "glob",
     "component": "BusyBox (Ubuntu build 1:1.37.0-7ubuntu1)",

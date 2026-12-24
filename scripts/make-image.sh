@@ -301,6 +301,12 @@ if [ ! -d "$PACKAGES_DIR" ] || [ -z "$(ls -A "$PACKAGES_DIR"/*.spm.tar.xz 2>/dev
     bash "${REPO_ROOT}/packages/build-all.sh" "$PACKAGES_DIR"
 fi
 
+# Verify the privileged SPM invocation used by this builder can resolve and run
+# its host durability helper before the existing output image is replaced.
+if ! $SUDO bash "${REPO_ROOT}/scripts/spm" check-helper >/dev/null; then
+    die "SPM durability helper preflight failed; refusing to replace $OUTPUT_FILE"
+fi
+
 log "Configuring image generation:"
 info "Output file  : $OUTPUT_FILE"
 info "Size         : ${SIZE_MB} MB"

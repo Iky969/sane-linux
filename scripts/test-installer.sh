@@ -378,8 +378,10 @@ fi
 # Check init.conf contents
 if grep -E -q "console:respawn:cttyhack (/bin/sh -i|/sbin/getty)" "$MNT_TMP/root/etc/init.conf" && \
    ! grep -q "^firstboot:.*exec /bin/sh -i" "$MNT_TMP/root/etc/init.conf" && \
+   grep -qF "spm-recover:once:/usr/bin/spm recover:requires=reliability:on_fail=rescue:timeout=0" "$MNT_TMP/root/etc/init.conf" && \
+   grep -qF "recovery:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-account-recovery':requires=spm-recover:on_fail=rescue:timeout=0" "$MNT_TMP/root/etc/init.conf" && \
    grep -Eq "^network:respawn:.*sane-net dhcp -f eth0.*:requires=firstboot$" "$MNT_TMP/root/etc/init.conf"; then
-    pass "Rootfs /etc/init.conf configured cleanly (firstboot on_fail=rescue, supervised network)"
+    pass "Rootfs /etc/init.conf configured cleanly (spm-recover gate, firstboot on_fail=rescue, supervised network)"
 else
     die "Rootfs /etc/init.conf failed wiring check"
 fi

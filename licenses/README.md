@@ -49,7 +49,7 @@ above are recorded for verification. Component-specific texts copied from
 upstream tarballs or distro source packages retain their own FSF-address or
 formatting variants.
 
-For the GPL/LGPL binaries shipped in S.A.N.E Linux images, including the six
+For the GPL/LGPL binaries shipped in S.A.N.E Linux images, including the
 static-glibc binaries and the glibc relink-kit offer, see
 [`SOURCE-OFFER.md`](../SOURCE-OFFER.md), [`NOTICE`](../NOTICE), and
 [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).

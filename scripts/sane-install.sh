@@ -501,6 +501,13 @@ if ! command -v blockdev >/dev/null 2>&1 && ! command -v partprobe >/dev/null 2>
     die "neither blockdev nor partprobe is available to re-read the partition table; refusing to repartition $TARGET"
 fi
 
+# Verify the selected SPM can resolve and run its host durability helper before
+# crossing the destructive boundary below. This uses the same executable,
+# privilege level and helper resolution as the later init/install calls.
+if ! "$SPM_BIN" check-helper >/dev/null; then
+    die "Preflight: selected SPM ($SPM_BIN) cannot resolve or run its durability helper (spm-fsync); refusing to modify $TARGET"
+fi
+
 # Step 1: Partitioning target disk with GPT
 log "Step 1/6: Partitioning $TARGET with GUID Partition Table (GPT)..."
 "$SGDISK_BIN" -Z "$TARGET" >/dev/null
@@ -704,7 +711,8 @@ EOF
 cat <<'EOF' > "$TARGET_ROOT/etc/init.conf"
 # /etc/init.conf -- S.A.N.E Linux service supervision
 reliability:once:/bin/sh -c '/usr/bin/sane-reliability --root / recover || { echo "reliability: recover failed; boot enters rescue" >&2; exit 1; }':on_fail=rescue:timeout=0
-recovery:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-account-recovery':requires=reliability:on_fail=rescue:timeout=0
+spm-recover:once:/usr/bin/spm recover:requires=reliability:on_fail=rescue:timeout=0
+recovery:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-account-recovery':requires=spm-recover:on_fail=rescue:timeout=0
 firstboot:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-firstboot':requires=recovery:on_fail=rescue:timeout=0
 network:respawn:/bin/sh -c 'modprobe af_packet 2>/dev/null; modprobe e1000 2>/dev/null; modprobe virtio_net 2>/dev/null; ip link set lo up 2>/dev/null; trap "kill \$! 2>/dev/null; exit 0" TERM INT; while [ ! -d /sys/class/net/eth0 ]; do sleep 5 & wait $!; done; exec sane-net dhcp -f eth0':requires=firstboot
 tty1:respawn:/sbin/getty 38400 tty1 linux:requires=firstboot

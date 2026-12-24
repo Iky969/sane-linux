@@ -541,6 +541,11 @@ for tpl in build-rootfs.sh make-image.sh sane-install.sh; do
 		"grep -q '^recovery:once:.*sane-account-recovery.*:on_fail=rescue:timeout=0$' '$REPO_ROOT/scripts/$tpl' && \
 		 grep -q '^firstboot:once:.*:requires=recovery:on_fail=rescue:timeout=0$' '$REPO_ROOT/scripts/$tpl'"
 done
+for tpl in make-image.sh sane-install.sh; do
+	check "spm-recover gate in $tpl precedes account recovery" sh -c \
+		"grep -q '^spm-recover:once:/usr/bin/spm recover:requires=reliability:on_fail=rescue:timeout=0$' '$REPO_ROOT/scripts/$tpl' && \
+		 grep -q '^recovery:once:.*sane-account-recovery.*:requires=spm-recover:on_fail=rescue:timeout=0$' '$REPO_ROOT/scripts/$tpl'"
+done
 
 check "firstboot clears stale passwd temp files" sh -c \
 	"grep -q 'rm -f /etc/passwd+ /etc/shadow+' '$REPO_ROOT/scripts/sane-firstboot'"

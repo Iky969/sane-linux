@@ -32,6 +32,7 @@ additional notices in `licenses/glibc-LICENSES.txt`); the LGPL-2.1 text is
 | `packages/disk-tools/x/usr/sbin/mke2fs` | `7256c63115d8de8215924b81e6c7da445337954d5666d6c88c41288abdb6f6ed` | GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/disk-tools/x/usr/sbin/sgdisk` | `b7975ae54a2e0df97f9ca9e9310bf35618bb77e5535d968afe9072c76201ecb1` | GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/limine-static/x/usr/bin/limine` | `78ad54118be605774bec9c7f7332e5f903f78d840ffe5faa1869d30a531e02ce` | GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
+| `packages/spm/x/usr/libexec/spm-fsync` | built from this repository by `packages/spm/build.sh`; no fixed digest | build-host GCC; build-host static glibc (written offer covers exact matching source); recorded baseline glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 
 ### Version identification
 
@@ -79,10 +80,11 @@ The `.orig.tar.xz` plus `.debian.tar.xz` (or the `.dsc` and its referenced
 files) constitute the complete source, including all distro patches. S.A.N.E
 does not add a separate glibc patch. If a particular distributed build used a
 different build-host glibc (for example the Ubuntu `ubuntu-latest` runner used
-to build BusyBox 1.36.1 from source, or a host glibc used to rebuild
-`ninit` or `limine`), the exact source package for that
-build-host glibc version is also available under this same written offer;
-include the image/release tag, workflow run, and binary path in the request.
+to build BusyBox 1.36.1 from source, a host glibc used to rebuild `ninit` or
+`limine`, or the host static glibc linked into `spm-fsync`), the exact source
+package for that build-host glibc version is also available under this same
+written offer; include the image/release tag, workflow run, and binary path in
+the request.
 The `build-image` and `license-check` GitHub Actions workflows record the build
 host's OS, GCC and glibc versions in their job logs (step `Record build
 toolchain versions`).

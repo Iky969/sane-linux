@@ -190,8 +190,8 @@ spm install /distro/packages/sane-hello-0.1.0-1-x86_64.spm.tar.xz [--root <path>
 1. **Archive Security Audit**: Pre-inspects archive member names and symlink targets with `tar -tf` and `tar -tvf` before uncompressing payload. Rejects path traversal (`..`), leading slashes, and escaping symlinks.
 2. **Metadata & Dependency Audit**: Reads `.META/package` and `.META/depends` directly from archive. Validates name syntax, architecture compatibility (`x86_64` or `all`), and verifies all required dependency packages are already present in `/var/lib/spm/installed/`.
 3. **Collision Detection & Destination Symlink Guard**:
-   - Inspects `.META/files` line-by-line: rejects empty entries, leading slashes, double slashes (`//`), path traversal (`..`), dot segments, and invalid characters (`^[a-zA-Z0-9._/+-]+$`).
-   - Deep inspection of all destination directory path components under `TARGET_ROOT`: rejects any path component resolving outside `TARGET_ROOT` via existing filesystem symlinks.
+   - Inspects `.META/files` line-by-line: rejects empty entries, leading slashes, double slashes (`//`), path traversal (`..`), dot segments, invalid characters (`^[a-zA-Z0-9._/+-]+$`), and any payload path under the reserved package-manager namespace `var/lib/spm/`. Payload symlinks whose targets resolve into `var/lib/spm/` are rejected too.
+   - Deep inspection of all destination directory path components under `TARGET_ROOT`: rejects any path component resolving outside `TARGET_ROOT` or into the reserved `var/lib/spm/` namespace via existing filesystem symlinks.
    - Audits payload paths against `/var/lib/spm/providers`:
      - If a path is already owned by another package: **ABORT (Conflict)**.
      - If a path exists on disk but is unrecorded in `providers`:
@@ -214,6 +214,7 @@ spm install /distro/packages/sane-hello-0.1.0-1-x86_64.spm.tar.xz [--root <path>
    - Updates `providers` index: removes all old package entries and registers new payload files.
    - Updates `rdeps/` reverse dependency index and `world` manifest.
    - Atomically completes transaction, cleans up staging scratch directory, and releases lock.
+   - Every commit point above is flushed through `spm-fsync` in dependency order; see §9 for the audit table and durability limits.
 
 ---
 
@@ -234,7 +235,7 @@ spm remove sane-hello [--root <path>]
 4. **Trash**: payload files and symlinks are moved (`rename`) into the transaction trash instead of being unlinked.
 5. **Commit**: a `.committed` sentinel is written, then the trash is purged and now-empty directories are pruned bottom-up (`rmdir` only).
 
-A crash before the sentinel is rolled back automatically (files and database restored from the journal by `spm recover`, also run at boot); after the sentinel, recovery only purges the trash.
+A crash before the sentinel is rolled back automatically (files and database restored from the journal by `spm recover`, also run at boot); after the sentinel, recovery only purges the trash. Journal activation, database detach, trash backups and the sentinel are fsync barriers (§9).
 
 Explicit semantics:
 - Removal is a purge: payload files under `/etc` are removed too, including user edits. A crash before the sentinel restores them together with their edits.
@@ -253,6 +254,20 @@ spm recover [--root <path>]
 - Uncommitted journals are rolled back; committed-but-uncleaned transactions are cleaned.
 - Exit code is non-zero while any transaction still needs attention; the journal is preserved as evidence for manual handling.
 - Read-only commands (`list`, `info`, `query`) warn when a pending transaction exists, because the database may be stale until `spm recover` runs.
+- Before automatic recovery starts a rollback, it resolves and executes the host durability helper. If no runnable helper is available it reports the transaction as needing attention and leaves the journal untouched and retryable once the helper is available.
+
+---
+
+### 4.8 `spm check-helper`
+Verifies that this `spm` executable can resolve and execute the host durability helper using the same resolution and root/non-root override policy as a transaction, without touching any target root or database.
+
+```bash
+spm check-helper
+```
+
+- Host-only and takes no arguments. Global `--root`/`--force` options are accepted by the parser but ignored; no target root or database is created.
+- Provisioning callers (`scripts/make-image.sh`, `scripts/sane-install.sh`) run this before destructive disk or output-image replacement so a missing/unrunnable `spm-fsync` cannot be discovered only after the target was replaced.
+- Exits `0` and prints the resolved helper path when it is available and runs successfully; exits `1` otherwise, including the helper exit code and captured helper stderr when execution fails.
 
 ---
 
@@ -365,11 +380,12 @@ flowchart TD
 | Threat Vector | Mitigation Technique | Enforcement Point |
 |---|---|---|
 | **Tar-Slip Directory Traversal** | Pre-extraction inspection of member names with `tar -tf`. Rejection of `..` and leading `/`. | Stage 1 (Pre-extraction) |
-| **Manifest Path Traversal & Injection** | Line-by-line validation of `.META/files`: rejection of leading slashes, double slashes (`//`), `..`, dot segments, and characters outside `[a-zA-Z0-9._/+-]`. | Stage 3 (Pre-extraction) & Stage 4 |
+| **Manifest Path Traversal & Injection** | Line-by-line validation of `.META/files`: rejection of leading slashes, double slashes (`//`), `..`, dot segments, characters outside `[a-zA-Z0-9._/+-]`, and payload paths under the reserved `var/lib/spm/` namespace. | Stage 3 (Pre-extraction) & Stage 4 |
+| **Package-Manager Namespace Overwrite** | Payload entries under `var/lib/spm/`, symlink targets resolving there, and symlinked destinations resolving there are rejected. The durability helper is pinned in a private host-side `mktemp` directory (`0700`, outside `TARGET_ROOT`; a `TMPDIR` inside the target root is ignored). | Stage 1, Stage 3 (Manifest) & transaction start |
 | **Payload Manifest Parity Desync** | Bidirectional 1:1 verification between `.META/files` and extracted `./x/` payload. Rejects ghost manifest entries and unrecorded payload files. | Stage 4 (Staging verification) |
 | **Fail-Closed Checksum Bypass** | Mandatory `.META/sha256` manifest, 64-character hex format validation, and strict 1:1 match for every regular file in payload. | Stage 4 (Staging verification) |
-| **Symlink Escape Attack (Payload)** | Traversal calculation of relative symlinks (`cur_depth >= 0`). Whitelisting of absolute symlink roots (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/lib`, `/usr/lib`, `/usr/share`). Explicit ban on sensitive paths (`/etc/shadow`, `/etc/passwd`, `/proc`, `/sys`, `/dev`, `/root`, `/home`). | Stage 1 (Pre-extraction) |
-| **Destination Directory Symlink Escape** | Deep inspection of all directory path components under `TARGET_ROOT` prior to writing; aborts if any component resolves outside target root. | Stage 3 (Pre-extraction) & Stage 5 |
+| **Symlink Escape Attack (Payload)** | Traversal calculation of relative symlinks (`cur_depth >= 0`). Whitelisting of absolute symlink roots (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/lib`, `/usr/lib`, `/usr/share`). Explicit ban on sensitive paths (`/etc/shadow`, `/etc/passwd`, `/proc`, `/sys`, `/dev`, `/root`, `/home`) and the reserved `var/lib/spm/` namespace. | Stage 1 (Pre-extraction) |
+| **Destination Directory Symlink Escape** | Deep inspection of all directory path components under `TARGET_ROOT` prior to writing; aborts if any component resolves outside target root or into reserved `var/lib/spm/`. | Stage 3 (Pre-extraction) & Stage 5 |
 | **Package Upgrade File Residue** | Automatic delta analysis between old `files.list` and new manifest; obsolete files are safely pruned bottom-up and stripped from `providers`. | Stage 5 (Commit) & Stage 6 (DB) |
 | **Concurrent Mutation Race** | Kernel `flock(1)` exclusive locks on `/var/lib/spm/spm.lock`. Shared locks for reads. | Lock initialization |
 | **ETXTBSY on Running Daemons** | Atomic replacement via `mv -f` (`rename(2)` dentry replacement) instead of in-place `cp`. | Stage 5 (Commit) |
@@ -446,3 +462,180 @@ Client order is fixed: download index + signature, verify the signature with the
 - No post-install file integrity monitoring: recorded digests are verified at install time, not on later runs.
 - No SAT-grade dependency resolution, delta updates or multi-architecture support.
 - No PGP keyring: trust is a single minisign public key.
+
+---
+
+## 9. Transaction Durability (`fsync` commit points)
+
+`rename(2)` and `unlink(2)` are atomic but not durable: without a barrier the
+old or new directory entry can survive a power cut in either order. `spm`
+therefore flushes every commit point through a tiny helper, `spm-fsync
+PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
+
+### 9.1 The helper and its resolution
+
+- The helper `lstat`s each path and fsyncs only regular files and
+  directories. Symlinks (including dangling ones) and special files (FIFOs,
+  devices, sockets) are skipped: a symlink has no data of its own (its
+  directory entry is covered by the parent-directory barrier), and opening a
+  FIFO could block or a device could have side effects. It retries `EINTR`,
+  closes the descriptor, and exits non-zero after reporting **every** path
+  that failed. An empty path list is a successful no-op. Paths are passed
+  directly, so a leading `-` is a path, not an option.
+- At transaction start `spm` copies the resolved helper into a private
+  host-side directory created with `mktemp -d` (`0700`, outside
+  `TARGET_ROOT`) and uses that pinned copy for every later barrier. The temp
+  base honors `TMPDIR` only when it canonicalizes outside `TARGET_ROOT`;
+  otherwise it falls back to `/tmp` or `/var/tmp`, and fails closed if no
+  host directory outside the target root is usable. A concurrent
+  self-upgrade or forced removal of `spm` cannot replace or delete it, and
+  package payload publication cannot overwrite it (the unpredictable host
+  path is outside the target, literal payload paths and symlink targets under
+  `var/lib/spm/` are rejected, and symlinked destinations resolving there are
+  rejected). The pinned copy is removed only after every barrier, including
+  the staging-parent barrier after cleanup, has completed; a `SIGKILL` may
+  leave an unused private temporary directory behind.
+- One invocation takes many paths, so a transaction is not one process per
+  file. Lists are flushed in bounded batches (byte budget, default 128 KiB)
+  so a package with very many files cannot hit `E2BIG`/`ARG_MAX`; every
+  batch must succeed before the dependent mutation proceeds.
+- `spm` resolves the **host** helper: `SPM_FSYNC_HELPER` (tests),
+  `SPM_FSYNC`, then `/usr/libexec/spm-fsync`, then the helper built next to
+  the source tree (`packages/spm/x/usr/libexec/spm-fsync`). A bare override
+  name is resolved through `PATH` to an absolute filesystem path before it is
+  copied. It never looks under `TARGET_ROOT`: when installing into an offline
+  rootfs the target helper could be for a different architecture. Both
+  overrides are ignored
+  when `spm` runs as root: an environment-controlled executable path is not
+  a safe surface for a privileged process. The helper is linked statically
+  in the package, so a libc upgrade cannot change it mid-transaction.
+- `spm check-helper` resolves and executes this helper through the same policy
+  (including ignoring the overrides for a root-run `spm`) so provisioning
+  callers can prove the helper works before they destroy a disk or image.
+- There is **no `sync` fallback**. A missing helper or a failed `fsync` is
+  fail-closed: the transaction stops before the next step and the journal is
+  left for `spm recover`.
+
+### 9.2 Commit-point audit table
+
+| Commit point | Mutation | Barrier before the next step depends on it |
+|---|---|---|
+| Transaction directory | `mkdir staging/tx-*`, `chmod 700` | fsync the transaction dir and its ancestors up to `TARGET_ROOT` |
+| Journal activation | write `.journal.prep` (DB snapshots, `created`, recovery metadata), rename to `.journal` | fsync every prep file and directory, then fsync the transaction dir after the rename |
+| Old payload / trash | backup temp, rename into `.journal/backup/`, unlink live source | fsync temp file before rename; fsync backup dir chain after rename; fsync source dir chain after unlink |
+| Install payload | staged files renamed over live paths | fsync staged file contents (batched) before any rename; fsync each published destination file (a cross-device `mv` creates a new inode) and deduplicated destination dir chains after |
+| Database switch | package record, `providers`, `world`, `rdeps` via temp + rename | fsync every temp file before its rename; fsync the DB files/directories after |
+| Commit sentinel | create `.commit-uncertain`, rename `.journal` to `.committed` | fsync the uncertain marker (file and staging dir) before the rename; fsync the sentinel file and the transaction dir after |
+| Cleanup | purge staging/trash, remove journal | fsync the staging parent after the unlink |
+| Recovery rollback | restore payload/DB, remove journal | fsync restored files, directory chains and DB dirs; fsync the recovery guard before rollback; fsync `.rollback-done` before retirement; fsync the retirement marker; fsync parent after journal removal |
+| Recovery post-commit | purge trash, remove journal | fsync parent after the unlink |
+
+Every barrier is batched per step and deduplicated (a directory that is the
+parent of many payload files is flushed once), so the cost is proportional to
+the number of distinct changed nodes, not files.
+
+### 9.3 Ordering invariants
+
+1. **Journal durable before the first mutation.** No payload or DB entry is
+   changed before the activated journal survives a power cut.
+2. **Payload and DB durable before the sentinel.** The sentinel is the commit
+   decision. If it survived while the DB switch did not, recovery would purge
+   the trash and keep an inconsistent DB.
+3. **Uncertain marker durable before the sentinel is published.** If the
+   marker cannot be persisted, `.committed` is never created and the live
+   journal remains for rollback.
+4. **Newly created paths recorded before they are installed.** `created`
+   entries appended during payload installation are flushed before the
+   corresponding live renames.
+
+### 9.4 Failure semantics
+
+- A failed barrier **before** the sentinel stops the transaction and leaves
+  the journal/staging for `spm recover` (which rolls back to the complete old
+  state). It never continues to the next step.
+- Before `.committed` is published, `spm` creates and fsyncs
+  `.commit-uncertain`. If that marker cannot be made durable the sentinel is
+  not published and the live journal is left for recovery to roll back.
+- A failed **sentinel** barrier means the commit decision is unknown: when
+  possible `.committed` is reverted to `.journal` and the trash/staging are
+  retained, so recovery rolls back instead of purging. If the revert itself
+  fails, `.commit-uncertain` is already durable; recovery retries the
+  sentinel barrier and only then keeps the complete new state (never a half
+  state), or retains the staging for a later retry. Because payload and DB
+  were made durable *before* the sentinel, keeping the new state is safe.
+  On a confirmed sentinel barrier the marker is removed before cleanup; a
+  crash before that removal only causes recovery to recheck the barrier.
+- A failed barrier **after** the sentinel (cleanup) never rolls back a
+  committed install/removal. The committed state is kept, the command exits
+  non-zero with a message that says the transaction is committed but cleanup
+  is pending, and a retained `.committed` staging tree is finished
+  idempotently by `spm recover`.
+- A failed automatic rollback during recovery leaves the journal guarded and
+  preserved; the current command aborts instead of starting a new transaction
+  on top of an unknown state (`spm recover` reports it).
+- A rollback that completed but whose journal retirement was lost to a power
+  cut carries a durable `.rollback-done` marker: recovery finishes the
+  retirement instead of replaying `created`/backup entries. A live `.journal`
+  with `.rollback-done` is honored before `.rollback-incomplete`, so a crash
+  after a failed commit's guarded rollback finished but before retirement
+  cleans up instead of requiring manual recovery. The guard still blocks a
+  live journal without `.rollback-done` and any unknown/incomplete rollback.
+- Rollback replay after an interrupted automatic recovery is conflict-aware:
+  a created regular file is removed only while its SHA-256 still matches the
+  package payload recorded in `.META/sha256`; a backup restore is idempotent
+  only when the live path matches the backup's content and mode/uid/gid,
+  and preserves any path modified away from both the backup and the new
+  payload. A replacement symlink is restored only while the live link target
+  still matches the staged payload symlink; a created symlink is removed only
+  while its target still matches the staged payload symlink too. A newer or
+  externally replaced symlink is preserved instead of overwritten. Removal
+  journals do not carry `.META/sha256` (package metadata is snapshotted under
+  `.journal/installed_pkg`); for a removal journal, an existing live path
+  that differs from its backup in content or metadata is likewise preserved
+  instead of overwritten. Legacy/fixture install journals without
+  `.META/sha256` retain the unconditional restore behavior. A preserved
+  conflict is treated as an incomplete rollback: `.rollback-done` is not
+  written and the journal and backups stay retained for manual recovery.
+  Backups and DB snapshots stay retained until journal retirement. A power
+  cut after rollback state is durable but before `.rollback-done` is durable
+  can still replay the idempotent backup/DB restore steps; per-entry rollback
+  progress journaling is not implemented.
+- A rollback whose restore or barrier fails, or that preserves a conflicting
+  path instead of restoring it, is marked `.rollback-incomplete`: the journal,
+  backups and staging are preserved for manual recovery, and later mutating
+  commands refuse to proceed.
+- Automatic recovery resolves and executes the host helper before calling
+  `do_rollback`. Without a runnable helper it leaves the journal unguarded
+  and retryable instead of mutating live paths and only then failing the
+  final barrier.
+
+### 9.5 What this does and does not guarantee
+
+Supported assumption: the filesystem honors `fsync` for files **and**
+directories, and the storage stack does not lie about cache flushes.
+
+- `fsync` does **not** make the multi-file DB switch atomic. The package
+  record, `providers`, `world` and `rdeps` remain separate renames; the
+  journal plus recovery reconciles them. `fsync` only ensures the decision
+  and the data being reconciled are not lost.
+- On filesystems where directory `fsync` is a no-op (`tmpfs`) or unsupported
+  (some `overlayfs` configurations return `EINVAL`), the helper either
+  succeeds without durability or fails. `spm` fails closed on an error, but a
+  no-op filesystem means the ordering tests prove *order*, not power-loss
+  durability. Real power-loss testing (QEMU with a log-writes device) is out
+  of scope for the transaction unit tests.
+- User configuration files, runtime state and cross-device moves (e.g. a
+  separate `/boot` partition) have their own rules; a cross-device move is
+  copy+unlink, not an atomic rename.
+- Self-upgrade and forced removal of the `spm` package are covered for the
+  transaction itself by the private host-side pinned helper copy outside
+  `TARGET_ROOT`, which survives removal of the installed helper until the
+  final staging-parent barrier finishes. If the package that provides `spm` is removed, running
+  recovery afterward still requires an `spm` copy from outside the target
+  root **and** a resolvable host `spm-fsync` helper for the new process's
+  barriers (for example, place `spm-fsync` next to the external `spm` script,
+  or set the non-root `SPM_FSYNC_HELPER`/`SPM_FSYNC` override). A new process
+  does not reuse the removed transaction's pinned helper; without a
+  resolvable helper, recovery fails closed before completing its barriers.
+  The commit marker is written before cleanup, so recovery can finish once
+  both are available.

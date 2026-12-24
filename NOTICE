@@ -22,11 +22,13 @@ into these distributed binaries:
   packages/disk-tools/x/usr/sbin/mke2fs
   packages/disk-tools/x/usr/sbin/sgdisk
   packages/limine-static/x/usr/bin/limine
+  packages/spm/x/usr/libexec/spm-fsync
 
 The published prebuilt binaries were linked against glibc 2.43 from
 Ubuntu 2.43-2ubuntu2.9. Source-built variants may link the build
-host's glibc: BusyBox 1.36.1, limine and any host rebuild of ninit
-then embed that build host's glibc. For ninit, the exact prebuilt or
+host's glibc: BusyBox 1.36.1, limine, spm-fsync (built statically by
+packages/spm/build.sh) and any host rebuild of ninit then embed that
+build host's glibc. For ninit, the exact prebuilt or
 host-rebuild variant, payload SHA-256, glibc version, distro, source
 package/version and source URL are recorded in
 packages/ninit/.META/glibc-provenance (and installed as
