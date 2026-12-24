@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Iky969
+ *
  * spm-fsync -- durability barrier helper for S.A.N.E spm (issue 107)
  *
  * Usage: spm-fsync PATH...
