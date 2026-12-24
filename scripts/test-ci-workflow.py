@@ -805,6 +805,23 @@ def test_actions_are_pinned_and_consistent() -> str | None:
     return None
 
 
+def test_license_audit_workflow_triggers() -> str | None:
+    workflow = (WORKFLOW_DIR / "license-audit.yml").read_text()
+    if not re.search(r"^  pull_request:", workflow, re.M):
+        return "license-audit.yml lacks a pull_request trigger for PR-only branches"
+    if not re.search(r"^  workflow_dispatch:", workflow, re.M):
+        return "license-audit.yml lacks workflow_dispatch"
+    if not re.search(r"^  issue_comment:", workflow, re.M):
+        return "license-audit.yml lacks issue_comment"
+    if "github.event_name == 'pull_request'" not in workflow:
+        return "license-audit.yml job condition does not allow pull_request events"
+    if "github.event.pull_request.number" not in workflow:
+        return "license-audit.yml does not map pull_request.number into INPUT_PR_NUMBER"
+    if "github.event.pull_request.head.repo.full_name == github.repository" not in workflow:
+        return "license-audit.yml does not skip fork pull requests (LLM secrets unavailable)"
+    return None
+
+
 def test_workflows_use_least_privilege_permissions() -> str | None:
     for workflow in workflow_files():
         header = workflow.read_text().partition("\njobs:\n")[0]
@@ -896,6 +913,7 @@ def main() -> int:
         ("community and dependabot files exist", test_community_files),
         ("static analysis and UBSan gates are configured", test_static_analysis_gates),
         ("workflow actions are SHA-pinned and pinned consistently", test_actions_are_pinned_and_consistent),
+        ("license-audit workflow is triggerable from PRs, manual dispatch and owner comments", test_license_audit_workflow_triggers),
         ("workflows declare least-privilege top-level permissions", test_workflows_use_least_privilege_permissions),
         ("make command parsing skips options and assignments", test_make_command_parsing),
         ("workflow commands reference existing make targets and scripts", test_workflow_commands_reference_existing_make_targets_and_scripts),

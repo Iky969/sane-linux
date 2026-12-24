@@ -1,6 +1,8 @@
 name: License Audit
 
 on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -19,8 +21,12 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    # Only runs on manual trigger OR when repo OWNER comments '/license-audit' on a PR
+    # Runs on same-repository pull requests, manual dispatch, or when the repo
+    # OWNER comments '/license-audit' on a PR. Fork PRs are skipped because
+    # repository LLM secrets are not available to them.
     if: >
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' &&
        github.event.issue.pull_request &&
@@ -39,6 +45,6 @@ jobs:
           LLM_URL_API: ${{ secrets.LLM_URL_API }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: python3 scripts/license_review.py
