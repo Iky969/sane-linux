@@ -3,12 +3,14 @@
     "path": "packages/ninit/x/sbin/init",
     "component": "ninit",
     "license": "MIT (first-party) + LGPL-2.1 (embedded static glibc)",
-    "source_ref": "ninit.c and scripts/ in this repository; embedded glibc source/relink offer in SOURCE-OFFER.md",
+    "source_ref": "ninit.c and scripts/ in this repository; prebuilt and host-rebuilt glibc provenance in packages/ninit/.META/glibc-provenance; embedded glibc source/relink offer in SOURCE-OFFER.md",
     "first_party": true,
+    "glibc_provenance": "packages/ninit/.META/glibc-provenance",
+    "prebuilt_sha256": "dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838",
     "static_glibc": {
       "package": "GNU C Library (glibc)",
       "version": "2.43-2ubuntu2.9",
-      "source_ref": "https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9; see SOURCE-OFFER.md#complete-corresponding-glibc-source",
+      "source_ref": "prebuilt: https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9; host-rebuilt: exact glibc version/source in packages/ninit/.META/glibc-provenance; see SOURCE-OFFER.md#complete-corresponding-glibc-source",
       "relink_ref": "SOURCE-OFFER.md#relink-kit-offer",
       "copyright_refs": [
         "licenses/LGPL-2.1.txt",

@@ -23,11 +23,17 @@ into these distributed binaries:
   packages/disk-tools/x/usr/sbin/sgdisk
   packages/limine-static/x/usr/bin/limine
 
-The prebuilt binaries above were linked against glibc 2.43 from
+The published prebuilt binaries were linked against glibc 2.43 from
 Ubuntu 2.43-2ubuntu2.9. Source-built variants may link the build
-host's glibc; the written offer covers the exact matching build-host
-glibc source on request. Full version identification, upstream source
-URLs, SHA-256 digests and the object-file/relink kit details are in
+host's glibc: BusyBox 1.36.1, limine and any host rebuild of ninit
+then embed that build host's glibc. For ninit, the exact prebuilt or
+host-rebuild variant, payload SHA-256, glibc version, distro, source
+package/version and source URL are recorded in
+packages/ninit/.META/glibc-provenance (and installed as
+/usr/share/doc/sane-linux/ninit-glibc-provenance.txt). The written
+offer covers the exact matching build-host glibc source on request.
+Full version identification, upstream source URLs, SHA-256 digests
+and the object-file/relink kit details are in
 THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md.
 
 glibc is licensed under the GNU Lesser General Public License,
@@ -42,8 +48,13 @@ after the last distribution of each covered binary.
 Requests: ryuzarza@gmail.com, subject "S.A.N.E glibc relink kit".
 
 Redistributors must keep LICENSE, NOTICE, THIRD_PARTY_LICENSES.md,
-SOURCE-OFFER.md and the licenses/ directory with the image and
-rootfs. Binary BusyBox is distributed together with its complete
+SOURCE-OFFER.md and the licenses/ directory with every image, rootfs
+and package archive. Every SPM package archive built by
+scripts/build-package.sh bundles these materials under .META/legal/,
+so recipients of standalone packages (including ninit) receive the
+license texts and written offer with the archive; the ninit package
+payload also installs them under /usr/share/doc/sane-linux/.
+Binary BusyBox is distributed together with its complete
 corresponding source in the `v1.2.1-source` GitHub Release assets; the
 Linux kernel binary is accompanied by its source through the written
 offer in SOURCE-OFFER.md; the GPL-3.0 `mkfs.fat` binary is accompanied

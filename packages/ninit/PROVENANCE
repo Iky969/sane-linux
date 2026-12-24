@@ -26,3 +26,19 @@ implement `_FORTIFY_SOURCE` fully; do not weaken it. A host rebuild embeds the
 build host's glibc, and the written offer covers the exact matching
 build-host glibc source and relink materials on request (include the image or
 release tag and binary SHA-256).
+
+The recipe records the exact payload provenance in
+`packages/ninit/.META/glibc-provenance` and ships it as
+`/usr/share/doc/sane-linux/ninit-glibc-provenance.txt`:
+
+- `variant=prebuilt` with the digest/version/source above when the payload is
+  the published prebuilt binary.
+- `variant=host-rebuild` with the actual `glibc_version`, `glibc_distro`,
+  `glibc_source_package`, `glibc_source_version`, `glibc_source` URL (or the
+  written-offer anchor), compiler string, and payload `sha256` when built from
+  `ninit.c` with the host toolchain.
+
+`scripts/check-license-artifacts.py` validates this sidecar and its hash
+against the payload, so a host rebuild cannot pass with stale prebuilt
+metadata. Every ninit package archive also carries the repository license
+documents under `.META/legal/`.

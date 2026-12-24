@@ -2,6 +2,7 @@
 """Regression checks for the CI build gate, workflow hygiene and cgroup snapshots."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -273,6 +274,7 @@ def test_license_compliance_artifacts() -> str | None:
         "licenses/glibc-2.43-COPYRIGHT.txt",
         "licenses/README.md",
         "licenses/allowlist.json",
+        "packages/ninit/.META/glibc-provenance",
     )
     for rel in required_files:
         if not (ROOT / rel).is_file():
@@ -433,6 +435,220 @@ def test_license_compliance_artifacts() -> str | None:
         if accepted.returncode != 0:
             return ("license checker rejected a valid static-glibc fixture\n"
                     + accepted.stdout + accepted.stderr)
+    return None
+
+
+def test_ninit_glibc_provenance_validation() -> str | None:
+    """Prebuilt and host-rebuilt ninit provenance must stay distinct and validated."""
+    sidecar_rel = "packages/ninit/.META/glibc-provenance"
+    sidecar_text = (ROOT / sidecar_rel).read_text()
+    fields = {}
+    for line in sidecar_text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key] = value
+    entries = json.loads((ROOT / "licenses/allowlist.json").read_text())
+    ninit_entries = [
+        entry for entry in entries
+        if entry.get("path") == "packages/ninit/x/sbin/init"
+    ]
+    if not ninit_entries:
+        return "licenses/allowlist.json has no ninit entry"
+    ninit_entry = ninit_entries[0]
+    if fields.get("variant") != "prebuilt":
+        return "committed ninit glibc provenance is not variant=prebuilt"
+    if fields.get("sha256") != ninit_entry.get("prebuilt_sha256"):
+        return "ninit sidecar sha256 does not match allowlist prebuilt_sha256"
+    if fields.get("glibc_version") != ninit_entry["static_glibc"]["version"]:
+        return "ninit sidecar glibc_version does not match allowlist static_glibc.version"
+    init_bin = ROOT / "packages/ninit/x/sbin/init"
+    if init_bin.is_file():
+        actual = hashlib.sha256(init_bin.read_bytes()).hexdigest()
+        if fields.get("sha256") != actual:
+            return "ninit sidecar sha256 does not match packages/ninit/x/sbin/init"
+    for rel in ("NOTICE", "THIRD_PARTY_LICENSES.md", "SOURCE-OFFER.md"):
+        if "glibc-provenance" not in (ROOT / rel).read_text():
+            return f"{rel} does not document the ninit glibc-provenance sidecar"
+    if 'id="build-host-glibc-source"' not in (ROOT / "SOURCE-OFFER.md").read_text():
+        return "SOURCE-OFFER.md is missing the build-host-glibc-source anchor"
+
+    with tempfile.TemporaryDirectory(prefix="sane-ninit-provenance-") as tmp_name:
+        tmp = Path(tmp_name)
+        (tmp / "licenses").mkdir()
+        artifact = b"\x7fELF\x00\x00GLIBC_PRIVATE\x00GLIBC_TUNABLES\x00"
+        artifact_digest = hashlib.sha256(artifact).hexdigest()
+        fixture_docs = {
+            "LICENSE": "MIT\n",
+            "NOTICE": "LGPL-2.1 2.43-2ubuntu2.9 packages/demo/x/bin/demo\n"
+                       "build-host glibc glibc-provenance\n",
+            "THIRD_PARTY_LICENSES.md": "LGPL-2.1 2.43-2ubuntu2.9 "
+                                         "packages/demo/x/bin/demo\nbuild-host glibc glibc-provenance\n",
+            "SOURCE-OFFER.md": "LGPL-2.1 2.43-2ubuntu2.9 packages/demo/x/bin/demo\n"
+                                "relink three years ryuzarza@gmail.com\n"
+                                "build-host glibc glibc-provenance\n"
+                                '<a id="build-host-glibc-source"></a>\n',
+            "licenses/LGPL-2.1.txt": "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1\n",
+            "licenses/glibc-LICENSES.txt": "GNU C Library\n",
+            "licenses/glibc-2.43-COPYRIGHT.txt": "GNU C Library\n",
+        }
+        for rel, content in fixture_docs.items():
+            (tmp / rel).write_text(content)
+        artifact_path = tmp / "packages/demo/x/bin/demo"
+        artifact_path.parent.mkdir(parents=True)
+        sidecar_path = tmp / "packages/demo/.META/glibc-provenance"
+        sidecar_path.parent.mkdir(parents=True)
+
+        def output(proc) -> str:
+            return proc.stdout + proc.stderr
+
+        def run_case(sidecar: str, prebuilt_sha: str, payload: bytes = artifact):
+            artifact_path.write_bytes(payload)
+            sidecar_path.write_text(sidecar)
+            allow_entry = {
+                "path": "packages/demo/x/bin/demo",
+                "license": "MIT + LGPL-2.1 (embedded static glibc)",
+                "source_ref": "fixture",
+                "glibc_provenance": "packages/demo/.META/glibc-provenance",
+                "prebuilt_sha256": prebuilt_sha,
+                "static_glibc": {
+                    "package": "GNU C Library (glibc)",
+                    "version": "2.43-2ubuntu2.9",
+                    "source_ref": "fixture",
+                    "relink_ref": "SOURCE-OFFER.md#relink-kit-offer",
+                    "copyright_refs": ["licenses/LGPL-2.1.txt"],
+                },
+            }
+            (tmp / "licenses/allowlist.json").write_text(json.dumps([allow_entry]))
+            return subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts/check-license-artifacts.py"),
+                    "--repo-root", str(tmp), "--root", "packages",
+                    "--allowlist", "licenses/allowlist.json",
+                ],
+                text=True,
+                capture_output=True,
+            )
+
+        def sidecar(variant: str, sha: str, version: str = "2.43-2ubuntu2.9",
+                    distro: str = "ubuntu-26.04",
+                    source_version: str = "2.43-2ubuntu2.9",
+                    source: str = "https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9",
+                    compiler: str = "gcc fixture") -> str:
+            return (
+                f"variant={variant}\n"
+                "binary_path=packages/demo/x/bin/demo\n"
+                f"sha256={sha}\n"
+                f"glibc_version={version}\n"
+                f"glibc_distro={distro}\n"
+                "glibc_source_package=glibc\n"
+                f"glibc_source_version={source_version}\n"
+                f"glibc_source={source}\n"
+                f"compiler={compiler}\n"
+            )
+
+        valid_prebuilt = run_case(sidecar("prebuilt", artifact_digest), artifact_digest)
+        if valid_prebuilt.returncode != 0:
+            return ("checker rejected a valid prebuilt ninit provenance fixture\n"
+                    + valid_prebuilt.stdout + valid_prebuilt.stderr)
+        bad_prebuilt_sha = run_case(sidecar("prebuilt", "0" * 64), artifact_digest)
+        if bad_prebuilt_sha.returncode == 0 or \
+                "prebuilt glibc provenance sha256" not in output(bad_prebuilt_sha):
+            return "checker accepted prebuilt provenance with a mismatched sha256"
+        bad_prebuilt_version = run_case(
+            sidecar("prebuilt", artifact_digest, version="9.9-fixture"), artifact_digest)
+        if bad_prebuilt_version.returncode == 0 or \
+                "prebuilt glibc provenance version" not in output(bad_prebuilt_version):
+            return "checker accepted prebuilt provenance with a mismatched glibc version"
+        bad_prebuilt_source = run_case(
+            sidecar("prebuilt", artifact_digest, source="ftp://invalid.example/glibc"),
+            artifact_digest)
+        if bad_prebuilt_source.returncode == 0:
+            return "checker accepted prebuilt provenance with a non-http(s) source URL"
+
+        host_source = "https://sources.debian.org/src/glibc/2.41-12+deb13u4/"
+        valid_host = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="debian-13", source_version="2.41-12+deb13u4",
+                     source=host_source),
+            "f" * 64)
+        if valid_host.returncode != 0:
+            return ("checker rejected a valid host-rebuild ninit provenance fixture\n"
+                    + valid_host.stdout + valid_host.stderr)
+        reused_prebuilt = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="debian-13", source_version="2.41-12+deb13u4",
+                     source=host_source),
+            artifact_digest)
+        if reused_prebuilt.returncode == 0 or \
+                "reuses the prebuilt sha256" not in output(reused_prebuilt):
+            return "checker accepted host-rebuild provenance reusing the prebuilt sha256"
+        stale_payload = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="debian-13", source_version="2.41-12+deb13u4",
+                     source=host_source),
+            "f" * 64, payload=artifact + b"tampered")
+        if stale_payload.returncode == 0 or \
+                "glibc provenance sha256 mismatch" not in output(stale_payload):
+            return "checker accepted a host-rebuild sidecar whose sha256 does not match the payload"
+        bad_host_source = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="debian-13", source_version="2.41-12+deb13u4",
+                     source="https://sources.debian.org/src/glibc/other/"),
+            "f" * 64)
+        if bad_host_source.returncode == 0 or \
+                "does not name glibc_source_version" not in output(bad_host_source):
+            return "checker accepted a host-rebuild source URL without the glibc_source_version"
+        anchor_ok = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="unknown", source_version="2.41-12+deb13u4",
+                     source="SOURCE-OFFER.md#build-host-glibc-source"),
+            "f" * 64)
+        if anchor_ok.returncode != 0:
+            return ("checker rejected a host-rebuild provenance anchor present in SOURCE-OFFER.md\n"
+                    + anchor_ok.stdout + anchor_ok.stderr)
+        anchor_missing = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="unknown", source_version="2.41-12+deb13u4",
+                     source="SOURCE-OFFER.md#missing-anchor"),
+            "f" * 64)
+        if anchor_missing.returncode == 0 or \
+                "missing from SOURCE-OFFER.md" not in output(anchor_missing):
+            return "checker accepted a host-rebuild provenance anchor missing from SOURCE-OFFER.md"
+        bad_variant = run_case(sidecar("bogus", artifact_digest), "f" * 64)
+        if bad_variant.returncode == 0 or \
+                "invalid glibc provenance variant" not in output(bad_variant):
+            return "checker accepted an invalid glibc provenance variant"
+    return None
+
+
+def test_installer_license_preflight_order() -> str | None:
+    script = (ROOT / "scripts/sane-install.sh").read_text()
+    lines = script.splitlines()
+
+    def first_line(needle: str) -> int | None:
+        for number, line in enumerate(lines, 1):
+            if needle in line:
+                return number
+        return None
+
+    notice_resolution = first_line('NOTICE_BASE=""')
+    notice_die = first_line('die "license notices not found')
+    partition = first_line("# Step 1: Partitioning")
+    copy = first_line('"$TARGET_ROOT/usr/share/doc/sane-linux/$notice_file"')
+    if None in (notice_resolution, notice_die, partition, copy):
+        return "sane-install.sh is missing license preflight/partition/copy landmarks"
+    if not (notice_resolution < notice_die < partition):
+        return (f"sane-install.sh must resolve and validate NOTICE_BASE before "
+                f"partitioning (notice={notice_resolution}, die={notice_die}, "
+                f"partition={partition})")
+    if not (partition < copy):
+        return "sane-install.sh should keep the notice copy after partitioning"
+    late = [
+        (number, line.strip()) for number, line in enumerate(lines, 1)
+        if "NOTICE_BASE=" in line and number > partition
+    ]
+    if late:
+        return f"sane-install.sh resolves NOTICE_BASE after partitioning: {late[0]}"
     return None
 
 
@@ -673,6 +889,8 @@ def main() -> int:
         ("installer boot check uses KVM host CPU or TCG -cpu max", test_installer_boot_uses_cpu_compatible_qemu_args),
         ("third-party license notice covers bundled components", test_third_party_licenses),
         ("license compliance artifacts cover static glibc and fail closed", test_license_compliance_artifacts),
+        ("ninit glibc provenance keeps prebuilt and host-rebuild validated and distinct", test_ninit_glibc_provenance_validation),
+        ("installer license notice preflight runs before partitioning", test_installer_license_preflight_order),
         ("security policy covers all components and freezes SPM signing", test_security_scope_and_signing_freeze),
         ("documentation index and IPC list are current", test_docs_sync),
         ("community and dependabot files exist", test_community_files),

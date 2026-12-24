@@ -405,6 +405,30 @@ if [ -z "$PREFLIGHT_LIMINE_SHARE" ]; then
 fi
 [ -n "$PREFLIGHT_LIMINE_SHARE" ] || die "Preflight: Mandatory Limine payloads (limine-bios.sys and BOOTX64.EFI) not found"
 
+# Preflight Check 6: License notice materials for the installed system. Resolve
+# and validate NOTICE_BASE here, before partitioning or formatting the target:
+# missing notices must reject the installation before any destructive step.
+# The copy into TARGET_ROOT remains in Step 4 below.
+NOTICE_BASE=""
+for notice_candidate in \
+    "$REPO_ROOT" \
+    "$SCRIPT_DIR/.." \
+    /usr/share/doc/sane-linux \
+    /usr/share/sane-install; do
+    if [ -f "$notice_candidate/LICENSE" ] && \
+       [ -f "$notice_candidate/NOTICE" ] && \
+       [ -f "$notice_candidate/THIRD_PARTY_LICENSES.md" ] && \
+       [ -f "$notice_candidate/SOURCE-OFFER.md" ] && \
+       [ -d "$notice_candidate/licenses" ] && \
+       [ -f "$notice_candidate/licenses/LGPL-2.1.txt" ] && \
+       [ -f "$notice_candidate/licenses/glibc-LICENSES.txt" ] && \
+       [ -f "$notice_candidate/licenses/glibc-2.43-COPYRIGHT.txt" ]; then
+        NOTICE_BASE=$notice_candidate
+        break
+    fi
+done
+[ -n "$NOTICE_BASE" ] || die "license notices not found (need LICENSE, NOTICE, THIRD_PARTY_LICENSES.md, SOURCE-OFFER.md, licenses/LGPL-2.1.txt, licenses/glibc-LICENSES.txt and licenses/glibc-2.43-COPYRIGHT.txt in one of: $REPO_ROOT $SCRIPT_DIR/.. /usr/share/doc/sane-linux /usr/share/sane-install)"
+
 is_mounted() {
     _mnt="$1"
     [ -n "$_mnt" ] || return 1
@@ -709,29 +733,10 @@ RELIABILITY_BIN=$(find_tool sane-reliability "$SCRIPT_DIR/sane-reliability" \
 mkdir -p "$TARGET_ROOT/usr/bin"
 install -m 0755 "$RELIABILITY_BIN" "$TARGET_ROOT/usr/bin/sane-reliability"
 
-# Install license notices from a source checkout, an installed copy, or a live
-# image. The installed-path case matters when this script runs from
-# /usr/share/sane-install rather than from a git checkout. Fail closed: an
-# installed system without the MIT license, NOTICE, source/relink offer, or
-# LGPL-2.1/glibc texts must not be produced silently.
-NOTICE_BASE=""
-for notice_candidate in \
-    "$REPO_ROOT" \
-    "$SCRIPT_DIR/.." \
-    /usr/share/doc/sane-linux \
-    /usr/share/sane-install; do
-    if [ -f "$notice_candidate/LICENSE" ] && \
-       [ -f "$notice_candidate/NOTICE" ] && \
-       [ -f "$notice_candidate/THIRD_PARTY_LICENSES.md" ] && \
-       [ -f "$notice_candidate/SOURCE-OFFER.md" ] && \
-       [ -d "$notice_candidate/licenses" ] && \
-       [ -f "$notice_candidate/licenses/LGPL-2.1.txt" ] && \
-       [ -f "$notice_candidate/licenses/glibc-LICENSES.txt" ] && \
-       [ -f "$notice_candidate/licenses/glibc-2.43-COPYRIGHT.txt" ]; then
-        NOTICE_BASE=$notice_candidate
-        break
-    fi
-done
+# Install license notices from the source checkout, installed copy, or live
+# image selected and validated during preflight (Preflight Check 6).
+# Fail closed: an installed system without the MIT license, NOTICE,
+# source/relink offer, or LGPL-2.1/glibc texts must not be produced silently.
 [ -n "$NOTICE_BASE" ] || die "license notices not found (need LICENSE, NOTICE, THIRD_PARTY_LICENSES.md, SOURCE-OFFER.md, licenses/LGPL-2.1.txt, licenses/glibc-LICENSES.txt and licenses/glibc-2.43-COPYRIGHT.txt in one of: $REPO_ROOT $SCRIPT_DIR/.. /usr/share/doc/sane-linux /usr/share/sane-install)"
 mkdir -p "$TARGET_ROOT/usr/share/doc/sane-linux/licenses"
 for notice_file in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do

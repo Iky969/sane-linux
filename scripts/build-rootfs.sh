@@ -403,13 +403,16 @@ verify_ca_bundle() {
 
 install_networking() {
 	log "installing networking, Wi-Fi and TLS packages (ca-certificates, curl, wpa-supplicant)"
-	# ca-certificates
+	# ca-certificates: verify the source bundle before copying it into the
+	# rootfs so a checksum mismatch never leaves rejected bytes behind.
 	if [ -f "$REPO_ROOT/packages/ca-certificates/x/etc/ssl/certs/ca-certificates.crt" ]; then
+		verify_ca_bundle "$REPO_ROOT/packages/ca-certificates/x/etc/ssl/certs/ca-certificates.crt"
 		mkdir -p "$ROOTFS/etc/ssl/certs"
 		cp -a "$REPO_ROOT/packages/ca-certificates/x/etc/ssl/certs/ca-certificates.crt" "$ROOTFS/etc/ssl/certs/"
 		verify_ca_bundle "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
 		ln -sf certs/ca-certificates.crt "$ROOTFS/etc/ssl/cert.pem"
 	elif [ -f "/etc/ssl/certs/ca-certificates.crt" ]; then
+		verify_ca_bundle "/etc/ssl/certs/ca-certificates.crt"
 		mkdir -p "$ROOTFS/etc/ssl/certs"
 		cp -a "/etc/ssl/certs/ca-certificates.crt" "$ROOTFS/etc/ssl/certs/"
 		verify_ca_bundle "$ROOTFS/etc/ssl/certs/ca-certificates.crt"

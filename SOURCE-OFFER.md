@@ -27,7 +27,7 @@ additional notices in `licenses/glibc-LICENSES.txt`); the LGPL-2.1 text is
 | Binary containing embedded static glibc | SHA-256 | Recorded toolchain / glibc source |
 |---|---|---|
 | `packages/busybox/x/bin/busybox` | `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7` | GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
-| `packages/ninit/x/sbin/init` | `dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838` | GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
+| `packages/ninit/x/sbin/init` | `dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838` (prebuilt; host-rebuild digest in `.META/glibc-provenance`) | prebuilt: GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9`. Host-rebuild: exact version, source package/version, source URL and compiler in `packages/ninit/.META/glibc-provenance` |
 | `packages/disk-tools/x/usr/sbin/mkfs.fat` | `3bded05c428857023571416308f0ecf0fce2f9d44f0e5b7ec3b371c1350f45a4` | GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/disk-tools/x/usr/sbin/mke2fs` | `7256c63115d8de8215924b81e6c7da445337954d5666d6c88c41288abdb6f6ed` | GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/disk-tools/x/usr/sbin/sgdisk` | `b7975ae54a2e0df97f9ca9e9310bf35618bb77e5535d968afe9072c76201ecb1` | GCC `Ubuntu 15.2.0-16ubuntu1`; glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
@@ -44,6 +44,19 @@ matching source package for glibc 2.43 (`2.43-2ubuntu2.9`), and S.A.N.E will
 provide the exact matching source and relink kit for any shipped binary on
 request.
 
+The SHA-256 shown for `packages/ninit/x/sbin/init` is the published prebuilt
+payload. Because `packages/ninit/build.sh` rebuilds `ninit.c` with the build
+host toolchain when `ninit.c` is present, a host-rebuilt `ninit` has a
+different digest and links the build host's glibc. Each built or distributed
+ninit payload is accompanied by `packages/ninit/.META/glibc-provenance` (also
+shipped as `/usr/share/doc/sane-linux/ninit-glibc-provenance.txt` in the ninit
+package), which records `variant` (`prebuilt` or `host-rebuild`), the payload
+`sha256`, `glibc_version`, `glibc_distro`, `glibc_source_package`,
+`glibc_source_version`, `glibc_source`, and `compiler`. The checker enforces
+this metadata, and this written offer covers the exact matching build-host
+glibc source and relink kit recorded in that sidecar as well.
+
+<a id="build-host-glibc-source"></a>
 ### Complete corresponding glibc source
 
 The complete corresponding source for Ubuntu glibc `2.43-2ubuntu2.9`
@@ -224,6 +237,16 @@ complete corresponding source package is available from the Ubuntu archive
 and under this written offer; the packaging and Mozilla/certificate notices
 are bundled in `licenses/ca-certificates-copyright.txt`,
 `licenses/MPL-2.0.txt`, and `licenses/GPL-2.0.txt`.
+
+## Distribution in package archives
+
+Every SPM package archive built by `scripts/build-package.sh` bundles
+`LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES.md`, this `SOURCE-OFFER.md`, and the
+complete `licenses/` directory under `.META/legal/`. This applies to standalone
+packages as well as base packages, so a recipient of an individual `.spm.tar.xz`
+package receives the license texts and this written offer without needing the
+full image. The ninit package payload additionally installs those documents and
+its `ninit-glibc-provenance.txt` sidecar under `/usr/share/doc/sane-linux/`.
 
 ## Contact
 

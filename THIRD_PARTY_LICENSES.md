@@ -2,11 +2,12 @@
 
 S.A.N.E Linux ships binaries produced by upstream projects. The project's own
 source is MIT-licensed ([LICENSE](LICENSE)); the components below keep their
-upstream licenses. This notice accompanies distributed rootfs, initramfs and
-raw disk images. Full upstream license texts are bundled under
-[`licenses/`](licenses/), the written source and relink offer is in
-[`SOURCE-OFFER.md`](SOURCE-OFFER.md), and [`NOTICE`](NOTICE) is the short
-notice that must remain with every image and rootfs.
+upstream licenses. This notice accompanies distributed rootfs, initramfs, raw
+disk images, and SPM package archives (each archive bundles the license
+documents and offer under `.META/legal/`). Full upstream license texts are
+bundled under [`licenses/`](licenses/), the written source and relink offer is
+in [`SOURCE-OFFER.md`](SOURCE-OFFER.md), and [`NOTICE`](NOTICE) is the short
+notice that must remain with every image, rootfs, and package archive.
 
 ## GNU C Library (glibc) — statically linked (LGPL-2.1)
 
@@ -21,7 +22,7 @@ license.
 | Binary containing embedded static glibc | SHA-256 | Recorded toolchain | Recorded glibc source |
 |---|---|---|---|
 | `packages/busybox/x/bin/busybox` | `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
-| `packages/ninit/x/sbin/init` | `dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
+| `packages/ninit/x/sbin/init` | `dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838` (prebuilt; host-rebuild differs, see `.META/glibc-provenance`) | prebuilt: GCC `Ubuntu 15.2.0-16ubuntu1`; host-rebuild: recorded in sidecar | prebuilt: glibc 2.43, Ubuntu `2.43-2ubuntu2.9`; host-rebuild: exact version/source in `packages/ninit/.META/glibc-provenance` |
 | `packages/disk-tools/x/usr/sbin/mkfs.fat` | `3bded05c428857023571416308f0ecf0fce2f9d44f0e5b7ec3b371c1350f45a4` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/disk-tools/x/usr/sbin/mke2fs` | `7256c63115d8de8215924b81e6c7da445337954d5666d6c88c41288abdb6f6ed` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/disk-tools/x/usr/sbin/sgdisk` | `b7975ae54a2e0df97f9ca9e9310bf35618bb77e5535d968afe9072c76201ecb1` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
@@ -35,6 +36,28 @@ Source-built variants (the `BUSYBOX_MODE=source` BusyBox 1.36.1 build, or a
 host rebuild of `ninit` or `limine`) link the build host's glibc instead; the
 written offer covers the exact matching build-host glibc source as well. See
 [`SOURCE-OFFER.md`](SOURCE-OFFER.md) for version identification details.
+
+### ninit prebuilt and host-rebuild provenance
+
+`packages/ninit/.META/glibc-provenance` distinguishes the two distributed ninit
+variants and records the exact metadata file shipped alongside the artifact:
+
+- `variant=prebuilt` requires the published prebuilt payload SHA-256 and the
+  Ubuntu glibc `2.43-2ubuntu2.9` source package.
+- `variant=host-rebuild` is written by `packages/ninit/build.sh` when it
+  compiles `ninit.c` with the build host toolchain. It records the actual
+  payload SHA-256, `glibc_version`, `glibc_distro`, `glibc_source_package`,
+  `glibc_source_version`, `glibc_source` URL (or the written-offer anchor), and
+  compiler string. The same sidecar is installed as
+  `/usr/share/doc/sane-linux/ninit-glibc-provenance.txt` and bundled in every
+  package archive.
+
+`scripts/check-license-artifacts.py` validates the sidecar fields, checks that
+the variant matches the prebuilt digest, verifies the sidecar SHA-256 against
+the scanned artifact, and requires the written offer to cover the build-host
+glibc source for host-rebuilt payloads. The written offer therefore covers the
+exact matching build-host glibc source and relink kit for whichever ninit
+variant is distributed.
 
 Bundled glibc/LGPL texts and upstream provenance:
 
@@ -149,7 +172,10 @@ Notes:
   `BSD-2-Clause.txt`, `BSD-3-Clause.txt`) have been replaced by the actual
   upstream license notices of the shipped components; `licenses/README.md`
   records the provenance of every bundled text.
-- If you redistribute an image, include `LICENSE`, `NOTICE`,
-  `THIRD_PARTY_LICENSES.md`, `SOURCE-OFFER.md`, and the full `licenses/`
-  directory, and make the corresponding upstream source and relinking
-  materials available as required by each license above.
+- If you redistribute an image, rootfs, or standalone package, include
+  `LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES.md`, `SOURCE-OFFER.md`, and the
+  full `licenses/` directory, and make the corresponding upstream source and
+  relinking materials available as required by each license above. Package
+  archives built with `scripts/build-package.sh` include these documents under
+  `.META/legal/`; the ninit package also installs them under
+  `/usr/share/doc/sane-linux/`.

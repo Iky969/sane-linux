@@ -10,6 +10,7 @@ OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 # 20260816ubuntu0.26.04.2 (120 certificates). Both the prebuilt payload and a
 # host copy must match this digest before a package is produced.
 EXPECTED_SHA256="a9bdea6ecf3eea678a2a25ec45b6167abd5fe18c2caef26380186bceff2a5fdd"
+CA_BUNDLE_SOURCE="${CA_BUNDLE_SOURCE:-/etc/ssl/certs/ca-certificates.crt}"
 
 verify_bundle() {
     local bundle="$1" actual
@@ -41,22 +42,35 @@ if [ -f "$PKG_DIR/x/etc/ssl/certs/ca-certificates.crt" ] && [ "${REBUILD:-0}" !=
     exit 0
 fi
 
-# Clean and recreate staging payload
-rm -rf "$PKG_DIR/x"
-mkdir -p "$PKG_DIR/x/etc/ssl/certs"
+# Rebuild path: verify the source bundle before creating or replacing any
+# staging payload, then copy and verify a private staging tree outside x/.
+# A rejected bundle must never delete or overwrite the existing valid payload
+# (which rootfs and later non-REBUILD builds consume) and must never leave
+# rejected bytes in x/.
+verify_bundle "$CA_BUNDLE_SOURCE"
 
-if [ -f "/etc/ssl/certs/ca-certificates.crt" ]; then
-    cp -a /etc/ssl/certs/ca-certificates.crt "$PKG_DIR/x/etc/ssl/certs/ca-certificates.crt"
-    verify_bundle "$PKG_DIR/x/etc/ssl/certs/ca-certificates.crt"
-else
-    printf 'ERROR: /etc/ssl/certs/ca-certificates.crt not found\n' >&2
-    exit 1
-fi
+stage_dir="$(mktemp -d "$PKG_DIR/.x-stage.XXXXXX")"
+cleanup_stage() {
+    if [ -n "${stage_dir:-}" ] && [ -d "$stage_dir" ]; then
+        rm -rf -- "$stage_dir"
+    fi
+}
+trap cleanup_stage EXIT
+
+mkdir -p "$stage_dir/etc/ssl/certs"
+cp -a "$CA_BUNDLE_SOURCE" "$stage_dir/etc/ssl/certs/ca-certificates.crt"
+verify_bundle "$stage_dir/etc/ssl/certs/ca-certificates.crt"
 
 # Create relative symlink: cert.pem -> certs/ca-certificates.crt
-ln -sf certs/ca-certificates.crt "$PKG_DIR/x/etc/ssl/cert.pem"
+ln -sf certs/ca-certificates.crt "$stage_dir/etc/ssl/cert.pem"
 
-# Standardize permissions
-chmod -R u+rwX,go+rX "$PKG_DIR/x"
+# Standardize permissions on the verified replacement before publishing it.
+chmod -R u+rwX,go+rX "$stage_dir"
+
+# Replace the staging payload only after the replacement verified cleanly.
+rm -rf "$PKG_DIR/x"
+mv "$stage_dir" "$PKG_DIR/x"
+stage_dir=""
+trap - EXIT
 
 "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR"

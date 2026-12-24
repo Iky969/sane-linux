@@ -20,6 +20,12 @@ Stdlib only. The allowlist is a JSON list of entries:
 - Symlinks are skipped because applet symlinks are not independent payloads;
   a new regular ELF still fails unless it is registered here.
 - `first_party: true` marks entries whose source is this repository itself.
+- An entry whose payload may be rebuilt on the host (such as `ninit`) names a
+  `glibc_provenance` sidecar and the `prebuilt_sha256`. The checker validates
+  the sidecar's variant (`prebuilt` or `host-rebuild`), binary path, SHA-256,
+  glibc version, distro, source package/source version and source URL, keeps
+  prebuilt and host-rebuilt provenance distinct, and verifies the sidecar
+  digest matches the scanned artifact.
 - Any ELF containing glibc static-link markers (`GLIBC_PRIVATE` or
   `GLIBC_TUNABLES`) must match an entry with `static_glibc` metadata whose
   license names LGPL-2.1. The checker also enforces the bundled LGPL-2.1/glibc
@@ -52,6 +58,17 @@ GLIBC_TEXT_CHECKS = {
     "licenses/glibc-LICENSES.txt": ("GNU C Library",),
     "licenses/glibc-2.43-COPYRIGHT.txt": ("GNU C Library",),
 }
+PROVENANCE_FIELDS = (
+    "variant",
+    "binary_path",
+    "sha256",
+    "glibc_version",
+    "glibc_distro",
+    "glibc_source_package",
+    "glibc_source_version",
+    "glibc_source",
+    "compiler",
+)
 
 
 def sha256_of(path: Path) -> str:
@@ -163,6 +180,17 @@ def load_allowlist(path: Path) -> list[dict]:
         digest = entry.get("sha256")
         if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", digest):
             fail(f"allowlist entry {index} has an invalid sha256")
+        prebuilt_digest = entry.get("prebuilt_sha256")
+        if prebuilt_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", prebuilt_digest):
+            fail(f"allowlist entry {index} has an invalid prebuilt_sha256")
+        provenance = entry.get("glibc_provenance")
+        if provenance is not None:
+            if not isinstance(provenance, str) or not provenance.strip():
+                fail(f"allowlist entry {index} has an invalid glibc_provenance path")
+            if prebuilt_digest is None:
+                fail(f"allowlist entry {index} has glibc_provenance but no prebuilt_sha256")
+            if not entry.get("static_glibc"):
+                fail(f"allowlist entry {index} has glibc_provenance but no static_glibc metadata")
         meta = entry.get("static_glibc")
         if meta is not None:
             if not isinstance(meta, dict):
@@ -182,8 +210,94 @@ def load_allowlist(path: Path) -> list[dict]:
     return data
 
 
+def load_glibc_provenance(base: Path, entry: dict,
+                          failures: list[tuple[str, str]]) -> dict[str, str] | None:
+    """Validate a sidecar recording the exact glibc provenance of a payload."""
+    rel = entry["glibc_provenance"]
+    path = base / rel
+    if path.is_symlink():
+        failures.append((rel, "glibc provenance sidecar must be a regular file, not a symlink"))
+        return None
+    if not path.is_file():
+        failures.append((rel, "glibc provenance sidecar is missing"))
+        return None
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as exc:
+        failures.append((rel, f"cannot read glibc provenance sidecar: {exc}"))
+        return None
+
+    data: dict[str, str] = {}
+    for lineno, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        if "=" not in line:
+            failures.append((rel, f"malformed line {lineno} in glibc provenance sidecar"))
+            return None
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key not in PROVENANCE_FIELDS:
+            failures.append((rel, f"unknown field {key!r} in glibc provenance sidecar"))
+            return None
+        if key in data:
+            failures.append((rel, f"duplicate field {key!r} in glibc provenance sidecar"))
+            return None
+        if not value:
+            failures.append((rel, f"empty field {key!r} in glibc provenance sidecar"))
+            return None
+        data[key] = value
+
+    missing = [field for field in PROVENANCE_FIELDS if field not in data]
+    if missing:
+        failures.append((rel, "glibc provenance sidecar is missing fields: " + ", ".join(missing)))
+        return None
+
+    variant = data["variant"]
+    if variant not in ("prebuilt", "host-rebuild"):
+        failures.append((rel, f"invalid glibc provenance variant {variant!r}"))
+    if not re.fullmatch(r"[0-9a-f]{64}", data["sha256"]):
+        failures.append((rel, "glibc provenance sidecar has an invalid sha256"))
+    if data["binary_path"] != entry["path"]:
+        failures.append((rel, f"glibc provenance binary_path {data['binary_path']!r} "
+                              f"does not match allowlist path {entry['path']!r}"))
+
+    prebuilt_sha = entry["prebuilt_sha256"]
+    meta = entry["static_glibc"]
+    source = data["glibc_source"]
+    if variant == "prebuilt":
+        if data["sha256"] != prebuilt_sha:
+            failures.append((rel, "prebuilt glibc provenance sha256 does not match prebuilt_sha256"))
+        if data["glibc_version"] != meta["version"]:
+            failures.append((rel, "prebuilt glibc provenance version does not match "
+                                  f"allowlist static_glibc version {meta['version']}"))
+        if not source.startswith(("https://", "http://")):
+            failures.append((rel, "prebuilt glibc provenance source must be an http(s) URL"))
+    elif variant == "host-rebuild":
+        if data["sha256"] == prebuilt_sha:
+            failures.append((rel, "host-rebuild glibc provenance reuses the prebuilt sha256"))
+        if not (source.startswith(("https://", "http://", "SOURCE-OFFER.md#"))):
+            failures.append((rel, "host-rebuild glibc source must be a URL or SOURCE-OFFER.md anchor"))
+        if source.startswith("SOURCE-OFFER.md#"):
+            anchor = source.split("#", 1)[1]
+            if not anchor:
+                failures.append((rel, "host-rebuild glibc source anchor is empty"))
+            else:
+                offer_path = base / "SOURCE-OFFER.md"
+                offer_text = (offer_path.read_text(errors="replace")
+                               if offer_path.is_file() else "")
+                if not any(f'{kind}="{anchor}"' in offer_text
+                           for kind in ("id", "name")):
+                    failures.append((rel, f"host-rebuild glibc source anchor "
+                                          f"{anchor!r} is missing from SOURCE-OFFER.md"))
+        elif data["glibc_source_version"] not in source:
+            failures.append((rel, "host-rebuild glibc source URL does not name "
+                                  f"glibc_source_version {data['glibc_source_version']!r}"))
+    return data
+
+
 def check_compliance_docs(base: Path, entries: list[dict],
-                          failures: list[tuple[str, str]]) -> dict[str, str]:
+                          failures: list[tuple[str, str]]) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
     for rel in REQUIRED_COMPLIANCE_FILES:
         path = base / rel
         if not path.is_file():
@@ -222,8 +336,13 @@ def check_compliance_docs(base: Path, entries: list[dict],
         if "ryuzarza@gmail.com" not in offer:
             failures.append(("SOURCE-OFFER.md", "does not provide the request contact address"))
 
+    provenance: dict[str, dict[str, str]] = {}
     seen_versions: set[str] = set()
     for entry in entries:
+        if entry.get("glibc_provenance"):
+            data = load_glibc_provenance(base, entry, failures)
+            if data is not None:
+                provenance[entry["path"]] = data
         meta = entry.get("static_glibc")
         if not meta:
             continue
@@ -247,7 +366,18 @@ def check_compliance_docs(base: Path, entries: list[dict],
                 if entry["path"] not in text:
                     failures.append((entry["path"],
                                      f"static-glibc binary is not listed in {doc_rel}"))
-    return docs
+        if entry.get("glibc_provenance"):
+            prov = provenance.get(entry["path"])
+            if prov is not None and prov["variant"] == "host-rebuild":
+                offer = docs.get("SOURCE-OFFER.md", "").lower()
+                if "build-host glibc" not in offer and "build-host source" not in offer:
+                    failures.append((entry["path"],
+                                     "host-rebuild provenance lacks build-host glibc coverage in SOURCE-OFFER.md"))
+                for doc_rel, text in docs.items():
+                    if "glibc-provenance" not in text:
+                        failures.append((entry["path"],
+                                         f"host-rebuild sidecar is not documented in {doc_rel}"))
+    return docs, provenance
 
 
 def main() -> int:
@@ -267,7 +397,7 @@ def main() -> int:
 
     cache: dict[str, re.Pattern[str]] = {}
     failures: list[tuple[str, str]] = []
-    docs = check_compliance_docs(base, entries, failures)
+    docs, provenance = check_compliance_docs(base, entries, failures)
     checked = 0
     static_glibc_checked = 0
     scanned: set[str] = set()
@@ -325,18 +455,33 @@ def main() -> int:
                             f"static-glibc binary is not listed in {doc_rel}")
             for entry in matching:
                 expected = entry.get("sha256")
-                if not expected:
-                    continue
-                try:
-                    actual = sha256_of(elf)
-                except OSError as exc:
-                    add_failure(rel, f"cannot hash: {exc}")
-                    continue
-                if actual != expected:
-                    add_failure(
-                        rel,
-                        f"sha256 mismatch: expected {expected}, got {actual}. "
-                        "Update the allowlist and its source asset in the same PR.")
+                if expected:
+                    try:
+                        actual = sha256_of(elf)
+                    except OSError as exc:
+                        add_failure(rel, f"cannot hash: {exc}")
+                        continue
+                    if actual != expected:
+                        add_failure(
+                            rel,
+                            f"sha256 mismatch: expected {expected}, got {actual}. "
+                            "Update the allowlist and its source asset in the same PR.")
+                if entry.get("glibc_provenance"):
+                    prov = provenance.get(entry["path"])
+                    if prov is None:
+                        add_failure(rel, "glibc provenance sidecar could not be validated")
+                        continue
+                    try:
+                        actual = sha256_of(elf)
+                    except OSError as exc:
+                        add_failure(rel, f"cannot hash: {exc}")
+                        continue
+                    if actual != prov["sha256"]:
+                        add_failure(
+                            rel,
+                            f"glibc provenance sha256 mismatch: sidecar records "
+                            f"{prov['sha256']}, artifact is {actual}. Rebuild the "
+                            "package so .META/glibc-provenance matches the payload.")
 
     # Pinned exact entries are checked even when the payload is not ELF, e.g.
     # vmlinuz, static archives, and the ca-certificates bundle. Glob entries

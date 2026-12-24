@@ -31,9 +31,9 @@ release or distribution source package, not from a placeholder template.
 | `man-pages.txt` | Collection of man-pages 6.20 per-page license texts (LGPL-3.0-with-exception, GPL, LGPL, BSD, MIT, Linux-man-pages-copyleft) | Upstream license texts from man-pages 6.20, <https://www.kernel.org/pub/linux/docs/man-pages/man-pages-6.20.tar.xz> |
 | `wpa_supplicant.txt` | BSD-3-Clause license statement (wpa_supplicant/hostapd) | `README` from wpa_supplicant 2.10, <https://w1.fi/releases/wpa_supplicant-2.10.tar.gz> |
 | `wpa_supplicant-COPYING.txt` | wpa_supplicant/hostapd copyright and BSD-only licensing note | `COPYING` from wpa_supplicant 2.10, <https://w1.fi/releases/wpa_supplicant-2.10.tar.gz> |
-| `musl.txt` | MIT (musl libc) | `COPYRIGHT` from musl 1.2.5, <https://musl.libc.org/releases/musl-1.2.5.tar.gz> |
+| `musl.txt` | MIT (musl libc), including the full 2-clause BSD TRE notice | `COPYRIGHT` from musl 1.2.5 plus the TRE copyright/license notice from `src/regex/regcomp.c` (also in `src/regex/tre.h`), <https://musl.libc.org/releases/musl-1.2.5.tar.gz> |
 | `doas.txt` | ISC (OpenDoas) | `LICENSE` from OpenDoas v6.8.2, <https://github.com/Duncaen/OpenDoas/releases/download/v6.8.2/opendoas-6.8.2.tar.gz> |
-| `libressl.txt` | ISC plus OpenSSL-derived license terms (LibreSSL) | `COPYING` from LibreSSL 3.9.2, <https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.9.2.tar.gz> |
+| `libressl.txt` | ISC plus OpenSSL-derived license terms (LibreSSL), including the per-file ISC notice for `crypto/chacha/chacha.c` | `COPYING` from LibreSSL 3.9.2 plus the Joel Sing notice in `crypto/chacha/chacha.c`, <https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.9.2.tar.gz> |
 | `limine.txt` | BSD-2-Clause (Limine bootloader) | `COPYING` from Limine v12.9.6, <https://github.com/Limine-Bootloader/Limine/releases/download/v12.9.6/limine-binary.tar.xz> |
 | `linux-COPYING.txt` | Linux kernel copying rules (GPL-2.0 WITH Linux-syscall-note) | `COPYING` from Linux 6.6.134, <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.134.tar.xz> |
 | `linux-syscall-note.txt` | Linux syscall exception notice | `LICENSES/exceptions/Linux-syscall-note` from Linux 6.6.134, <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.134.tar.xz> |
@@ -61,7 +61,12 @@ git (some metadata/certificate files are tracked exceptions). They are
 published as `sane-packages-prebuilt-v1.2.1.tar.xz` in the
 [`v1.2.1-prebuilt`](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-prebuilt)
 release and fetched by `scripts/fetch-prebuilt-packages.sh`. The source offer
-and license notices above apply to those payloads as well.
+and license notices above apply to those payloads as well. Every SPM package
+archive built by `scripts/build-package.sh` bundles `LICENSE`, `NOTICE`,
+`THIRD_PARTY_LICENSES.md`, `SOURCE-OFFER.md` and this directory under
+`.META/legal/`, so standalone package recipients receive the same notices and
+offer; the ninit package payload also installs them under
+`/usr/share/doc/sane-linux/`.
 
 ## License artifact allowlist
 
@@ -84,12 +89,16 @@ version/source references present.
 Optional `sha256` fields pin critical prebuilt artifacts (BusyBox, kernel,
 dosfstools/disk-tools, ca-certificates bundle, Limine payloads, curl, doas,
 LibreSSL, wpa_supplicant, musl); when present they are checked for every
-matched regular file. `packages/ninit/x/sbin/init` intentionally has no
-`sha256` pin because CI compiles it with the host toolchain; its LGPL-2.1
-compliance is
-covered by the `static_glibc` metadata and the written offer for the matching
-build-host glibc source. Applet symlinks are skipped because they are aliases,
-not independent payloads; a new regular ELF still fails unless it is
-registered here. When adding a new binary, update this file,
-`THIRD_PARTY_LICENSES.md`, and `NOTICE` in the same PR, and publish its source
-asset if it is third-party.
+matched regular file. `packages/ninit/x/sbin/init` intentionally has no fixed
+`sha256` pin because CI compiles it with the host toolchain. Instead its entry
+names `glibc_provenance` (`packages/ninit/.META/glibc-provenance`) and
+`prebuilt_sha256`. The checker validates the sidecar's `variant` (`prebuilt`
+or `host-rebuild`), payload SHA-256, glibc version, distro, source
+package/version and source URL, keeps the two variants distinct, verifies the
+sidecar digest against the scanned artifact, and requires docs/offer coverage
+for host-rebuilt glibc. `packages/ninit/build.sh` writes the sidecar from the
+actual build-host glibc and ships a copy in the ninit package docs. Applet
+symlinks are skipped because they are aliases, not independent payloads; a
+new regular ELF still fails unless it is registered here. When adding a new
+binary, update this file, `THIRD_PARTY_LICENSES.md`, and `NOTICE` in the same
+PR, and publish its source asset if it is third-party.

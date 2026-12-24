@@ -81,7 +81,46 @@ EOF
             return
         fi
 
-        test_pass "Basic package build and archive layout (.spm.tar.xz)"
+        # Verify every package archive bundles the license documents and the
+        # complete licenses/ directory under .META/legal/, and that this legal
+        # tree is not staged into the installed x/ payload.
+        local pkg_entries
+        pkg_entries="$(tar -tf "$pkg_canonical")"
+        local legal_entry
+        for legal_entry in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md \
+                           licenses/LGPL-2.1.txt licenses/glibc-LICENSES.txt \
+                           licenses/glibc-2.43-COPYRIGHT.txt; do
+            if ! grep -qxF "./.META/legal/$legal_entry" <<< "$pkg_entries"; then
+                test_fail "Basic build" "Archive is missing .META/legal/$legal_entry"
+                return
+            fi
+        done
+        local license_file
+        while IFS= read -r license_file; do
+            if ! grep -qxF "./.META/legal/licenses/$license_file" <<< "$pkg_entries"; then
+                test_fail "Basic build" "Archive is missing .META/legal/licenses/$license_file"
+                return
+            fi
+            if ! tar -xOf "$pkg_canonical" "./.META/legal/licenses/$license_file" | \
+                    cmp -s - "$REPO_ROOT/licenses/$license_file"; then
+                test_fail "Basic build" "Archive .META/legal/licenses/$license_file differs from repository"
+                return
+            fi
+        done < <(cd "$REPO_ROOT/licenses" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+        local files_manifest
+        files_manifest="$(tar -xOf "$pkg_canonical" ./.META/files)"
+        if grep -q 'legal' <<< "$files_manifest"; then
+            test_fail "Basic build" ".META/legal leaked into the installed payload manifest"
+            return
+        fi
+        local dup_entries
+        dup_entries="$(printf '%s\n' "$pkg_entries" | LC_ALL=C sort | uniq -d)"
+        if [ -n "$dup_entries" ]; then
+            test_fail "Basic build" "Archive contains duplicate entries: $dup_entries"
+            return
+        fi
+
+        test_pass "Basic package build, archive layout and bundled legal documents (.spm.tar.xz)"
     else
         test_fail "Basic build" "build-package.sh command returned non-zero"
     fi
@@ -563,6 +602,13 @@ setup_scratch_repo() {
     shift
     mkdir -p "$scratch/packages" "$scratch/distro/cache" "$scratch/distro/rootfs/bin"
     cp -a "$REPO_ROOT/scripts" "$scratch/scripts"
+    # build-package.sh bundles the repository license documents and written
+    # offer with every archive, so an isolated scratch repo must carry them.
+    local legal
+    for legal in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do
+        cp -a "$REPO_ROOT/$legal" "$scratch/$legal"
+    done
+    cp -a "$REPO_ROOT/licenses" "$scratch/licenses"
     local pkg
     for pkg in "$@"; do
         cp -a "$REPO_ROOT/packages/$pkg" "$scratch/packages/$pkg"
@@ -685,7 +731,43 @@ EOF
         done
     fi
 
-    test_pass "BusyBox static ELF verification, applet symlinks, and dynamic binary rejection (fail-closed)"
+    # Case D: source-built BusyBox gets matching version/description metadata
+    # instead of inheriting the prebuilt Ubuntu 1.37.0 label.
+    cat > "$tdir/bb_source_fixture.c" <<'EOF'
+static const char busybox_version[] = "BusyBox v1.36.1 (source fixture)";
+int main(void) { return busybox_version[0] == 0; }
+EOF
+    if gcc -static "$tdir/bb_source_fixture.c" -o "$tdir/busybox-source" 2>/dev/null; then
+        if ! BUSYBOX_BIN="$tdir/busybox-source" "$bb_script" "$odir" >/dev/null 2>&1; then
+            test_fail "BusyBox ELF verification" "BusyBox builder rejected source-built static fixture"
+            return
+        fi
+        local src_pkg="$odir/busybox-1.36.1-1-x86_64.spm.tar.xz"
+        if [ ! -f "$src_pkg" ]; then
+            test_fail "BusyBox ELF verification" "Source-built BusyBox package was not named busybox-1.36.1"
+            return
+        fi
+        local src_manifest src_desc
+        src_manifest="$(tar -xOf "$src_pkg" ./.META/package)"
+        src_desc="$(printf '%s\n' "$src_manifest" | sed -n 's/^description=//p')"
+        if ! printf '%s\n' "$src_manifest" | grep -qx 'version=1.36.1'; then
+            test_fail "BusyBox ELF verification" "Source-built BusyBox manifest did not record version=1.36.1"
+            return
+        fi
+        if ! grep -q 'BusyBox 1.36.1' <<< "$src_desc" || \
+           grep -q 'Ubuntu 1:1.37.0' <<< "$src_desc"; then
+            test_fail "BusyBox ELF verification" "Source-built BusyBox description still claims Ubuntu 1.37.0: $src_desc"
+            return
+        fi
+        if grep -q 'Ubuntu 1:1.37.0-7ubuntu1' <<< "$src_manifest"; then
+            test_fail "BusyBox ELF verification" "Source-built BusyBox manifest leaked prebuilt Ubuntu description"
+            return
+        fi
+    else
+        printf '[SKIP] BusyBox source-built metadata fixture (gcc -static unsupported)\n'
+    fi
+
+    test_pass "BusyBox static ELF verification, applet symlinks, variant metadata, and dynamic binary rejection (fail-closed)"
 }
 
 # -----------------------------------------------------------------------------
@@ -1153,6 +1235,242 @@ EOF
 }
 
 # -----------------------------------------------------------------------------
+# Test 16: standalone ninit package carries legal docs, provenance and installs
+# -----------------------------------------------------------------------------
+test_ninit_package_legal_and_provenance() {
+    local tdir="$TEST_TMP/ninit_legal_test"
+    local odir="$tdir/out"
+    mkdir -p "$odir" "$tdir/root"
+    setup_scratch_repo "$tdir/repo" "ninit"
+    local recipe="$tdir/repo/packages/ninit/build.sh"
+    local scratch_pkg="$tdir/repo/packages/ninit"
+    local pkg="$odir/ninit-1.2.0-2-x86_64.spm.tar.xz"
+
+    # Prebuilt variant: the published binary must keep variant=prebuilt.
+    cp -a "$REPO_ROOT/packages/ninit/x/sbin/init" "$tdir/repo/ninit"
+    if ! "$recipe" "$odir" >/dev/null 2>&1; then
+        test_fail "ninit package legal" "ninit recipe failed for the prebuilt fixture"
+        return
+    fi
+    if [ ! -f "$pkg" ]; then
+        test_fail "ninit package legal" "ninit package archive missing"
+        return
+    fi
+    if ! grep -qx 'variant=prebuilt' "$scratch_pkg/.META/glibc-provenance"; then
+        test_fail "ninit package legal" "prebuilt ninit sidecar is not variant=prebuilt"
+        return
+    fi
+    local prebuilt_sha meta_sidecar payload_sidecar
+    prebuilt_sha="$(sha256sum "$REPO_ROOT/packages/ninit/x/sbin/init" | cut -d' ' -f1)"
+    if ! grep -qx "sha256=$prebuilt_sha" "$scratch_pkg/.META/glibc-provenance"; then
+        test_fail "ninit package legal" "prebuilt ninit sidecar sha256 does not match the prebuilt binary"
+        return
+    fi
+    meta_sidecar="$(tar -xOf "$pkg" ./.META/glibc-provenance)"
+    payload_sidecar="$(tar -xOf "$pkg" ./x/usr/share/doc/sane-linux/ninit-glibc-provenance.txt)"
+    if [ "$meta_sidecar" != "$payload_sidecar" ]; then
+        test_fail "ninit package legal" "ninit payload provenance copy differs from .META/glibc-provenance"
+        return
+    fi
+    local doc_rel
+    for doc_rel in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do
+        if ! tar -xOf "$pkg" "./x/usr/share/doc/sane-linux/$doc_rel" | \
+                cmp -s - "$REPO_ROOT/$doc_rel"; then
+            test_fail "ninit package legal" "ninit payload doc $doc_rel is missing or differs from repository"
+            return
+        fi
+        if ! tar -xOf "$pkg" "./.META/legal/$doc_rel" | \
+                cmp -s - "$REPO_ROOT/$doc_rel"; then
+            test_fail "ninit package legal" "ninit archive .META/legal/$doc_rel is missing or differs"
+            return
+        fi
+    done
+    if ! tar -xOf "$pkg" ./x/usr/share/doc/sane-linux/licenses/LGPL-2.1.txt | \
+            cmp -s - "$REPO_ROOT/licenses/LGPL-2.1.txt"; then
+        test_fail "ninit package legal" "ninit payload LGPL-2.1 text missing or differs"
+        return
+    fi
+    if ! tar -xOf "$pkg" ./.META/legal/licenses/LGPL-2.1.txt | \
+            cmp -s - "$REPO_ROOT/licenses/LGPL-2.1.txt"; then
+        test_fail "ninit package legal" "ninit archive .META/legal/licenses/LGPL-2.1.txt missing or differs"
+        return
+    fi
+
+    # Installing the standalone package must deliver the notices to the rootfs
+    # and must not install .META/legal as payload.
+    if ! sh "$REPO_ROOT/scripts/spm" init --root "$tdir/root" >/dev/null 2>&1; then
+        test_fail "ninit package legal" "spm init failed"
+        return
+    fi
+    if ! sh "$REPO_ROOT/scripts/spm" install "$pkg" --root "$tdir/root" >/dev/null 2>&1; then
+        test_fail "ninit package legal" "spm install of standalone ninit package failed"
+        return
+    fi
+    for doc_rel in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md \
+                   ninit-glibc-provenance.txt; do
+        if [ ! -f "$tdir/root/usr/share/doc/sane-linux/$doc_rel" ]; then
+            test_fail "ninit package legal" "installed ninit is missing /usr/share/doc/sane-linux/$doc_rel"
+            return
+        fi
+    done
+    if [ ! -f "$tdir/root/usr/share/doc/sane-linux/licenses/LGPL-2.1.txt" ]; then
+        test_fail "ninit package legal" "installed ninit is missing bundled LGPL-2.1 text"
+        return
+    fi
+    if [ -e "$tdir/root/.META" ]; then
+        test_fail "ninit package legal" ".META/legal was installed as rootfs payload"
+        return
+    fi
+    local spm_list
+    spm_list="$(sh "$REPO_ROOT/scripts/spm" list --root "$tdir/root" 2>/dev/null || true)"
+    if ! grep -q 'ninit' <<< "$spm_list"; then
+        test_fail "ninit package legal" "spm list does not show installed ninit"
+        return
+    fi
+
+    # Host-rebuild variant: sidecar must record the actual built payload and
+    # host glibc source, never the prebuilt metadata unchanged.
+    cat > "$tdir/host_ninit.c" <<'EOF'
+int main(void) { return 0; }
+EOF
+    gcc -static "$tdir/host_ninit.c" -o "$tdir/repo/ninit"
+    local host_odir="$tdir/out-host"
+    mkdir -p "$host_odir"
+    if ! "$recipe" "$host_odir" >/dev/null 2>&1; then
+        test_fail "ninit package legal" "ninit recipe failed for the host-rebuild fixture"
+        return
+    fi
+    local host_pkg="$host_odir/ninit-1.2.0-2-x86_64.spm.tar.xz"
+    if [ ! -f "$host_pkg" ]; then
+        test_fail "ninit package legal" "host-rebuild ninit package archive missing"
+        return
+    fi
+    local host_sidecar
+    host_sidecar="$(cat "$scratch_pkg/.META/glibc-provenance")"
+    if ! printf '%s\n' "$host_sidecar" | grep -qx 'variant=host-rebuild'; then
+        test_fail "ninit package legal" "host-rebuild ninit sidecar is not variant=host-rebuild"
+        return
+    fi
+    local host_bin_sha
+    host_bin_sha="$(sha256sum "$tdir/repo/packages/ninit/x/sbin/init" | cut -d' ' -f1)"
+    if ! printf '%s\n' "$host_sidecar" | grep -qx "sha256=$host_bin_sha"; then
+        test_fail "ninit package legal" "host-rebuild sidecar sha256 does not match rebuilt payload"
+        return
+    fi
+    if printf '%s\n' "$host_sidecar" | grep -q "^sha256=$prebuilt_sha$"; then
+        test_fail "ninit package legal" "host-rebuild sidecar reused the prebuilt sha256"
+        return
+    fi
+    if ! printf '%s\n' "$host_sidecar" | grep -qE '^glibc_version=.+$' || \
+       ! printf '%s\n' "$host_sidecar" | grep -qE '^glibc_source=(https://|http://|SOURCE-OFFER\.md#)'; then
+        test_fail "ninit package legal" "host-rebuild sidecar lacks glibc version/source: $host_sidecar"
+        return
+    fi
+    if [ "$(tar -xOf "$host_pkg" ./x/usr/share/doc/sane-linux/ninit-glibc-provenance.txt)" != "$host_sidecar" ]; then
+        test_fail "ninit package legal" "host-rebuild payload provenance differs from sidecar"
+        return
+    fi
+
+    test_pass "standalone ninit package bundles legal docs and accurate prebuilt/host-rebuild provenance"
+}
+
+# -----------------------------------------------------------------------------
+# Test 17: ca-certificates REBUILD=1 validates the source bundle before replacing
+# -----------------------------------------------------------------------------
+test_ca_certificates_verification() {
+    local tdir="$TEST_TMP/ca_verify_test"
+    local expected_sha="a9bdea6ecf3eea678a2a25ec45b6167abd5fe18c2caef26380186bceff2a5fdd"
+    setup_scratch_repo "$tdir/repo" "ca-certificates"
+    local recipe="$tdir/repo/packages/ca-certificates/build.sh"
+    local pkgdir="$tdir/repo/packages/ca-certificates"
+    local bundle="$pkgdir/x/etc/ssl/certs/ca-certificates.crt"
+
+    if [ "$(sha256sum "$bundle" | cut -d' ' -f1)" != "$expected_sha" ]; then
+        test_fail "ca-certificates verify" "fixture prebuilt bundle is not the pinned bundle"
+        return
+    fi
+
+    printf 'not the pinned ca bundle\n' > "$tdir/bad.crt"
+    local badout="$tdir/out-bad"
+    mkdir -p "$badout"
+
+    # Case A: REBUILD=1 with a mismatched source must fail and preserve the
+    # existing valid x/ payload (not leave rejected bytes behind).
+    if CA_BUNDLE_SOURCE="$tdir/bad.crt" REBUILD=1 "$recipe" "$badout" >"$tdir/bad.log" 2>&1; then
+        test_fail "ca-certificates verify" "REBUILD=1 accepted a mismatched source bundle"
+        return
+    fi
+    if ! grep -q 'checksum mismatch' "$tdir/bad.log"; then
+        test_fail "ca-certificates verify" "mismatched source did not report a checksum mismatch"
+        return
+    fi
+    if [ "$(sha256sum "$bundle" | cut -d' ' -f1)" != "$expected_sha" ]; then
+        test_fail "ca-certificates verify" "rejected rebuild replaced or deleted the existing valid payload"
+        return
+    fi
+    if [ -n "$(ls -A "$badout")" ]; then
+        test_fail "ca-certificates verify" "rejected rebuild produced a package"
+        return
+    fi
+    if [ -n "$(find "$pkgdir" -maxdepth 1 -name '.x-stage.*' -print)" ]; then
+        test_fail "ca-certificates verify" "rejected rebuild left a staging directory behind"
+        return
+    fi
+
+    # Case B: when no payload exists yet, a mismatched source must not create x/.
+    mv "$pkgdir/x" "$tdir/x-backup"
+    if CA_BUNDLE_SOURCE="$tdir/bad.crt" REBUILD=1 "$recipe" "$badout" >/dev/null 2>&1; then
+        test_fail "ca-certificates verify" "REBUILD=1 accepted a mismatched source without existing x/"
+        return
+    fi
+    if [ -e "$pkgdir/x" ]; then
+        test_fail "ca-certificates verify" "rejected rebuild created an x/ payload"
+        return
+    fi
+    mv "$tdir/x-backup" "$pkgdir/x"
+
+    # Case C: a valid source bundle is verified, staged, and produced cleanly.
+    cp -a "$bundle" "$tdir/good.crt"
+    local goodout="$tdir/out-good"
+    mkdir -p "$goodout"
+    if ! CA_BUNDLE_SOURCE="$tdir/good.crt" REBUILD=1 "$recipe" "$goodout" >/dev/null 2>&1; then
+        test_fail "ca-certificates verify" "REBUILD=1 rejected the pinned source bundle"
+        return
+    fi
+    local good_pkg="$goodout/ca-certificates-20260816ubuntu0.26.04.2-1-all.spm.tar.xz"
+    if [ ! -f "$good_pkg" ]; then
+        test_fail "ca-certificates verify" "valid REBUILD=1 did not produce the expected package"
+        return
+    fi
+    local archived_sha
+    archived_sha="$(tar -xOf "$good_pkg" ./x/etc/ssl/certs/ca-certificates.crt | sha256sum | cut -d' ' -f1)"
+    if [ "$archived_sha" != "$expected_sha" ]; then
+        test_fail "ca-certificates verify" "archived bundle checksum mismatch: $archived_sha"
+        return
+    fi
+    local good_listing
+    good_listing="$(tar -tvf "$good_pkg")"
+    if ! grep -qE './x/etc/ssl/cert\.pem -> certs/ca-certificates\.crt$' <<< "$good_listing"; then
+        test_fail "ca-certificates verify" "archived cert.pem symlink missing or wrong"
+        return
+    fi
+
+    # Case D: non-REBUILD prebuilt path still packages the verified payload.
+    local prebuiltout="$tdir/out-prebuilt"
+    mkdir -p "$prebuiltout"
+    if ! "$recipe" "$prebuiltout" >/dev/null 2>&1; then
+        test_fail "ca-certificates verify" "prebuilt packaging path failed after REBUILD=1"
+        return
+    fi
+    if [ ! -f "$prebuiltout/ca-certificates-20260816ubuntu0.26.04.2-1-all.spm.tar.xz" ]; then
+        test_fail "ca-certificates verify" "prebuilt packaging path produced no archive"
+        return
+    fi
+
+    test_pass "ca-certificates verifies source bundle before replacing x/ (fail-closed, preserves payload)"
+}
+
+# -----------------------------------------------------------------------------
 # Runner
 # -----------------------------------------------------------------------------
 main() {
@@ -1177,6 +1495,8 @@ main() {
     test_shared_validator_agreement
     test_0600_and_xz_determinism
     test_dep_sync_elf_limine_and_p0
+    test_ninit_package_legal_and_provenance
+    test_ca_certificates_verification
 
     snapshot_packages_tree "$snap_after"
     if cmp -s "$snap_before" "$snap_after"; then
