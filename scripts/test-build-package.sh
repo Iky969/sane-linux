@@ -19,6 +19,15 @@ BUILD_PKG="$REPO_ROOT/scripts/build-package.sh"
 TEST_TMP="$(mktemp -d /tmp/sane-pkg-test-XXXXXX)"
 trap 'rm -rf "$TEST_TMP"' EXIT
 
+# The standalone ninit install test invokes the repository scripts/spm, whose
+# init/install barriers require the host durability helper. Build it once in the
+# test scratch directory and export the override (same policy as test-spm.sh);
+# never look under the target rootfs.
+SPM_FSYNC_BIN="$TEST_TMP/spm-fsync"
+${CC:-cc} -O2 -Wall -Wextra -Werror -std=c11 \
+    "$REPO_ROOT/packages/spm/spm-fsync.c" -o "$SPM_FSYNC_BIN"
+export SPM_FSYNC_HELPER="$SPM_FSYNC_BIN"
+
 PASSED_COUNT=0
 FAILED_COUNT=0
 
