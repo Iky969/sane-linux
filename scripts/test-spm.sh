@@ -5685,16 +5685,33 @@ EOF
     test_pass "Replay symlink: newer backup/created symlinks preserved; matching package links restore/remove cleanly"
 }
 
+# Create a copy of scripts/spm whose fixed host-helper default points at a
+# test-controlled path. This makes helper preflight tests independent of the
+# caller's uid: root still ignores SPM_FSYNC_HELPER/SPM_FSYNC as production does.
+make_preflight_spm() {
+    local dir="$1" default_helper="$2"
+    mkdir -p "$dir/bin"
+    sed -e "s|^SPM_FSYNC_DEFAULT=\"/usr/libexec/spm-fsync\"|SPM_FSYNC_DEFAULT=\"$default_helper\"|" \
+        "$SPM_BIN" > "$dir/bin/spm"
+    chmod +x "$dir/bin/spm"
+}
+
 # -----------------------------------------------------------------------------
-# Automatic recovery must resolve the durability helper before do_rollback can
-# mutate live state; otherwise a missing helper would leave a guarded journal.
+# Automatic recovery must resolve and run the durability helper before
+# do_rollback can mutate live state.
 # -----------------------------------------------------------------------------
 test_recovery_requires_helper_before_mutation() {
     local base="$TEST_TMP/recovery_helper_preflight"
     local root="$base/root"
     local staging="$root/var/lib/spm/staging/tx-help-pkg-1"
+    local default_helper="$base/default-helper"
+    local preflight_dir="$base/preflight-spm"
+    local preflight_spm="$preflight_dir/bin/spm"
+    make_preflight_spm "$preflight_dir" "$default_helper"
+    printf '#!/bin/sh\nexit 0\n' > "$default_helper"
+    chmod +x "$default_helper"
     mkdir -p "$root"
-    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+    SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" init --root "$root" >/dev/null 2>&1 \
         || { test_fail "Recovery helper preflight" "init failed"; return; }
     mkdir -p "$staging/.journal/backup/usr/bin" "$staging/.META" "$root/usr/bin"
     printf 'old-helper-target\n' > "$staging/.journal/backup/usr/bin/tool"
@@ -5713,14 +5730,15 @@ description=fixture
 base=false
 EOF
 
-    local missing="$base/missing-helper"
+    # Missing helper: fail before writing any guard or touching live paths.
+    rm -f "$default_helper"
     local rc=0 err
-    err="$(SPM_FSYNC_HELPER="$missing" "$SPM_BIN" recover --root "$root" 2>&1)" || rc=$?
+    err="$(SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" recover --root "$root" 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ]; then
         test_fail "Recovery helper preflight" "recovery succeeded without a durability helper"
         return
     fi
-    if ! printf '%s\n' "$err" | grep -q "durability helper 'spm-fsync' unavailable"; then
+    if ! printf '%s\n' "$err" | grep -q "durability helper 'spm-fsync' not found or not executable"; then
         test_fail "Recovery helper preflight" "missing helper was not reported before rollback: $err"
         return
     fi
@@ -5734,16 +5752,39 @@ EOF
         return
     fi
 
-    # The journal must stay retryable once the helper is available again.
+    # Resolved but broken helper: fail before mutation and keep journal retryable.
+    printf '#!/bin/sh\necho "injected helper failure" >&2\nexit 7\n' > "$default_helper"
+    chmod +x "$default_helper"
     rc=0
-    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || rc=$?
+    err="$(SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" recover --root "$root" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Recovery helper preflight" "recovery succeeded with a failing durability helper"
+        return
+    fi
+    if ! printf '%s\n' "$err" | grep -q "durability helper failed to execute" ||
+       ! printf '%s\n' "$err" | grep -q "exit 7" ||
+       ! printf '%s\n' "$err" | grep -q "injected helper failure"; then
+        test_fail "Recovery helper preflight" "failing helper diagnostic was not reported before rollback: $err"
+        return
+    fi
+    if [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "new-helper-target" ] ||
+       [ -e "$staging/.rollback-incomplete" ] || [ -e "$staging/.rollback-done" ]; then
+        test_fail "Recovery helper preflight" "broken-helper recovery mutated live paths or wrote a guard"
+        return
+    fi
+
+    # Restoring a runnable helper makes the untouched journal recover cleanly.
+    printf '#!/bin/sh\nexit 0\n' > "$default_helper"
+    chmod +x "$default_helper"
+    rc=0
+    SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" recover --root "$root" >/dev/null 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] ||
        [ "$(cat "$root/usr/bin/tool" 2>/dev/null)" != "old-helper-target" ] ||
        [ -e "$staging" ]; then
         test_fail "Recovery helper preflight" "retry after restoring the helper did not recover"
         return
     fi
-    test_pass "Recovery helper preflight: missing helper leaves journal unguarded/retryable and live paths untouched"
+    test_pass "Recovery helper preflight: missing/broken helper leaves journal unguarded/retryable and live paths untouched"
 }
 
 # -----------------------------------------------------------------------------
@@ -6597,44 +6638,60 @@ test_fsync_root_override_gate() {
 
 test_check_helper_subcommand() {
     local tdir="$TEST_TMP/check_helper"
-    local good="$tdir/good-helper" bad="$tdir/bad-helper" missing="$tdir/missing-helper"
+    local default_helper="$tdir/default-helper"
+    local preflight_dir="$tdir/preflight-spm"
+    local preflight_spm="$preflight_dir/bin/spm"
     local root="$tdir/must-not-exist"
-    mkdir -p "$tdir"
-    printf '#!/bin/sh\nexit 0\n' > "$good"
-    printf '#!/bin/sh\nexit 1\n' > "$bad"
-    chmod +x "$good" "$bad"
+    make_preflight_spm "$preflight_dir" "$default_helper"
+    printf '#!/bin/sh\nexit 0\n' > "$default_helper"
+    chmod +x "$default_helper"
 
     local rc=0 out
-    out="$(SPM_FSYNC_HELPER="$good" "$SPM_BIN" check-helper 2>&1)" || rc=$?
+    out="$(SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" check-helper 2>&1)" || rc=$?
     if [ "$rc" -ne 0 ] ||
-       ! printf '%s\n' "$out" | grep -q "Durability helper available: $good"; then
+       ! printf '%s\n' "$out" | grep -q "Durability helper available: $default_helper"; then
         test_fail "check-helper" "valid helper was not resolved/reported: rc=$rc out=$out"
         return
     fi
 
+    printf '#!/bin/sh\necho "helper boom" >&2\nexit 7\n' > "$default_helper"
+    chmod +x "$default_helper"
     rc=0
-    out="$(SPM_FSYNC_HELPER="$bad" "$SPM_BIN" check-helper 2>&1)" || rc=$?
+    out="$(SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" check-helper 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] ||
-       ! printf '%s\n' "$out" | grep -q "durability helper failed to execute"; then
-        test_fail "check-helper" "failing helper was accepted: rc=$rc out=$out"
+       ! printf '%s\n' "$out" | grep -q "durability helper failed to execute: $default_helper (exit 7)" ||
+       ! printf '%s\n' "$out" | grep -q "helper boom"; then
+        test_fail "check-helper" "failing helper diagnostic missing/incomplete: rc=$rc out=$out"
         return
     fi
 
+    rm -f "$default_helper"
     rc=0
-    out="$(SPM_FSYNC_HELPER="$missing" "$SPM_BIN" check-helper 2>&1)" || rc=$?
+    out="$(SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" check-helper 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] ||
-       ! printf '%s\n' "$out" | grep -q "durability helper 'spm-fsync' not found"; then
+       ! printf '%s\n' "$out" | grep -q "durability helper 'spm-fsync' not found or not executable"; then
         test_fail "check-helper" "missing helper was accepted: rc=$rc out=$out"
         return
     fi
 
+    printf '#!/bin/sh\nexit 0\n' > "$default_helper"
+    chmod +x "$default_helper"
     rc=0
-    SPM_FSYNC_HELPER="$good" "$SPM_BIN" --root "$root" check-helper >/dev/null 2>&1 || rc=$?
+    out="$(SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" check-helper unexpected 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       ! printf '%s\n' "$out" | grep -q "check-helper takes no arguments"; then
+        test_fail "check-helper" "extra argument was accepted: rc=$rc out=$out"
+        return
+    fi
+
+    rc=0
+    SPM_FSYNC_HELPER= SPM_FSYNC= "$preflight_spm" --root "$root" --force check-helper \
+        >/dev/null 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] || [ -e "$root" ]; then
         test_fail "check-helper" "check-helper created a target root or failed"
         return
     fi
-    test_pass "check-helper: resolves/executes the helper with root policy and stays read-only"
+    test_pass "check-helper: resolves/executes the configured helper, reports failures, and stays read-only"
 }
 
 test_fsync_rollback_guard_durability() {

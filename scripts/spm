@@ -43,7 +43,8 @@ Subcommands:
   remove <pkg-name>        Safely remove a package and clean empty directories bottom-up
   recover                  Roll back interrupted transactions left by a crash
   validate-source <dir>    Read-only shared audit of a package source tree (x/ + .META)
-  check-helper             Verify the host durability helper resolves and runs
+  check-helper             Host-only: verify the durability helper resolves and runs
+                            (takes no arguments; --root/--force are ignored)
 
 Options:
   -f, --force              Force removal of packages marked base=true
@@ -105,7 +106,9 @@ done
 
 [ -n "$SUBCOMMAND" ] || { usage >&2; exit 1; }
 
-# Normalize TARGET_ROOT -- never create a target root for read-only subcommands.
+# Normalize TARGET_ROOT -- never create a target root for the read-only/host-only
+# validate-source and check-helper subcommands. Other commands retain their
+# existing mkdir -p behavior.
 if [ -n "$TARGET_ROOT" ] && [ "$TARGET_ROOT" != "/" ] && \
    [ "$SUBCOMMAND" != "validate-source" ] && [ "$SUBCOMMAND" != "check-helper" ]; then
     mkdir -p "$TARGET_ROOT"
@@ -667,9 +670,12 @@ rollback_is_removal_journal() {
 # mistaken for the new payload and overwritten by the backup.
 rollback_live_symlink_matches_payload() {
     local staging_dir="$1" rel="$2" path="$3"
-    local staged="$staging_dir/x/$rel"
+    local staged="$staging_dir/x/$rel" live_target staged_target
     [ -L "$path" ] && [ -L "$staged" ] || return 1
-    [ "$(readlink "$path" 2>/dev/null)" = "$(readlink "$staged" 2>/dev/null)" ]
+    live_target="$(readlink "$path" 2>/dev/null)" || return 1
+    staged_target="$(readlink "$staged" 2>/dev/null)" || return 1
+    [ -n "$live_target" ] && [ -n "$staged_target" ] && \
+        [ "$live_target" = "$staged_target" ]
 }
 
 rollback_created_path_matches_manifest() {
@@ -705,8 +711,12 @@ rollback_backup_matches_live() {
     dmeta="$(stat -c '%a %u %g' "$dst" 2>/dev/null)" || return 1
     [ "$bmeta" = "$dmeta" ] || return 1
     if [ -L "$backup" ]; then
-        [ -L "$dst" ] && \
-            [ "$(readlink "$backup" 2>/dev/null)" = "$(readlink "$dst" 2>/dev/null)" ]
+        local backup_target dst_target
+        [ -L "$dst" ] || return 1
+        backup_target="$(readlink "$backup" 2>/dev/null)" || return 1
+        dst_target="$(readlink "$dst" 2>/dev/null)" || return 1
+        [ -n "$backup_target" ] && [ -n "$dst_target" ] && \
+            [ "$backup_target" = "$dst_target" ]
         return $?
     fi
     [ -f "$backup" ] && [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s -- "$backup" "$dst"
@@ -1420,11 +1430,19 @@ recover_interrupted_journals() {
                 warn "Completed rollback found; finishing journal retirement: $staging_dir"
             else
                 # do_rollback mutates live paths before its final durability
-                # barrier. If no helper can be resolved at all, stop before
+                # barrier. If no runnable helper is available, stop before
                 # touching them so the unguarded journal stays retryable once
                 # the helper is restored.
-                if ! spm_fsync_helper >/dev/null; then
-                    warn "durability helper 'spm-fsync' unavailable; rollback not started, journal retained at $staging_dir"
+                local recovery_helper="" recovery_out="" recovery_rc=0
+                recovery_helper="$(spm_fsync_helper)" || {
+                    warn "durability helper 'spm-fsync' not found or not executable; rollback not started, journal retained at $staging_dir"
+                    FAILED_TX=$((FAILED_TX + 1))
+                    trap on_signal INT TERM
+                    continue
+                }
+                recovery_out="$("$recovery_helper" 2>&1)" || recovery_rc=$?
+                if [ "$recovery_rc" -ne 0 ]; then
+                    warn "durability helper failed to execute: $recovery_helper (exit $recovery_rc)${recovery_out:+: $recovery_out}; rollback not started, journal retained at $staging_dir"
                     FAILED_TX=$((FAILED_TX + 1))
                     trap on_signal INT TERM
                     continue
@@ -3631,10 +3649,15 @@ cmd_validate_source() {
 # provisioning callers fail before destructive disk/image replacement.
 cmd_check_helper() {
     [ $# -eq 0 ] || die "check-helper takes no arguments"
-    local helper
-    helper="$(spm_fsync_helper)" || die "durability helper 'spm-fsync' not found or not executable"
-    if ! "$helper" >/dev/null 2>&1; then
-        die "durability helper failed to execute: $helper"
+    local helper="" out="" rc=0
+    helper="$(spm_fsync_helper)" || \
+        die "durability helper 'spm-fsync' not found or not executable"
+    out="$("$helper" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ -n "$out" ]; then
+            die "durability helper failed to execute: $helper (exit $rc): $out"
+        fi
+        die "durability helper failed to execute: $helper (exit $rc)"
     fi
     log "Durability helper available: $helper"
 }

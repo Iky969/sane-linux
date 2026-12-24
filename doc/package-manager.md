@@ -254,7 +254,7 @@ spm recover [--root <path>]
 - Uncommitted journals are rolled back; committed-but-uncleaned transactions are cleaned.
 - Exit code is non-zero while any transaction still needs attention; the journal is preserved as evidence for manual handling.
 - Read-only commands (`list`, `info`, `query`) warn when a pending transaction exists, because the database may be stale until `spm recover` runs.
-- Before automatic recovery starts a rollback, it resolves the host durability helper. If none is resolvable it reports the transaction as needing attention and leaves the journal untouched and retryable once the helper is available.
+- Before automatic recovery starts a rollback, it resolves and executes the host durability helper. If no runnable helper is available it reports the transaction as needing attention and leaves the journal untouched and retryable once the helper is available.
 
 ---
 
@@ -265,8 +265,9 @@ Verifies that this `spm` executable can resolve and execute the host durability 
 spm check-helper
 ```
 
+- Host-only and takes no arguments. Global `--root`/`--force` options are accepted by the parser but ignored; no target root or database is created.
 - Provisioning callers (`scripts/make-image.sh`, `scripts/sane-install.sh`) run this before destructive disk or output-image replacement so a missing/unrunnable `spm-fsync` cannot be discovered only after the target was replaced.
-- Exits `0` and prints the resolved helper path when it is available and runs successfully; exits `1` otherwise.
+- Exits `0` and prints the resolved helper path when it is available and runs successfully; exits `1` otherwise, including the helper exit code and captured helper stderr when execution fails.
 
 ---
 
@@ -603,9 +604,10 @@ the number of distinct changed nodes, not files.
   path instead of restoring it, is marked `.rollback-incomplete`: the journal,
   backups and staging are preserved for manual recovery, and later mutating
   commands refuse to proceed.
-- Automatic recovery resolves the host helper before calling `do_rollback`.
-  Without a resolvable helper it leaves the journal unguarded and retryable
-  instead of mutating live paths and only then failing the final barrier.
+- Automatic recovery resolves and executes the host helper before calling
+  `do_rollback`. Without a runnable helper it leaves the journal unguarded
+  and retryable instead of mutating live paths and only then failing the
+  final barrier.
 
 ### 9.5 What this does and does not guarantee
 
