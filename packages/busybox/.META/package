@@ -1,6 +1,6 @@
 name=busybox
-version=1.36.1
+version=1.37.0
 release=1
 arch=x86_64
-description=Static BusyBox 1.36.1 multi-call binary and core applets
+description=Static BusyBox 1.37.0 multi-call binary and core applets (Ubuntu 1:1.37.0-7ubuntu1)
 base=true

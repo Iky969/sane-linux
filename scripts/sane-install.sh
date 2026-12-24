@@ -711,31 +711,34 @@ install -m 0755 "$RELIABILITY_BIN" "$TARGET_ROOT/usr/bin/sane-reliability"
 
 # Install license notices from a source checkout, an installed copy, or a live
 # image. The installed-path case matters when this script runs from
-# /usr/share/sane-install rather than from a git checkout.
+# /usr/share/sane-install rather than from a git checkout. Fail closed: an
+# installed system without the MIT license, NOTICE, source/relink offer, or
+# LGPL-2.1/glibc texts must not be produced silently.
 NOTICE_BASE=""
 for notice_candidate in \
     "$REPO_ROOT" \
     "$SCRIPT_DIR/.." \
     /usr/share/doc/sane-linux \
     /usr/share/sane-install; do
-    if [ -f "$notice_candidate/THIRD_PARTY_LICENSES.md" ] && \
+    if [ -f "$notice_candidate/LICENSE" ] && \
+       [ -f "$notice_candidate/NOTICE" ] && \
+       [ -f "$notice_candidate/THIRD_PARTY_LICENSES.md" ] && \
        [ -f "$notice_candidate/SOURCE-OFFER.md" ] && \
-       [ -d "$notice_candidate/licenses" ]; then
+       [ -d "$notice_candidate/licenses" ] && \
+       [ -f "$notice_candidate/licenses/LGPL-2.1.txt" ] && \
+       [ -f "$notice_candidate/licenses/glibc-LICENSES.txt" ] && \
+       [ -f "$notice_candidate/licenses/glibc-2.43-COPYRIGHT.txt" ]; then
         NOTICE_BASE=$notice_candidate
         break
     fi
 done
-if [ -n "$NOTICE_BASE" ]; then
-    mkdir -p "$TARGET_ROOT/usr/share/doc/sane-linux/licenses"
-    install -m 0644 "$NOTICE_BASE/THIRD_PARTY_LICENSES.md" \
-        "$TARGET_ROOT/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
-    install -m 0644 "$NOTICE_BASE/SOURCE-OFFER.md" \
-        "$TARGET_ROOT/usr/share/doc/sane-linux/SOURCE-OFFER.md"
-    cp -a "$NOTICE_BASE/licenses/." "$TARGET_ROOT/usr/share/doc/sane-linux/licenses/"
-else
-    printf 'WARNING: license notices not found (need THIRD_PARTY_LICENSES.md, SOURCE-OFFER.md and licenses/ in one of: %s); notices not installed\n' \
-        "$REPO_ROOT $SCRIPT_DIR/.. /usr/share/doc/sane-linux /usr/share/sane-install" >&2
-fi
+[ -n "$NOTICE_BASE" ] || die "license notices not found (need LICENSE, NOTICE, THIRD_PARTY_LICENSES.md, SOURCE-OFFER.md, licenses/LGPL-2.1.txt, licenses/glibc-LICENSES.txt and licenses/glibc-2.43-COPYRIGHT.txt in one of: $REPO_ROOT $SCRIPT_DIR/.. /usr/share/doc/sane-linux /usr/share/sane-install)"
+mkdir -p "$TARGET_ROOT/usr/share/doc/sane-linux/licenses"
+for notice_file in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do
+    install -m 0644 "$NOTICE_BASE/$notice_file" \
+        "$TARGET_ROOT/usr/share/doc/sane-linux/$notice_file"
+done
+cp -a "$NOTICE_BASE/licenses/." "$TARGET_ROOT/usr/share/doc/sane-linux/licenses/"
 
 # Single source of truth for identity files + account utilities.
 PROVISION_BIN=$(find_tool provision-accounts.sh "$SCRIPT_DIR/provision-accounts.sh" \

@@ -3,15 +3,52 @@ S.A.N.E Linux — Third-Party Notices
 
 The MIT license for this project is in LICENSE.
 
-Distributed images bundle third-party binaries (BusyBox, Linux kernel,
-LibreSSL, curl, wpa_supplicant, musl, doas, Limine, ca-certificates and
-disk-tools). Their licenses, versions and upstream source locations are
-listed in THIRD_PARTY_LICENSES.md, which is part of this distribution.
+Distributed images and root filesystems bundle third-party binaries
+(BusyBox, Linux kernel, GNU C Library/glibc, LibreSSL, curl,
+wpa_supplicant, musl, doas, Limine, ca-certificates, disk-tools and
+optional GNU packages). Their licenses, versions and upstream source
+locations are listed in THIRD_PARTY_LICENSES.md, which is part of this
+distribution. Full upstream license texts are bundled in licenses/.
 
-Redistributors must keep LICENSE, THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md
-with the image. Binary BusyBox is distributed together with its complete
-corresponding source in the `v1.2.1-source` GitHub Release assets; the Linux
-kernel binary is accompanied by its source through the written offer in
-SOURCE-OFFER.md; the GPL-3.0 `mkfs.fat` binary is accompanied by the Ubuntu
-dosfstools source in the same release; the GPL-2.0 `sgdisk` and `mke2fs`
-binaries from disk-tools are covered by the written offer in SOURCE-OFFER.md.
+GNU C Library (glibc) notice
+-----------------------------
+No standalone glibc shared library (libc.so.6) or dynamic loader
+(ld-linux-*.so.*) is shipped. However, glibc code is statically linked
+into these distributed binaries:
+
+  packages/busybox/x/bin/busybox
+  packages/ninit/x/sbin/init
+  packages/disk-tools/x/usr/sbin/mkfs.fat
+  packages/disk-tools/x/usr/sbin/mke2fs
+  packages/disk-tools/x/usr/sbin/sgdisk
+  packages/limine-static/x/usr/bin/limine
+
+The prebuilt binaries above were linked against glibc 2.43 from
+Ubuntu 2.43-2ubuntu2.9. Source-built variants may link the build
+host's glibc; the written offer covers the exact matching build-host
+glibc source on request. Full version identification, upstream source
+URLs, SHA-256 digests and the object-file/relink kit details are in
+THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md.
+
+glibc is licensed under the GNU Lesser General Public License,
+version 2.1 (LGPL-2.1), with additional notices in
+licenses/glibc-LICENSES.txt. A copy of the LGPL-2.1 text is in
+licenses/LGPL-2.1.txt, and the glibc copyright/license file is in
+licenses/glibc-2.43-COPYRIGHT.txt.
+The complete corresponding glibc source and the object-file/relink kit
+needed to modify glibc and relink these binaries are offered in
+SOURCE-OFFER.md. That written offer is valid for at least three years
+after the last distribution of each covered binary.
+Requests: ryuzarza@gmail.com, subject "S.A.N.E glibc relink kit".
+
+Redistributors must keep LICENSE, NOTICE, THIRD_PARTY_LICENSES.md,
+SOURCE-OFFER.md and the licenses/ directory with the image and
+rootfs. Binary BusyBox is distributed together with its complete
+corresponding source in the `v1.2.1-source` GitHub Release assets; the
+Linux kernel binary is accompanied by its source through the written
+offer in SOURCE-OFFER.md; the GPL-3.0 `mkfs.fat` binary is accompanied
+by the Ubuntu dosfstools source in the same release; the GPL-2.0
+`sgdisk` and `mke2fs` binaries from disk-tools are covered by the
+written offer in SOURCE-OFFER.md. Optional GNU/GPL packages and
+source-built variants are covered by the written offer in
+SOURCE-OFFER.md as well.

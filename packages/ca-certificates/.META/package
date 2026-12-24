@@ -1,6 +1,6 @@
 name=ca-certificates
-version=2024.11
+version=20260816ubuntu0.26.04.2
 release=1
 arch=all
-description=Mozilla root certificate bundle for TLS authentication
+description=Mozilla root certificate bundle from Ubuntu ca-certificates 20260816ubuntu0.26.04.2 for TLS authentication
 base=false

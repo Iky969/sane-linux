@@ -391,16 +391,28 @@ install_ninit() {
 	fi
 }
 
+verify_ca_bundle() {
+	local bundle="$1" actual
+	command -v sha256sum >/dev/null 2>&1 || \
+		die "sha256sum is required to verify the ca-certificates bundle"
+	actual=$(sha256sum "$bundle" | cut -d' ' -f1)
+	if [ "$actual" != "a9bdea6ecf3eea678a2a25ec45b6167abd5fe18c2caef26380186bceff2a5fdd" ]; then
+		die "ca-certificates bundle checksum mismatch for $bundle: expected a9bdea6ecf3eea678a2a25ec45b6167abd5fe18c2caef26380186bceff2a5fdd (Ubuntu ca-certificates 20260816ubuntu0.26.04.2), got $actual"
+	fi
+}
+
 install_networking() {
 	log "installing networking, Wi-Fi and TLS packages (ca-certificates, curl, wpa-supplicant)"
 	# ca-certificates
 	if [ -f "$REPO_ROOT/packages/ca-certificates/x/etc/ssl/certs/ca-certificates.crt" ]; then
 		mkdir -p "$ROOTFS/etc/ssl/certs"
 		cp -a "$REPO_ROOT/packages/ca-certificates/x/etc/ssl/certs/ca-certificates.crt" "$ROOTFS/etc/ssl/certs/"
+		verify_ca_bundle "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
 		ln -sf certs/ca-certificates.crt "$ROOTFS/etc/ssl/cert.pem"
 	elif [ -f "/etc/ssl/certs/ca-certificates.crt" ]; then
 		mkdir -p "$ROOTFS/etc/ssl/certs"
 		cp -a "/etc/ssl/certs/ca-certificates.crt" "$ROOTFS/etc/ssl/certs/"
+		verify_ca_bundle "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
 		ln -sf certs/ca-certificates.crt "$ROOTFS/etc/ssl/cert.pem"
 	fi
 
@@ -503,7 +515,21 @@ install_reliability() {
 
 install_license_notices() {
 	log "installing license notices (/usr/share/doc/sane-linux)"
+	local required
+	for required in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do
+		[ -f "$REPO_ROOT/$required" ] || \
+			die "required license file is missing: $REPO_ROOT/$required"
+	done
+	for required in LGPL-2.1.txt glibc-LICENSES.txt \
+		glibc-2.43-COPYRIGHT.txt; do
+		[ -f "$REPO_ROOT/licenses/$required" ] || \
+			die "required license text is missing: $REPO_ROOT/licenses/$required"
+	done
 	mkdir -p "$ROOTFS/usr/share/doc/sane-linux/licenses"
+	install -m 0644 "$REPO_ROOT/LICENSE" \
+		"$ROOTFS/usr/share/doc/sane-linux/LICENSE"
+	install -m 0644 "$REPO_ROOT/NOTICE" \
+		"$ROOTFS/usr/share/doc/sane-linux/NOTICE"
 	install -m 0644 "$REPO_ROOT/THIRD_PARTY_LICENSES.md" \
 		"$ROOTFS/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
 	install -m 0644 "$REPO_ROOT/SOURCE-OFFER.md" \

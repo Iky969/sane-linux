@@ -1,0 +1,28 @@
+ninit provenance
+
+`ninit` is first-party MIT-licensed code in this repository, but the
+`packages/ninit/x/sbin/init` binary is linked statically against glibc. Its
+embedded glibc is licensed under LGPL-2.1 and remains subject to the relinking
+obligations in `NOTICE`, `THIRD_PARTY_LICENSES.md` and `SOURCE-OFFER.md`.
+
+Distributed prebuilt payload (also fetched from the `v1.2.1-prebuilt`
+package asset):
+
+- Path: `packages/ninit/x/sbin/init`
+- SHA-256: `dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838`
+- Compiler string: `GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0`
+- Embedded static glibc (inferred from toolchain/provenance and
+  `GLIBC_PRIVATE`/`GLIBC_TUNABLES` markers): Ubuntu glibc `2.43-2ubuntu2.9`
+- Complete glibc source:
+  <https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9>
+  (hashes in `SOURCE-OFFER.md`)
+- Relink kit and glibc source written offer:
+  `SOURCE-OFFER.md#relink-kit-offer`
+
+`packages/ninit/build.sh` recompiles `ninit.c` with the build host's `gcc` and
+the hardening flags from `scripts/ninit-cflags.sh` whenever `ninit.c` is
+present. The hardening probe deliberately rejects musl because musl does not
+implement `_FORTIFY_SOURCE` fully; do not weaken it. A host rebuild embeds the
+build host's glibc, and the written offer covers the exact matching
+build-host glibc source and relink materials on request (include the image or
+release tag and binary SHA-256).

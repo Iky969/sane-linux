@@ -2,12 +2,15 @@
 """Regression checks for the CI build gate, workflow hygiene and cgroup snapshots."""
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -248,6 +251,191 @@ def test_third_party_licenses() -> str | None:
     return None
 
 
+STATIC_GLIBC_BINARIES = (
+    "packages/busybox/x/bin/busybox",
+    "packages/ninit/x/sbin/init",
+    "packages/disk-tools/x/usr/sbin/mkfs.fat",
+    "packages/disk-tools/x/usr/sbin/mke2fs",
+    "packages/disk-tools/x/usr/sbin/sgdisk",
+    "packages/limine-static/x/usr/bin/limine",
+)
+GLIBC_VERSIONS = ("2.43-2ubuntu2.9",)
+
+
+def test_license_compliance_artifacts() -> str | None:
+    required_files = (
+        "LICENSE",
+        "NOTICE",
+        "THIRD_PARTY_LICENSES.md",
+        "SOURCE-OFFER.md",
+        "licenses/LGPL-2.1.txt",
+        "licenses/glibc-LICENSES.txt",
+        "licenses/glibc-2.43-COPYRIGHT.txt",
+        "licenses/README.md",
+        "licenses/allowlist.json",
+    )
+    for rel in required_files:
+        if not (ROOT / rel).is_file():
+            return f"required license/compliance file is missing: {rel}"
+
+    docs = {
+        rel: (ROOT / rel).read_text()
+        for rel in ("NOTICE", "THIRD_PARTY_LICENSES.md", "SOURCE-OFFER.md")
+    }
+    for rel, text in docs.items():
+        if "LGPL-2.1" not in text:
+            return f"{rel} does not mention LGPL-2.1"
+        for version in GLIBC_VERSIONS:
+            if version not in text:
+                return f"{rel} does not name embedded glibc version {version}"
+        for path in STATIC_GLIBC_BINARIES:
+            if path not in text:
+                return f"{rel} does not list static-glibc binary {path}"
+
+    offer = docs["SOURCE-OFFER.md"].lower()
+    for token in ("relink", "three years", "ryuzarza@gmail.com"):
+        if token not in offer:
+            return f"SOURCE-OFFER.md is missing {token!r}"
+
+    lgpl_text = (ROOT / "licenses/LGPL-2.1.txt").read_text()
+    if "GNU LESSER GENERAL PUBLIC LICENSE" not in lgpl_text or "Version 2.1" not in lgpl_text:
+        return "licenses/LGPL-2.1.txt is not the LGPL-2.1 license text"
+    for rel in ("licenses/glibc-LICENSES.txt", "licenses/glibc-2.43-COPYRIGHT.txt"):
+        if "GNU C Library" not in (ROOT / rel).read_text():
+            return f"{rel} is not the glibc copyright/license notice"
+
+    # Validate allowlist metadata using the checker's own glob matcher.
+    spec = importlib.util.spec_from_file_location(
+        "check_license_artifacts", ROOT / "scripts/check-license-artifacts.py")
+    if spec is None or spec.loader is None:
+        return "cannot load scripts/check-license-artifacts.py"
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    entries = json.loads((ROOT / "licenses/allowlist.json").read_text())
+    cache: dict[str, re.Pattern[str]] = {}
+    for path in STATIC_GLIBC_BINARIES:
+        matches = [entry for entry in entries if checker.matches(path, entry, cache)]
+        if not matches:
+            return f"{path} is not covered by licenses/allowlist.json"
+        meta_entries = [entry for entry in matches if entry.get("static_glibc")]
+        if not meta_entries:
+            return f"{path} lacks static_glibc metadata in licenses/allowlist.json"
+        for entry in meta_entries:
+            if "lgpl-2.1" not in str(entry.get("license", "")).lower():
+                return f"{path} static-glibc entry does not name LGPL-2.1"
+    for entry in entries:
+        meta = entry.get("static_glibc")
+        if not meta:
+            continue
+        for field in ("package", "version", "source_ref", "relink_ref"):
+            if not isinstance(meta.get(field), str) or not meta[field].strip():
+                return f"{entry.get('path')} static_glibc metadata is missing {field}"
+        relink_file = meta["relink_ref"].split("#", 1)[0]
+        if not (ROOT / relink_file).is_file():
+            return f"{entry.get('path')} relink_ref points to missing {relink_file}"
+        for ref in meta.get("copyright_refs", []):
+            if not (ROOT / ref).is_file():
+                return f"{entry.get('path')} copyright_ref is missing: {ref}"
+    allow_text = (ROOT / "licenses/allowlist.json").read_text()
+    for ref in sorted(set(re.findall(r"licenses/[A-Za-z0-9._-]+", allow_text))):
+        if not (ROOT / ref).is_file():
+            return f"licenses/allowlist.json references missing license file {ref}"
+
+    readme = (ROOT / "licenses/README.md").read_text()
+    for name in ("glibc-LICENSES.txt", "glibc-2.43-COPYRIGHT.txt",
+                 "musl.txt", "doas.txt", "libressl.txt", "limine.txt",
+                 "linux-COPYING.txt", "MPL-2.0.txt",
+                 "ca-certificates-copyright.txt"):
+        if f"`{name}`" not in readme:
+            return f"licenses/README.md has no provenance entry for {name}"
+    if re.search(r"^\| `(?:MIT|ISC|BSD-2-Clause|BSD-3-Clause)\.txt` \|", readme, re.M):
+        return "licenses/README.md still lists a removed SPDX placeholder as a bundled file"
+
+    if "version=1.37.0" not in (ROOT / "packages/busybox/.META/package").read_text():
+        return "packages/busybox/.META/package does not record BusyBox 1.37.0"
+    if "version=20260816ubuntu0.26.04.2" not in \
+            (ROOT / "packages/ca-certificates/.META/package").read_text():
+        return "packages/ca-certificates/.META/package has the wrong version"
+    bundle_hash = "a9bdea6ecf3eea678a2a25ec45b6167abd5fe18c2caef26380186bceff2a5fdd"
+    for rel in ("packages/ca-certificates/build.sh", "scripts/build-rootfs.sh",
+                "licenses/allowlist.json", "THIRD_PARTY_LICENSES.md",
+                "SOURCE-OFFER.md"):
+        if bundle_hash not in (ROOT / rel).read_text():
+            return f"{rel} does not pin/record the ca-certificates bundle SHA-256"
+
+    build_rootfs = (ROOT / "scripts/build-rootfs.sh").read_text()
+    make_image = (ROOT / "scripts/make-image.sh").read_text()
+    for script_name, text in (("build-rootfs.sh", build_rootfs),
+                              ("make-image.sh", make_image)):
+        for marker in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md", "SOURCE-OFFER.md"):
+            if marker not in text:
+                return f"{script_name} does not install {marker}"
+    installer = (ROOT / "scripts/sane-install.sh").read_text()
+    if 'die "license notices not found' not in installer:
+        return "sane-install.sh does not fail closed when license notices are missing"
+    if "WARNING: license notices not found" in installer:
+        return "sane-install.sh still warns instead of failing closed on missing notices"
+
+    for workflow in ("build-image.yml", "license-check.yml"):
+        text = (WORKFLOW_DIR / workflow).read_text()
+        if "Record build toolchain versions" not in text or \
+                "gcc --version" not in text or "ldd --version" not in text:
+            return f"{workflow} does not record build-host GCC/glibc versions"
+
+    # Fixture check: a fake static-glibc ELF must be rejected without metadata
+    # and accepted once complete static_glibc metadata is present.
+    with tempfile.TemporaryDirectory(prefix="sane-license-fixture-") as tmp_name:
+        tmp = Path(tmp_name)
+        (tmp / "licenses").mkdir()
+        fixture_docs = {
+            "LICENSE": "MIT\n",
+            "NOTICE": "LGPL-2.1\n" + "\n".join((*GLIBC_VERSIONS, "packages/demo/x/bin/demo")) + "\n",
+            "THIRD_PARTY_LICENSES.md": "LGPL-2.1\n" + "\n".join((*GLIBC_VERSIONS, "packages/demo/x/bin/demo")) + "\n",
+            "SOURCE-OFFER.md": "LGPL-2.1\nrelink\nthree years\nryuzarza@gmail.com\n"
+                                + "\n".join((*GLIBC_VERSIONS, "packages/demo/x/bin/demo")) + "\n",
+            "licenses/LGPL-2.1.txt": "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1\n",
+            "licenses/glibc-LICENSES.txt": "GNU C Library\n",
+            "licenses/glibc-2.43-COPYRIGHT.txt": "GNU C Library\n",
+        }
+        for rel, content in fixture_docs.items():
+            (tmp / rel).write_text(content)
+        demo = tmp / "packages/demo/x/bin/demo"
+        demo.parent.mkdir(parents=True)
+        demo.write_bytes(b"\x7fELF\x00\x00GLIBC_PRIVATE\x00GLIBC_TUNABLES\x00")
+
+        allow_entry = {
+            "path": "packages/demo/x/bin/demo",
+            "license": "MIT",
+            "source_ref": "fixture",
+        }
+        (tmp / "licenses/allowlist.json").write_text(json.dumps([allow_entry]))
+        command = [
+            sys.executable, str(ROOT / "scripts/check-license-artifacts.py"),
+            "--repo-root", str(tmp), "--root", "packages",
+            "--allowlist", "licenses/allowlist.json",
+        ]
+        rejected = subprocess.run(command, text=True, capture_output=True)
+        if rejected.returncode == 0:
+            return "license checker accepted a static-glibc ELF without metadata"
+
+        allow_entry.update({
+            "license": "MIT + LGPL-2.1 (embedded static glibc)",
+            "static_glibc": {
+                "package": "GNU C Library (glibc)",
+                "version": GLIBC_VERSIONS[0],
+                "source_ref": "fixture",
+                "relink_ref": "SOURCE-OFFER.md#relink-kit-offer",
+                "copyright_refs": ["licenses/LGPL-2.1.txt"],
+            },
+        })
+        (tmp / "licenses/allowlist.json").write_text(json.dumps([allow_entry]))
+        accepted = subprocess.run(command, text=True, capture_output=True)
+        if accepted.returncode != 0:
+            return ("license checker rejected a valid static-glibc fixture\n"
+                    + accepted.stdout + accepted.stderr)
+    return None
+
+
 def test_security_scope_and_signing_freeze() -> str | None:
     for name in ("SECURITY.md", "SECURITY.id.md"):
         text = (ROOT / name).read_text().lower()
@@ -484,6 +672,7 @@ def main() -> int:
         ("cgroup snapshots tolerate no matches and detect leaks", test_cgroup_snapshots_allow_no_matches_and_detect_leaks),
         ("installer boot check uses KVM host CPU or TCG -cpu max", test_installer_boot_uses_cpu_compatible_qemu_args),
         ("third-party license notice covers bundled components", test_third_party_licenses),
+        ("license compliance artifacts cover static glibc and fail closed", test_license_compliance_artifacts),
         ("security policy covers all components and freezes SPM signing", test_security_scope_and_signing_freeze),
         ("documentation index and IPC list are current", test_docs_sync),
         ("community and dependabot files exist", test_community_files),

@@ -674,7 +674,7 @@ EOF
             test_fail "BusyBox ELF verification" "BusyBox builder rejected valid static busybox"
             return
         fi
-        local bb_pkg="$odir/busybox-1.36.1-1-x86_64.spm.tar.xz"
+        local bb_pkg="$odir/busybox-1.37.0-1-x86_64.spm.tar.xz"
         local bb_files
         bb_files="$(tar -xOf "$bb_pkg" ./.META/files)"
         for req_applet in bin/stty bin/sha256sum bin/gzip bin/mountpoint bin/awk bin/mktemp; do
