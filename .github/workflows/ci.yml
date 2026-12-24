@@ -67,6 +67,9 @@ jobs:
       - name: CI workflow regression tests
         run: python3 ./scripts/test-ci-workflow.py
 
+      - name: License audit script regression tests
+        run: python3 ./scripts/test-license-review.py
+
       - name: Lint log patterns, format strings & ShellCheck
         run: make lint
 

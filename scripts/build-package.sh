@@ -83,6 +83,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 [ -d "$SOURCE_DIR" ] || die "Source staging directory does not exist: $SOURCE_DIR"
 SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd -P)"
 
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+LEGAL_FILES=(LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md)
+for legal_rel in "${LEGAL_FILES[@]}"; do
+    [ -f "$REPO_ROOT/$legal_rel" ] && [ ! -L "$REPO_ROOT/$legal_rel" ] || \
+        die "Required license document missing or not a regular file: $REPO_ROOT/$legal_rel"
+done
+[ -d "$REPO_ROOT/licenses" ] && [ ! -L "$REPO_ROOT/licenses" ] || \
+    die "Required licenses directory missing: $REPO_ROOT/licenses"
+for legal_rel in LGPL-2.1.txt glibc-LICENSES.txt glibc-2.43-COPYRIGHT.txt; do
+    [ -f "$REPO_ROOT/licenses/$legal_rel" ] && [ ! -L "$REPO_ROOT/licenses/$legal_rel" ] || \
+        die "Required license text missing or not a regular file: $REPO_ROOT/licenses/$legal_rel"
+done
+
 mkdir -p "$OUTPUT_DIR" || die "Failed to create output directory: $OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
 
@@ -92,6 +105,8 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
 [ ! -L "$SOURCE_DIR/.META" ] || die "Metadata directory must not be a symlink: $SOURCE_DIR/.META"
 [ -d "$SOURCE_DIR/.META" ] || die "Missing metadata directory: $SOURCE_DIR/.META"
 [ ! -L "$SOURCE_DIR/.META/package" ] || die "Package manifest must not be a symlink: $SOURCE_DIR/.META/package"
+[ ! -e "$SOURCE_DIR/.META/legal" ] && [ ! -L "$SOURCE_DIR/.META/legal" ] || \
+    die "Reserved metadata path already exists in source staging: $SOURCE_DIR/.META/legal"
 
 # Shared read-only policy check BEFORE any source mutation (mkdir/touch/chmod
 # below must never follow a symlinked .META or service path). The validator
@@ -359,14 +374,31 @@ fi
 PKG_FILE_CANONICAL="${OUTPUT_DIR}/${PKG_NAME}-${PKG_VERSION}-${PKG_RELEASE}-${PKG_ARCH}.${PKG_EXT}"
 PKG_FILE_SHORT="${OUTPUT_DIR}/${PKG_NAME}-${PKG_VERSION}-${PKG_ARCH}.${PKG_EXT}"
 TMP_PKG="${OUTPUT_DIR}/.tmp-${PKG_NAME}-$$.${PKG_EXT}"
+LEGAL_STAGE_DIR=""
 
 log "Packing deterministic archive for $PKG_NAME ($PKG_EXT)..."
 
 # Ensure clean temp file cleanup on exit
 cleanup() {
     rm -f "$TMP_PKG" 2>/dev/null || true
+    if [ -n "${LEGAL_STAGE_DIR:-}" ]; then
+        rm -rf "$LEGAL_STAGE_DIR" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
+
+# Bundle the license texts and written source/relink offer with EVERY package
+# archive (including standalone packages such as ninit) under .META/legal/.
+# The legal tree is staged outside the source directory so building a package
+# never mutates tracked package sources; it is intentionally not part of the
+# installed x/ payload, avoiding file collisions between packages.
+LEGAL_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sane-pkg-legal.XXXXXX")"
+mkdir -p "$LEGAL_STAGE_DIR/.META/legal/licenses"
+for legal_rel in "${LEGAL_FILES[@]}"; do
+    install -m 0644 "$REPO_ROOT/$legal_rel" "$LEGAL_STAGE_DIR/.META/legal/$legal_rel"
+done
+cp -a "$REPO_ROOT/licenses/." "$LEGAL_STAGE_DIR/.META/legal/licenses/"
+chmod -R u+rwX,go+rX,go-w "$LEGAL_STAGE_DIR/.META/legal"
 
 # 8. Create deterministic tarball
 # Packing contract:
@@ -386,7 +418,11 @@ TAR_BASE_CMD=(
     --hard-dereference
     -cf -
     -C "$SOURCE_DIR"
-    ./.META ./x
+    ./.META
+    -C "$LEGAL_STAGE_DIR"
+    ./.META/legal
+    -C "$SOURCE_DIR"
+    ./x
 )
 
 if [ "$USE_GZ" = true ]; then

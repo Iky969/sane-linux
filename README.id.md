@@ -337,4 +337,5 @@ Rilis saat ini: **v1.2.0** (Catatan rilis lengkap ada di [RELEASE-NOTES-v1.2.0.m
 ikuti [SECURITY.md](SECURITY.md).
 
 Komponen pihak ketiga yang dibundel tetap memakai lisensi upstream masing-masing;
-lihat [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) dan [NOTICE](NOTICE).
+lihat [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), [NOTICE](NOTICE), dan
+penawaran tertulis sumber/relink di [SOURCE-OFFER.md](SOURCE-OFFER.md).

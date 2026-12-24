@@ -127,7 +127,7 @@ spm list [--root <path>]
 
 **Example Output**:
 ```text
-busybox 1.36.1-1 x86_64 base=true
+busybox 1.37.0-1 x86_64 base=true
 kernel 6.6.134-1 x86_64 base=true
 limine-static 12.9.6-1 x86_64 base=true
 ninit 1.1.0-1 x86_64 base=true

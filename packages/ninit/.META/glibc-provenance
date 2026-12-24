@@ -1,0 +1,9 @@
+variant=prebuilt
+binary_path=packages/ninit/x/sbin/init
+sha256=dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838
+glibc_version=2.43-2ubuntu2.9
+glibc_distro=ubuntu-26.04
+glibc_source_package=glibc
+glibc_source_version=2.43-2ubuntu2.9
+glibc_source=https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9
+compiler=GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0

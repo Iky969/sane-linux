@@ -553,11 +553,20 @@ $SUDO mkdir -p "$MNT_DIR/root/usr/bin"
 $SUDO install -m 0755 "$REPO_ROOT/scripts/sane-reliability" "$MNT_DIR/root/usr/bin/sane-reliability"
 
 # Install license notices into the shipped image.
+for license_file in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do
+    [ -f "$REPO_ROOT/$license_file" ] || \
+        die "Required license file is missing: $REPO_ROOT/$license_file"
+done
+for license_text in LGPL-2.1.txt glibc-LICENSES.txt \
+    glibc-2.43-COPYRIGHT.txt; do
+    [ -f "$REPO_ROOT/licenses/$license_text" ] || \
+        die "Required license text is missing: $REPO_ROOT/licenses/$license_text"
+done
 $SUDO mkdir -p "$MNT_DIR/root/usr/share/doc/sane-linux/licenses"
-$SUDO install -m 0644 "$REPO_ROOT/THIRD_PARTY_LICENSES.md" \
-    "$MNT_DIR/root/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
-$SUDO install -m 0644 "$REPO_ROOT/SOURCE-OFFER.md" \
-    "$MNT_DIR/root/usr/share/doc/sane-linux/SOURCE-OFFER.md"
+for license_file in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do
+    $SUDO install -m 0644 "$REPO_ROOT/$license_file" \
+        "$MNT_DIR/root/usr/share/doc/sane-linux/$license_file"
+done
 $SUDO cp -a "$REPO_ROOT/licenses/." "$MNT_DIR/root/usr/share/doc/sane-linux/licenses/"
 
 # Configure /etc/init.conf

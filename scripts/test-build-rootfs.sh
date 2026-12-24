@@ -27,6 +27,25 @@ expect_fail() { d=$1; shift; if ( "$@" ) >/dev/null 2>&1; then fail "$d"; else p
 
 check "build-rootfs.sh is present" test -f "$BUILD"
 check "build-rootfs.sh passes shell syntax" sh -n "$BUILD"
+if [ -f "$REPO_ROOT/scripts/build-rootfs.sh" ]; then
+	check "build-rootfs.sh installs LICENSE" \
+		grep -qF 'install -m 0644 "$REPO_ROOT/LICENSE"' "$REPO_ROOT/scripts/build-rootfs.sh"
+	check "build-rootfs.sh installs NOTICE" \
+		grep -qF 'install -m 0644 "$REPO_ROOT/NOTICE"' "$REPO_ROOT/scripts/build-rootfs.sh"
+fi
+if [ -f "$REPO_ROOT/scripts/make-image.sh" ]; then
+	check "make-image.sh copies LICENSE and NOTICE" \
+		grep -qF 'for license_file in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md' "$REPO_ROOT/scripts/make-image.sh"
+fi
+if [ -f "$REPO_ROOT/scripts/sane-install.sh" ]; then
+	check "sane-install.sh fails closed when license notices are missing" \
+		sh -c "grep -qF 'die \"license notices not found' '$REPO_ROOT/scripts/sane-install.sh' && \
+			! grep -qF 'WARNING: license notices not found' '$REPO_ROOT/scripts/sane-install.sh'"
+	check "sane-install.sh requires LICENSE and NOTICE" \
+		sh -c "grep -qF '[ -f \"\$notice_candidate/LICENSE\" ]' '$REPO_ROOT/scripts/sane-install.sh' && \
+			grep -qF '[ -f \"\$notice_candidate/NOTICE\" ]' '$REPO_ROOT/scripts/sane-install.sh' && \
+			grep -qF 'licenses/LGPL-2.1.txt' '$REPO_ROOT/scripts/sane-install.sh'"
+fi
 
 # R1: malformed and explicitly empty checksums must fail before curl runs.
 # The fake curl leaves a marker if validation is accidentally too late.
@@ -239,10 +258,35 @@ EOF
 	# X3: the network:once service must find its CLI applets in the image.
 	check "rootfs has executable sane-net" test -x "$T/distro/rootfs/usr/bin/sane-net"
 	check "rootfs has executable sane-ctl" test -x "$T/distro/rootfs/usr/bin/sane-ctl"
+	check "rootfs has MIT LICENSE" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/LICENSE"
+	check "rootfs LICENSE matches repository" cmp -s "$REPO_ROOT/LICENSE" "$T/distro/rootfs/usr/share/doc/sane-linux/LICENSE"
+	check "rootfs has NOTICE" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/NOTICE"
+	check "rootfs NOTICE matches repository" cmp -s "$REPO_ROOT/NOTICE" "$T/distro/rootfs/usr/share/doc/sane-linux/NOTICE"
 	check "rootfs has third-party license notice" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/THIRD_PARTY_LICENSES.md"
 	check "rootfs has written source offer" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/SOURCE-OFFER.md"
 	check "rootfs has bundled GPL-2.0 text" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/licenses/GPL-2.0.txt"
 	check "rootfs has bundled curl license text" test -f "$T/distro/rootfs/usr/share/doc/sane-linux/licenses/curl.txt"
+	for license_text in LGPL-2.1.txt glibc-LICENSES.txt glibc-2.43-COPYRIGHT.txt \
+		MPL-2.0.txt ca-certificates-copyright.txt; do
+		check "rootfs has bundled $license_text" \
+			test -f "$T/distro/rootfs/usr/share/doc/sane-linux/licenses/$license_text"
+	done
+	for static_bin in packages/busybox/x/bin/busybox \
+		packages/ninit/x/sbin/init \
+		packages/disk-tools/x/usr/sbin/mkfs.fat \
+		packages/disk-tools/x/usr/sbin/mke2fs \
+		packages/disk-tools/x/usr/sbin/sgdisk \
+		packages/limine-static/x/usr/bin/limine; do
+		check "rootfs NOTICE lists static-glibc binary $static_bin" \
+			grep -qF "$static_bin" "$T/distro/rootfs/usr/share/doc/sane-linux/NOTICE"
+	done
+	check "rootfs NOTICE names glibc 2.43 and LGPL-2.1" sh -c \
+		"grep -q 'LGPL-2.1' '$T/distro/rootfs/usr/share/doc/sane-linux/NOTICE' && \
+		 grep -q '2.43-2ubuntu2.9' '$T/distro/rootfs/usr/share/doc/sane-linux/NOTICE'"
+	check "rootfs SOURCE-OFFER has relink offer, contact and three-year validity" sh -c \
+		"grep -qi 'relink' '$T/distro/rootfs/usr/share/doc/sane-linux/SOURCE-OFFER.md' && \
+		 grep -q 'ryuzarza@gmail.com' '$T/distro/rootfs/usr/share/doc/sane-linux/SOURCE-OFFER.md' && \
+		 grep -qi 'three years' '$T/distro/rootfs/usr/share/doc/sane-linux/SOURCE-OFFER.md'"
 	# X12: an unprivileged build must warn loudly; it may not silently leave a
 	# builder-owned rootfs with an ineffective setuid doas.
 	if [ "${SUDO_USER:-}" != "" ] || [ "$(id -u)" -eq 0 ]; then
