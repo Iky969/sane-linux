@@ -179,7 +179,7 @@ def call_llm(api_key, model, base_url, system_prompt, diff_text):
             {"role": "user", "content": f"Repository diff to audit:\n\n{diff_text}"},
         ],
         "temperature": 0.1,
-        "max_tokens": 800,
+        "max_tokens": 10000,
     }
 
     req = urllib.request.Request(
