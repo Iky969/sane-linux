@@ -1,0 +1,32 @@
+busybox provenance
+
+Two BusyBox variants can be distributed by S.A.N.E Linux; both are static ELF
+executables with glibc code linked into them and are covered by the LGPL-2.1
+obligations in NOTICE, THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md.
+
+## Published package payload (Ubuntu 1:1.37.0-7ubuntu1)
+
+- Path: `packages/busybox/x/bin/busybox`
+- SHA-256: `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7`
+- Reported version: `BusyBox v1.37.0 (Ubuntu 1:1.37.0-7ubuntu1)`
+- Compiler string: `GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0`
+- Embedded static glibc (inferred from toolchain/provenance and
+  `GLIBC_PRIVATE`/`GLIBC_TUNABLES` markers): Ubuntu glibc `2.43-2ubuntu2.9`
+- Complete BusyBox source (Ubuntu packaging patches included):
+  `busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz` in the `v1.2.1-source`
+  release, SHA-256
+  `adbf424f592ceedc8d5bc544769ee8e2cb9c306777fc532d9fce25e72db9244c`
+- Embedded glibc source and relink kit (LGPL-2.1): written offer in
+  `SOURCE-OFFER.md`, contact `ryuzarza@gmail.com` with subject
+  `S.A.N.E glibc relink kit`
+
+## Source-built rootfs variant (1.36.1)
+
+The `BUSYBOX_MODE=source` path in `scripts/build-rootfs.sh` compiles BusyBox
+1.36.1 with the build host's toolchain (`make LDFLAGS=-static`); that binary
+also links the build host's static glibc. Its complete source is
+`busybox-1.36.1.tar.bz2` in the same release (SHA-256
+`b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314`), and the
+matching build-host glibc source/relink kit is covered by the same written
+offer. BusyBox's own GPL-2.0 obligations are covered by the BusyBox source
+asset and the written offer in `SOURCE-OFFER.md`.

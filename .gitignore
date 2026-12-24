@@ -69,3 +69,6 @@ PROJECT.md
 .agents/
 /docs
 distro/repo/
+
+# generated ninit package license notices (staged from repository root docs)
+packages/ninit/x/usr/share/doc/

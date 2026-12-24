@@ -56,3 +56,24 @@ fdisk <https://sourceforge.net/projects/gptfdisk/> and e2fsprogs
 Complete corresponding source for these GPL-2.0 binaries is available under
 the written offer in `SOURCE-OFFER.md`; the versions and digests above
 identify the shipped payloads.
+
+## Embedded static glibc (LGPL-2.1) in all three disk-tools binaries
+
+All three binaries (`mkfs.fat`, `sgdisk`, `mke2fs`) are static ELF executables
+that contain glibc code linked in statically; there is no standalone glibc
+library or dynamic loader in their packages. Each carries the glibc static
+link marker strings `GLIBC_PRIVATE` and `GLIBC_TUNABLES` (and `mke2fs` also
+contains the string `2.43`). Their embedded glibc is licensed under
+LGPL-2.1 and subject to the relinking obligation in `NOTICE`,
+`THIRD_PARTY_LICENSES.md` and `SOURCE-OFFER.md`.
+
+- Inferred glibc source for all three: Ubuntu glibc `2.43-2ubuntu2.9`
+  (corresponds to the recorded `GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0`
+  toolchain from Ubuntu Resolute 26.04). Exact source URLs and SHA-256
+  digests are in `SOURCE-OFFER.md#complete-corresponding-glibc-source`.
+- Written offer for complete glibc source and the object-file/relink kit
+  (LGPL-2.1 §6): `SOURCE-OFFER.md#relink-kit-offer`; contact
+  `ryuzarza@gmail.com` with subject `S.A.N.E glibc relink kit`, valid for at
+  least three years after the last distribution of each binary.
+- The GPL-2.0/GPL-3.0 source obligations for `sgdisk`, `mke2fs` and
+  `mkfs.fat` remain in force alongside the LGPL-2.1 obligations.

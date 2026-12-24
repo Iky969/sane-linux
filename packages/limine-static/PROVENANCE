@@ -1,0 +1,29 @@
+limine-static provenance
+
+The `limine-static` package ships Limine 12.9.6 bootloader payloads
+(`limine-bios.sys`, `limine-uefi-cd.bin`, `BOOTX64.EFI`, `BOOTIA32.EFI`) and
+the `usr/bin/limine` CLI plus `usr/bin/limine-deploy` wrapper. Limine is
+BSD-2-Clause; `usr/bin/limine` is also a static executable that embeds glibc
+under LGPL-2.1.
+
+- Upstream release source/payloads:
+  <https://github.com/Limine-Bootloader/Limine/releases/download/v12.9.6/limine-binary.tar.xz>
+  (SHA-256 `939f670e0831cc940453fd3a0ddfb2b324c0b4e3c5d0e741c190aa0d13df0103`)
+- License text: `licenses/limine.txt` (BSD-2-Clause)
+
+Distributed prebuilt `limine` CLI:
+
+- Path: `packages/limine-static/x/usr/bin/limine`
+- SHA-256: `78ad54118be605774bec9c7f7332e5f903f78d840ffe5faa1869d30a531e02ce`
+- Compiler string: `GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0`
+- Embedded static glibc (inferred from toolchain/provenance and
+  `GLIBC_PRIVATE`/`GLIBC_TUNABLES` markers): Ubuntu glibc `2.43-2ubuntu2.9`
+- Complete glibc source:
+  <https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9>
+  (hashes in `SOURCE-OFFER.md`)
+- Relink kit and glibc source written offer:
+  `SOURCE-OFFER.md#relink-kit-offer`
+
+`packages/limine-static/build.sh` can also rebuild `limine.c` from the Limine
+release with `gcc -O2 -static -fpie -Wl,-z,now`; that variant embeds the build
+host's glibc and is covered by the same written offer on request.

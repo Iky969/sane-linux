@@ -6,6 +6,131 @@ PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd -P)"
 OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
+# Provenance of the published prebuilt ninit payload. A binary with this exact
+# digest keeps the prebuilt metadata; any other binary is a build-host rebuild
+# and must record the actual build-host glibc version and source in the
+# .META/glibc-provenance sidecar (validated by scripts/check-license-artifacts.py).
+PREBUILT_SHA256="dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838"
+PREBUILT_GLIBC_VERSION="2.43-2ubuntu2.9"
+PREBUILT_GLIBC_DISTRO="ubuntu-26.04"
+PREBUILT_GLIBC_SOURCE_PACKAGE="glibc"
+PREBUILT_GLIBC_SOURCE_VERSION="2.43-2ubuntu2.9"
+PREBUILT_GLIBC_SOURCE="https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9"
+PREBUILT_COMPILER="GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0"
+
+detect_host_glibc() {
+    local os_id="" version_id="" pkg_version="" source_pkg="" source_version=""
+    if [ -r /etc/os-release ]; then
+        os_id="$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | head -n1 | tr -d '"' | tr -d "'")"
+        version_id="$(sed -n 's/^VERSION_ID=//p' /etc/os-release 2>/dev/null | head -n1 | tr -d '"' | tr -d "'")"
+    fi
+    if command -v dpkg-query >/dev/null 2>&1; then
+        pkg_version="$(dpkg-query -W -f='${Version}' libc6 2>/dev/null || true)"
+        source_pkg="$(dpkg-query -W -f='${source:Package}' libc6 2>/dev/null || true)"
+        source_version="$(dpkg-query -W -f='${source:Version}' libc6 2>/dev/null || true)"
+    fi
+    if [ -z "$pkg_version" ]; then
+        pkg_version="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+    fi
+    [ -n "$pkg_version" ] || {
+        printf 'ERROR: cannot determine build-host glibc version\n' >&2
+        exit 1
+    }
+    [ -n "$source_pkg" ] || source_pkg="glibc"
+    [ -n "$source_version" ] || source_version="$pkg_version"
+    HOST_GLIBC_VERSION="$pkg_version"
+    HOST_GLIBC_DISTRO="${os_id:-unknown}${version_id:+-$version_id}"
+    HOST_GLIBC_SOURCE_PACKAGE="$source_pkg"
+    HOST_GLIBC_SOURCE_VERSION="$source_version"
+    case "$os_id" in
+        ubuntu)
+            HOST_GLIBC_SOURCE="https://launchpad.net/ubuntu/+source/$source_pkg/$source_version"
+            ;;
+        debian)
+            HOST_GLIBC_SOURCE="https://sources.debian.org/src/$source_pkg/$source_version/"
+            ;;
+        *)
+            HOST_GLIBC_SOURCE="SOURCE-OFFER.md#build-host-glibc-source"
+            ;;
+    esac
+    HOST_COMPILER="$("${CC:-gcc}" --version 2>/dev/null | head -n1 || true)"
+    [ -n "$HOST_COMPILER" ] || HOST_COMPILER="unknown"
+}
+
+write_glibc_provenance() {
+    local binary="$1"
+    local dest="$PKG_DIR/.META/glibc-provenance"
+    local sha variant glibc_version glibc_distro glibc_source_package
+    local glibc_source_version glibc_source compiler tmp
+    command -v sha256sum >/dev/null 2>&1 || {
+        printf 'ERROR: sha256sum is required to record ninit glibc provenance\n' >&2
+        exit 1
+    }
+    sha="$(sha256sum "$binary" | cut -d' ' -f1)"
+    if [ "$sha" = "$PREBUILT_SHA256" ]; then
+        variant="prebuilt"
+        glibc_version="$PREBUILT_GLIBC_VERSION"
+        glibc_distro="$PREBUILT_GLIBC_DISTRO"
+        glibc_source_package="$PREBUILT_GLIBC_SOURCE_PACKAGE"
+        glibc_source_version="$PREBUILT_GLIBC_SOURCE_VERSION"
+        glibc_source="$PREBUILT_GLIBC_SOURCE"
+        compiler="$PREBUILT_COMPILER"
+    else
+        variant="host-rebuild"
+        detect_host_glibc
+        glibc_version="$HOST_GLIBC_VERSION"
+        glibc_distro="$HOST_GLIBC_DISTRO"
+        glibc_source_package="$HOST_GLIBC_SOURCE_PACKAGE"
+        glibc_source_version="$HOST_GLIBC_SOURCE_VERSION"
+        glibc_source="$HOST_GLIBC_SOURCE"
+        compiler="$HOST_COMPILER"
+    fi
+    [ ! -L "$dest" ] || {
+        printf 'ERROR: %s must not be a symlink\n' "$dest" >&2
+        exit 1
+    }
+    tmp="${dest}.tmp.$$"
+    {
+        printf 'variant=%s\n' "$variant"
+        printf 'binary_path=packages/ninit/x/sbin/init\n'
+        printf 'sha256=%s\n' "$sha"
+        printf 'glibc_version=%s\n' "$glibc_version"
+        printf 'glibc_distro=%s\n' "$glibc_distro"
+        printf 'glibc_source_package=%s\n' "$glibc_source_package"
+        printf 'glibc_source_version=%s\n' "$glibc_source_version"
+        printf 'glibc_source=%s\n' "$glibc_source"
+        printf 'compiler=%s\n' "$compiler"
+    } > "$tmp"
+    mv -f "$tmp" "$dest"
+}
+
+stage_license_notices() {
+    local dest="$PKG_DIR/x/usr/share/doc/sane-linux"
+    local notice_file
+    mkdir -p "$dest/licenses"
+    for notice_file in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do
+        [ -f "$REPO_ROOT/$notice_file" ] && [ ! -L "$REPO_ROOT/$notice_file" ] || {
+            printf 'ERROR: required license document missing: %s\n' "$REPO_ROOT/$notice_file" >&2
+            exit 1
+        }
+        install -m 0644 "$REPO_ROOT/$notice_file" "$dest/$notice_file"
+    done
+    [ -d "$REPO_ROOT/licenses" ] && [ ! -L "$REPO_ROOT/licenses" ] || {
+        printf 'ERROR: required licenses directory missing: %s\n' "$REPO_ROOT/licenses" >&2
+        exit 1
+    }
+    rm -rf "$dest/licenses"
+    mkdir -p "$dest/licenses"
+    cp -a "$REPO_ROOT/licenses/." "$dest/licenses/"
+    # Ship the exact glibc provenance of this package payload with the
+    # installed license notices as well as in .META/glibc-provenance.
+    if [ -f "$PKG_DIR/.META/glibc-provenance" ] && [ ! -L "$PKG_DIR/.META/glibc-provenance" ]; then
+        install -m 0644 "$PKG_DIR/.META/glibc-provenance" \
+            "$dest/ninit-glibc-provenance.txt"
+    fi
+    chmod -R u+rwX,go+rX,go-w "$dest"
+}
+
 mkdir -p "$OUT_DIR" "$PKG_DIR/x/sbin" "$PKG_DIR/x/usr/bin" "$PKG_DIR/x/usr/share/ninit/services"
 
 # When $REPO_ROOT/ninit.c is present, always compile fresh static binary.
@@ -73,5 +198,8 @@ if printf '%s\n' "$init_phdr" | grep -E -q '[[:space:]]DYNAMIC[[:space:]]'; then
     fi
     printf '==> %s is a static-PIE ELF (DYNAMIC without INTERP/NEEDED)\n' "$init_bin"
 fi
+
+write_glibc_provenance "$init_bin"
+stage_license_notices
 
 "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR" --base

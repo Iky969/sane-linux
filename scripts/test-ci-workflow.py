@@ -2,12 +2,16 @@
 """Regression checks for the CI build gate, workflow hygiene and cgroup snapshots."""
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -248,6 +252,406 @@ def test_third_party_licenses() -> str | None:
     return None
 
 
+STATIC_GLIBC_BINARIES = (
+    "packages/busybox/x/bin/busybox",
+    "packages/ninit/x/sbin/init",
+    "packages/disk-tools/x/usr/sbin/mkfs.fat",
+    "packages/disk-tools/x/usr/sbin/mke2fs",
+    "packages/disk-tools/x/usr/sbin/sgdisk",
+    "packages/limine-static/x/usr/bin/limine",
+)
+GLIBC_VERSIONS = ("2.43-2ubuntu2.9",)
+
+
+def test_license_compliance_artifacts() -> str | None:
+    required_files = (
+        "LICENSE",
+        "NOTICE",
+        "THIRD_PARTY_LICENSES.md",
+        "SOURCE-OFFER.md",
+        "licenses/LGPL-2.1.txt",
+        "licenses/glibc-LICENSES.txt",
+        "licenses/glibc-2.43-COPYRIGHT.txt",
+        "licenses/README.md",
+        "licenses/allowlist.json",
+        "packages/ninit/.META/glibc-provenance",
+    )
+    for rel in required_files:
+        if not (ROOT / rel).is_file():
+            return f"required license/compliance file is missing: {rel}"
+
+    docs = {
+        rel: (ROOT / rel).read_text()
+        for rel in ("NOTICE", "THIRD_PARTY_LICENSES.md", "SOURCE-OFFER.md")
+    }
+    for rel, text in docs.items():
+        if "LGPL-2.1" not in text:
+            return f"{rel} does not mention LGPL-2.1"
+        for version in GLIBC_VERSIONS:
+            if version not in text:
+                return f"{rel} does not name embedded glibc version {version}"
+        for path in STATIC_GLIBC_BINARIES:
+            if path not in text:
+                return f"{rel} does not list static-glibc binary {path}"
+
+    offer = docs["SOURCE-OFFER.md"].lower()
+    for token in ("relink", "three years", "ryuzarza@gmail.com"):
+        if token not in offer:
+            return f"SOURCE-OFFER.md is missing {token!r}"
+
+    lgpl_text = (ROOT / "licenses/LGPL-2.1.txt").read_text()
+    if "GNU LESSER GENERAL PUBLIC LICENSE" not in lgpl_text or "Version 2.1" not in lgpl_text:
+        return "licenses/LGPL-2.1.txt is not the LGPL-2.1 license text"
+    for rel in ("licenses/glibc-LICENSES.txt", "licenses/glibc-2.43-COPYRIGHT.txt"):
+        if "GNU C Library" not in (ROOT / rel).read_text():
+            return f"{rel} is not the glibc copyright/license notice"
+
+    # Validate allowlist metadata using the checker's own glob matcher.
+    spec = importlib.util.spec_from_file_location(
+        "check_license_artifacts", ROOT / "scripts/check-license-artifacts.py")
+    if spec is None or spec.loader is None:
+        return "cannot load scripts/check-license-artifacts.py"
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    entries = json.loads((ROOT / "licenses/allowlist.json").read_text())
+    cache: dict[str, re.Pattern[str]] = {}
+    for path in STATIC_GLIBC_BINARIES:
+        matches = [entry for entry in entries if checker.matches(path, entry, cache)]
+        if not matches:
+            return f"{path} is not covered by licenses/allowlist.json"
+        meta_entries = [entry for entry in matches if entry.get("static_glibc")]
+        if not meta_entries:
+            return f"{path} lacks static_glibc metadata in licenses/allowlist.json"
+        for entry in meta_entries:
+            if "lgpl-2.1" not in str(entry.get("license", "")).lower():
+                return f"{path} static-glibc entry does not name LGPL-2.1"
+    for entry in entries:
+        meta = entry.get("static_glibc")
+        if not meta:
+            continue
+        for field in ("package", "version", "source_ref", "relink_ref"):
+            if not isinstance(meta.get(field), str) or not meta[field].strip():
+                return f"{entry.get('path')} static_glibc metadata is missing {field}"
+        relink_file = meta["relink_ref"].split("#", 1)[0]
+        if not (ROOT / relink_file).is_file():
+            return f"{entry.get('path')} relink_ref points to missing {relink_file}"
+        for ref in meta.get("copyright_refs", []):
+            if not (ROOT / ref).is_file():
+                return f"{entry.get('path')} copyright_ref is missing: {ref}"
+    allow_text = (ROOT / "licenses/allowlist.json").read_text()
+    for ref in sorted(set(re.findall(r"licenses/[A-Za-z0-9._-]+", allow_text))):
+        if not (ROOT / ref).is_file():
+            return f"licenses/allowlist.json references missing license file {ref}"
+
+    readme = (ROOT / "licenses/README.md").read_text()
+    for name in ("glibc-LICENSES.txt", "glibc-2.43-COPYRIGHT.txt",
+                 "musl.txt", "doas.txt", "libressl.txt", "limine.txt",
+                 "linux-COPYING.txt", "MPL-2.0.txt",
+                 "ca-certificates-copyright.txt"):
+        if f"`{name}`" not in readme:
+            return f"licenses/README.md has no provenance entry for {name}"
+    if re.search(r"^\| `(?:MIT|ISC|BSD-2-Clause|BSD-3-Clause)\.txt` \|", readme, re.M):
+        return "licenses/README.md still lists a removed SPDX placeholder as a bundled file"
+
+    if "version=1.37.0" not in (ROOT / "packages/busybox/.META/package").read_text():
+        return "packages/busybox/.META/package does not record BusyBox 1.37.0"
+    if "version=20260816ubuntu0.26.04.2" not in \
+            (ROOT / "packages/ca-certificates/.META/package").read_text():
+        return "packages/ca-certificates/.META/package has the wrong version"
+    bundle_hash = "a9bdea6ecf3eea678a2a25ec45b6167abd5fe18c2caef26380186bceff2a5fdd"
+    for rel in ("packages/ca-certificates/build.sh", "scripts/build-rootfs.sh",
+                "licenses/allowlist.json", "THIRD_PARTY_LICENSES.md",
+                "SOURCE-OFFER.md"):
+        if bundle_hash not in (ROOT / rel).read_text():
+            return f"{rel} does not pin/record the ca-certificates bundle SHA-256"
+
+    build_rootfs = (ROOT / "scripts/build-rootfs.sh").read_text()
+    make_image = (ROOT / "scripts/make-image.sh").read_text()
+    for script_name, text in (("build-rootfs.sh", build_rootfs),
+                              ("make-image.sh", make_image)):
+        for marker in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md", "SOURCE-OFFER.md"):
+            if marker not in text:
+                return f"{script_name} does not install {marker}"
+    installer = (ROOT / "scripts/sane-install.sh").read_text()
+    if 'die "license notices not found' not in installer:
+        return "sane-install.sh does not fail closed when license notices are missing"
+    if "WARNING: license notices not found" in installer:
+        return "sane-install.sh still warns instead of failing closed on missing notices"
+
+    for workflow in ("build-image.yml", "license-check.yml"):
+        text = (WORKFLOW_DIR / workflow).read_text()
+        if "Record build toolchain versions" not in text or \
+                "gcc --version" not in text or "ldd --version" not in text:
+            return f"{workflow} does not record build-host GCC/glibc versions"
+
+    # Fixture check: a fake static-glibc ELF must be rejected without metadata
+    # and accepted once complete static_glibc metadata is present.
+    with tempfile.TemporaryDirectory(prefix="sane-license-fixture-") as tmp_name:
+        tmp = Path(tmp_name)
+        (tmp / "licenses").mkdir()
+        fixture_docs = {
+            "LICENSE": "MIT\n",
+            "NOTICE": "LGPL-2.1\n" + "\n".join((*GLIBC_VERSIONS, "packages/demo/x/bin/demo")) + "\n",
+            "THIRD_PARTY_LICENSES.md": "LGPL-2.1\n" + "\n".join((*GLIBC_VERSIONS, "packages/demo/x/bin/demo")) + "\n",
+            "SOURCE-OFFER.md": "LGPL-2.1\nrelink\nthree years\nryuzarza@gmail.com\n"
+                                + "\n".join((*GLIBC_VERSIONS, "packages/demo/x/bin/demo")) + "\n",
+            "licenses/LGPL-2.1.txt": "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1\n",
+            "licenses/glibc-LICENSES.txt": "GNU C Library\n",
+            "licenses/glibc-2.43-COPYRIGHT.txt": "GNU C Library\n",
+        }
+        for rel, content in fixture_docs.items():
+            (tmp / rel).write_text(content)
+        demo = tmp / "packages/demo/x/bin/demo"
+        demo.parent.mkdir(parents=True)
+        demo.write_bytes(b"\x7fELF\x00\x00GLIBC_PRIVATE\x00GLIBC_TUNABLES\x00")
+
+        allow_entry = {
+            "path": "packages/demo/x/bin/demo",
+            "license": "MIT",
+            "source_ref": "fixture",
+        }
+        (tmp / "licenses/allowlist.json").write_text(json.dumps([allow_entry]))
+        command = [
+            sys.executable, str(ROOT / "scripts/check-license-artifacts.py"),
+            "--repo-root", str(tmp), "--root", "packages",
+            "--allowlist", "licenses/allowlist.json",
+        ]
+        rejected = subprocess.run(command, text=True, capture_output=True)
+        if rejected.returncode == 0:
+            return "license checker accepted a static-glibc ELF without metadata"
+
+        allow_entry.update({
+            "license": "MIT + LGPL-2.1 (embedded static glibc)",
+            "static_glibc": {
+                "package": "GNU C Library (glibc)",
+                "version": GLIBC_VERSIONS[0],
+                "source_ref": "fixture",
+                "relink_ref": "SOURCE-OFFER.md#relink-kit-offer",
+                "copyright_refs": ["licenses/LGPL-2.1.txt"],
+            },
+        })
+        (tmp / "licenses/allowlist.json").write_text(json.dumps([allow_entry]))
+        accepted = subprocess.run(command, text=True, capture_output=True)
+        if accepted.returncode != 0:
+            return ("license checker rejected a valid static-glibc fixture\n"
+                    + accepted.stdout + accepted.stderr)
+    return None
+
+
+def test_ninit_glibc_provenance_validation() -> str | None:
+    """Prebuilt and host-rebuilt ninit provenance must stay distinct and validated."""
+    sidecar_rel = "packages/ninit/.META/glibc-provenance"
+    sidecar_text = (ROOT / sidecar_rel).read_text()
+    fields = {}
+    for line in sidecar_text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key] = value
+    entries = json.loads((ROOT / "licenses/allowlist.json").read_text())
+    ninit_entries = [
+        entry for entry in entries
+        if entry.get("path") == "packages/ninit/x/sbin/init"
+    ]
+    if not ninit_entries:
+        return "licenses/allowlist.json has no ninit entry"
+    ninit_entry = ninit_entries[0]
+    if fields.get("variant") != "prebuilt":
+        return "committed ninit glibc provenance is not variant=prebuilt"
+    if fields.get("sha256") != ninit_entry.get("prebuilt_sha256"):
+        return "ninit sidecar sha256 does not match allowlist prebuilt_sha256"
+    if fields.get("glibc_version") != ninit_entry["static_glibc"]["version"]:
+        return "ninit sidecar glibc_version does not match allowlist static_glibc.version"
+    init_bin = ROOT / "packages/ninit/x/sbin/init"
+    if init_bin.is_file():
+        actual = hashlib.sha256(init_bin.read_bytes()).hexdigest()
+        if fields.get("sha256") != actual:
+            return "ninit sidecar sha256 does not match packages/ninit/x/sbin/init"
+    for rel in ("NOTICE", "THIRD_PARTY_LICENSES.md", "SOURCE-OFFER.md"):
+        if "glibc-provenance" not in (ROOT / rel).read_text():
+            return f"{rel} does not document the ninit glibc-provenance sidecar"
+    if 'id="build-host-glibc-source"' not in (ROOT / "SOURCE-OFFER.md").read_text():
+        return "SOURCE-OFFER.md is missing the build-host-glibc-source anchor"
+
+    with tempfile.TemporaryDirectory(prefix="sane-ninit-provenance-") as tmp_name:
+        tmp = Path(tmp_name)
+        (tmp / "licenses").mkdir()
+        artifact = b"\x7fELF\x00\x00GLIBC_PRIVATE\x00GLIBC_TUNABLES\x00"
+        artifact_digest = hashlib.sha256(artifact).hexdigest()
+        fixture_docs = {
+            "LICENSE": "MIT\n",
+            "NOTICE": "LGPL-2.1 2.43-2ubuntu2.9 packages/demo/x/bin/demo\n"
+                       "build-host glibc glibc-provenance\n",
+            "THIRD_PARTY_LICENSES.md": "LGPL-2.1 2.43-2ubuntu2.9 "
+                                         "packages/demo/x/bin/demo\nbuild-host glibc glibc-provenance\n",
+            "SOURCE-OFFER.md": "LGPL-2.1 2.43-2ubuntu2.9 packages/demo/x/bin/demo\n"
+                                "relink three years ryuzarza@gmail.com\n"
+                                "build-host glibc glibc-provenance\n"
+                                '<a id="build-host-glibc-source"></a>\n',
+            "licenses/LGPL-2.1.txt": "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1\n",
+            "licenses/glibc-LICENSES.txt": "GNU C Library\n",
+            "licenses/glibc-2.43-COPYRIGHT.txt": "GNU C Library\n",
+        }
+        for rel, content in fixture_docs.items():
+            (tmp / rel).write_text(content)
+        artifact_path = tmp / "packages/demo/x/bin/demo"
+        artifact_path.parent.mkdir(parents=True)
+        sidecar_path = tmp / "packages/demo/.META/glibc-provenance"
+        sidecar_path.parent.mkdir(parents=True)
+
+        def output(proc) -> str:
+            return proc.stdout + proc.stderr
+
+        def run_case(sidecar: str, prebuilt_sha: str, payload: bytes = artifact):
+            artifact_path.write_bytes(payload)
+            sidecar_path.write_text(sidecar)
+            allow_entry = {
+                "path": "packages/demo/x/bin/demo",
+                "license": "MIT + LGPL-2.1 (embedded static glibc)",
+                "source_ref": "fixture",
+                "glibc_provenance": "packages/demo/.META/glibc-provenance",
+                "prebuilt_sha256": prebuilt_sha,
+                "static_glibc": {
+                    "package": "GNU C Library (glibc)",
+                    "version": "2.43-2ubuntu2.9",
+                    "source_ref": "fixture",
+                    "relink_ref": "SOURCE-OFFER.md#relink-kit-offer",
+                    "copyright_refs": ["licenses/LGPL-2.1.txt"],
+                },
+            }
+            (tmp / "licenses/allowlist.json").write_text(json.dumps([allow_entry]))
+            return subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts/check-license-artifacts.py"),
+                    "--repo-root", str(tmp), "--root", "packages",
+                    "--allowlist", "licenses/allowlist.json",
+                ],
+                text=True,
+                capture_output=True,
+            )
+
+        def sidecar(variant: str, sha: str, version: str = "2.43-2ubuntu2.9",
+                    distro: str = "ubuntu-26.04",
+                    source_version: str = "2.43-2ubuntu2.9",
+                    source: str = "https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9",
+                    compiler: str = "gcc fixture") -> str:
+            return (
+                f"variant={variant}\n"
+                "binary_path=packages/demo/x/bin/demo\n"
+                f"sha256={sha}\n"
+                f"glibc_version={version}\n"
+                f"glibc_distro={distro}\n"
+                "glibc_source_package=glibc\n"
+                f"glibc_source_version={source_version}\n"
+                f"glibc_source={source}\n"
+                f"compiler={compiler}\n"
+            )
+
+        valid_prebuilt = run_case(sidecar("prebuilt", artifact_digest), artifact_digest)
+        if valid_prebuilt.returncode != 0:
+            return ("checker rejected a valid prebuilt ninit provenance fixture\n"
+                    + valid_prebuilt.stdout + valid_prebuilt.stderr)
+        bad_prebuilt_sha = run_case(sidecar("prebuilt", "0" * 64), artifact_digest)
+        if bad_prebuilt_sha.returncode == 0 or \
+                "prebuilt glibc provenance sha256" not in output(bad_prebuilt_sha):
+            return "checker accepted prebuilt provenance with a mismatched sha256"
+        bad_prebuilt_version = run_case(
+            sidecar("prebuilt", artifact_digest, version="9.9-fixture"), artifact_digest)
+        if bad_prebuilt_version.returncode == 0 or \
+                "prebuilt glibc provenance version" not in output(bad_prebuilt_version):
+            return "checker accepted prebuilt provenance with a mismatched glibc version"
+        bad_prebuilt_source = run_case(
+            sidecar("prebuilt", artifact_digest, source="ftp://invalid.example/glibc"),
+            artifact_digest)
+        if bad_prebuilt_source.returncode == 0:
+            return "checker accepted prebuilt provenance with a non-http(s) source URL"
+
+        host_source = "https://sources.debian.org/src/glibc/2.41-12+deb13u4/"
+        valid_host = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="debian-13", source_version="2.41-12+deb13u4",
+                     source=host_source),
+            "f" * 64)
+        if valid_host.returncode != 0:
+            return ("checker rejected a valid host-rebuild ninit provenance fixture\n"
+                    + valid_host.stdout + valid_host.stderr)
+        reused_prebuilt = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="debian-13", source_version="2.41-12+deb13u4",
+                     source=host_source),
+            artifact_digest)
+        if reused_prebuilt.returncode == 0 or \
+                "reuses the prebuilt sha256" not in output(reused_prebuilt):
+            return "checker accepted host-rebuild provenance reusing the prebuilt sha256"
+        stale_payload = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="debian-13", source_version="2.41-12+deb13u4",
+                     source=host_source),
+            "f" * 64, payload=artifact + b"tampered")
+        if stale_payload.returncode == 0 or \
+                "glibc provenance sha256 mismatch" not in output(stale_payload):
+            return "checker accepted a host-rebuild sidecar whose sha256 does not match the payload"
+        bad_host_source = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="debian-13", source_version="2.41-12+deb13u4",
+                     source="https://sources.debian.org/src/glibc/other/"),
+            "f" * 64)
+        if bad_host_source.returncode == 0 or \
+                "does not name glibc_source_version" not in output(bad_host_source):
+            return "checker accepted a host-rebuild source URL without the glibc_source_version"
+        anchor_ok = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="unknown", source_version="2.41-12+deb13u4",
+                     source="SOURCE-OFFER.md#build-host-glibc-source"),
+            "f" * 64)
+        if anchor_ok.returncode != 0:
+            return ("checker rejected a host-rebuild provenance anchor present in SOURCE-OFFER.md\n"
+                    + anchor_ok.stdout + anchor_ok.stderr)
+        anchor_missing = run_case(
+            sidecar("host-rebuild", artifact_digest, version="2.41-12+deb13u4",
+                     distro="unknown", source_version="2.41-12+deb13u4",
+                     source="SOURCE-OFFER.md#missing-anchor"),
+            "f" * 64)
+        if anchor_missing.returncode == 0 or \
+                "missing from SOURCE-OFFER.md" not in output(anchor_missing):
+            return "checker accepted a host-rebuild provenance anchor missing from SOURCE-OFFER.md"
+        bad_variant = run_case(sidecar("bogus", artifact_digest), "f" * 64)
+        if bad_variant.returncode == 0 or \
+                "invalid glibc provenance variant" not in output(bad_variant):
+            return "checker accepted an invalid glibc provenance variant"
+    return None
+
+
+def test_installer_license_preflight_order() -> str | None:
+    script = (ROOT / "scripts/sane-install.sh").read_text()
+    lines = script.splitlines()
+
+    def first_line(needle: str) -> int | None:
+        for number, line in enumerate(lines, 1):
+            if needle in line:
+                return number
+        return None
+
+    notice_resolution = first_line('NOTICE_BASE=""')
+    notice_die = first_line('die "license notices not found')
+    partition = first_line("# Step 1: Partitioning")
+    copy = first_line('"$TARGET_ROOT/usr/share/doc/sane-linux/$notice_file"')
+    if None in (notice_resolution, notice_die, partition, copy):
+        return "sane-install.sh is missing license preflight/partition/copy landmarks"
+    if not (notice_resolution < notice_die < partition):
+        return (f"sane-install.sh must resolve and validate NOTICE_BASE before "
+                f"partitioning (notice={notice_resolution}, die={notice_die}, "
+                f"partition={partition})")
+    if not (partition < copy):
+        return "sane-install.sh should keep the notice copy after partitioning"
+    late = [
+        (number, line.strip()) for number, line in enumerate(lines, 1)
+        if "NOTICE_BASE=" in line and number > partition
+    ]
+    if late:
+        return f"sane-install.sh resolves NOTICE_BASE after partitioning: {late[0]}"
+    return None
+
+
 def test_security_scope_and_signing_freeze() -> str | None:
     for name in ("SECURITY.md", "SECURITY.id.md"):
         text = (ROOT / name).read_text().lower()
@@ -401,6 +805,23 @@ def test_actions_are_pinned_and_consistent() -> str | None:
     return None
 
 
+def test_license_audit_workflow_triggers() -> str | None:
+    workflow = (WORKFLOW_DIR / "license-audit.yml").read_text()
+    if not re.search(r"^  pull_request:", workflow, re.M):
+        return "license-audit.yml lacks a pull_request trigger for PR-only branches"
+    if not re.search(r"^  workflow_dispatch:", workflow, re.M):
+        return "license-audit.yml lacks workflow_dispatch"
+    if not re.search(r"^  issue_comment:", workflow, re.M):
+        return "license-audit.yml lacks issue_comment"
+    if "github.event_name == 'pull_request'" not in workflow:
+        return "license-audit.yml job condition does not allow pull_request events"
+    if "github.event.pull_request.number" not in workflow:
+        return "license-audit.yml does not map pull_request.number into INPUT_PR_NUMBER"
+    if "github.event.pull_request.head.repo.full_name == github.repository" not in workflow:
+        return "license-audit.yml does not skip fork pull requests (LLM secrets unavailable)"
+    return None
+
+
 def test_workflows_use_least_privilege_permissions() -> str | None:
     for workflow in workflow_files():
         header = workflow.read_text().partition("\njobs:\n")[0]
@@ -484,11 +905,15 @@ def main() -> int:
         ("cgroup snapshots tolerate no matches and detect leaks", test_cgroup_snapshots_allow_no_matches_and_detect_leaks),
         ("installer boot check uses KVM host CPU or TCG -cpu max", test_installer_boot_uses_cpu_compatible_qemu_args),
         ("third-party license notice covers bundled components", test_third_party_licenses),
+        ("license compliance artifacts cover static glibc and fail closed", test_license_compliance_artifacts),
+        ("ninit glibc provenance keeps prebuilt and host-rebuild validated and distinct", test_ninit_glibc_provenance_validation),
+        ("installer license notice preflight runs before partitioning", test_installer_license_preflight_order),
         ("security policy covers all components and freezes SPM signing", test_security_scope_and_signing_freeze),
         ("documentation index and IPC list are current", test_docs_sync),
         ("community and dependabot files exist", test_community_files),
         ("static analysis and UBSan gates are configured", test_static_analysis_gates),
         ("workflow actions are SHA-pinned and pinned consistently", test_actions_are_pinned_and_consistent),
+        ("license-audit workflow is triggerable from PRs, manual dispatch and owner comments", test_license_audit_workflow_triggers),
         ("workflows declare least-privilege top-level permissions", test_workflows_use_least_privilege_permissions),
         ("make command parsing skips options and assignments", test_make_command_parsing),
         ("workflow commands reference existing make targets and scripts", test_workflow_commands_reference_existing_make_targets_and_scripts),

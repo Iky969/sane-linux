@@ -20,7 +20,7 @@ S.A.N.E packages are deterministic tar archives compressed using `xz` (LZMA2) or
 | **Resource Ceiling** | `< 8 MB` decompression RAM (`xz -d`) | `< 1 MB` decompression RAM (`gzip -d`) |
 
 ### Example Package Filenames
-- `busybox-1.36.1-1-x86_64.spm.tar.xz`
+- `busybox-1.37.0-1-x86_64.spm.tar.xz`
 - `ninit-1.1.0-1-x86_64.spm.tar.xz`
 - `sane-hello-0.1.0-1-x86_64.spm.tar.xz`
 - `limine-static-12.9.6-1-x86_64.spm.tar.xz`

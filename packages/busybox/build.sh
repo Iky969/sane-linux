@@ -64,6 +64,49 @@ if ! is_static_elf "$BB_BIN"; then
     exit 1
 fi
 
+# Keep .META/package in sync with the selected BusyBox variant. The published
+# prebuilt payload is Ubuntu 1:1.37.0-7ubuntu1; a rootfs/source-built binary is
+# generally 1.36.1 (or another version) and must not be mislabeled as 1.37.0.
+PREBUILT_BUSYBOX_SHA256="8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7"
+bb_sha256=""
+command -v sha256sum >/dev/null 2>&1 && bb_sha256="$(sha256sum "$BB_BIN" | cut -d' ' -f1)"
+if [ "$bb_sha256" = "$PREBUILT_BUSYBOX_SHA256" ]; then
+    bb_pkg_version="1.37.0"
+    bb_pkg_desc="Static BusyBox 1.37.0 multi-call binary and core applets (Ubuntu 1:1.37.0-7ubuntu1)"
+else
+    bb_pkg_version=""
+    if command -v strings >/dev/null 2>&1; then
+        bb_pkg_version="$(strings "$BB_BIN" 2>/dev/null | sed -n 's/^BusyBox v\([0-9][0-9A-Za-z._-]*\).*/\1/p' | head -n1 || true)"
+    fi
+    if [ -z "$bb_pkg_version" ]; then
+        bb_line="$("$BB_BIN" 2>&1 | head -n1 || true)"
+        bb_pkg_version="$(printf '%s\n' "$bb_line" | sed -n 's/^BusyBox v\([0-9][0-9A-Za-z._-]*\).*/\1/p' || true)"
+    fi
+    [ -n "$bb_pkg_version" ] || {
+        printf 'ERROR: cannot determine BusyBox version from %s for package metadata\n' "$BB_BIN" >&2
+        exit 1
+    }
+    bb_pkg_desc="Static BusyBox $bb_pkg_version multi-call binary and core applets (built from source with the build-host toolchain)"
+fi
+
+bb_manifest="$PKG_DIR/.META/package"
+[ -f "$bb_manifest" ] && [ ! -L "$bb_manifest" ] || {
+    printf 'ERROR: BusyBox package manifest missing or invalid: %s\n' "$bb_manifest" >&2
+    exit 1
+}
+bb_manifest_tmp="${bb_manifest}.tmp.$$"
+awk -v version="$bb_pkg_version" -v desc="$bb_pkg_desc" '
+    BEGIN { saw_version = 0; saw_desc = 0 }
+    /^version=/ { print "version=" version; saw_version = 1; next }
+    /^description=/ { print "description=" desc; saw_desc = 1; next }
+    { print }
+    END {
+        if (!saw_version) print "version=" version
+        if (!saw_desc) print "description=" desc
+    }
+' "$bb_manifest" > "$bb_manifest_tmp"
+mv -f "$bb_manifest_tmp" "$bb_manifest"
+
 mkdir -p "$OUT_DIR" "$PKG_DIR/x/bin" "$PKG_DIR/x/sbin" "$PKG_DIR/x/usr/share/udhcpc"
 [ -f "$PKG_DIR/x/usr/share/udhcpc/default.script" ] && chmod 0755 "$PKG_DIR/x/usr/share/udhcpc/default.script"
 

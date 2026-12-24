@@ -263,4 +263,5 @@ Current release: **v1.2.0** (See full release details in [RELEASE-NOTES-v1.2.0.m
 [MIT](LICENSE) © 2026 Iky969. Security issues: do not open public issues — please follow [SECURITY.md](SECURITY.md).
 
 Bundled third-party components keep their upstream licenses; see
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [NOTICE](NOTICE).
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), [NOTICE](NOTICE), and the
+written source/relink offer in [SOURCE-OFFER.md](SOURCE-OFFER.md).
