@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.A.N.E Package Manager (spm) Architecture &amp; CLI Reference - SANE Linux Documentation</title>
+<style>
+:root { color-scheme: light dark; --accent: #2f6f4f; --border: #d0d7de; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+       line-height: 1.6; color: #1f2328; background: #fff; }
+@media (prefers-color-scheme: dark) { body { color: #e6edf3; background: #0d1117; }
+  a { color: #7ee2a8; } nav { background: #161b22; border-color: #30363d; } }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header { border-bottom: 1px solid var(--border); padding: 0.8rem 1.5rem; }
+header a { font-weight: 600; color: inherit; }
+.layout { display: flex; gap: 2rem; max-width: 1200px; margin: 0 auto; padding: 1.5rem; }
+nav { flex: 0 0 260px; font-size: 0.9rem; position: sticky; top: 1rem; align-self: flex-start;
+      max-height: calc(100vh - 2rem); overflow-y: auto; }
+nav .nav-group { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em;
+                 opacity: 0.6; margin: 1rem 0 0.3rem; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav li a { display: block; padding: 0.15rem 0.4rem; border-radius: 4px; color: inherit; }
+nav li a[aria-current] { background: rgba(47, 111, 79, 0.15); font-weight: 600; }
+main { flex: 1; min-width: 0; max-width: 820px; }
+main h1, main h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; }
+main table { border-collapse: collapse; display: block; overflow-x: auto; }
+main th, main td { border: 1px solid var(--border); padding: 0.4rem 0.7rem; }
+main code { background: rgba(127, 127, 127, 0.15); padding: 0.1rem 0.3rem; border-radius: 4px; }
+main pre { background: rgba(127, 127, 127, 0.12); padding: 0.8rem; overflow-x: auto; border-radius: 6px; }
+main pre code { background: none; padding: 0; }
+main blockquote { margin: 0; padding-left: 1rem; border-left: 3px solid var(--border); opacity: 0.85; }
+footer { border-top: 1px solid var(--border); padding: 1rem 1.5rem; font-size: 0.85rem; opacity: 0.7; }
+@media (max-width: 800px) { .layout { flex-direction: column; } nav { position: static; max-height: none; } }
+</style>
+</head>
+<body>
+<header><a href="index.html">SANE Linux Documentation</a></header>
+<div class="layout">
+<nav>
+<p class="nav-group">English</p><ul>
+<li><a href="index.html">ninit Documentation</a></li>
+<li><a href="account-security.html">Account &amp; Security (Phase A)</a></li>
+<li><a href="architecture.html">ninit Architecture</a></li>
+<li><a href="boot-pipeline.html">S.A.N.E Boot Pipeline &amp; Initramfs Architecture</a></li>
+<li><a href="build-and-test.html">Build and Test Guide</a></li>
+<li><a href="configuration.html">ninit Configuration Reference</a></li>
+<li><a href="distro-builder.html">Distro Builder: Minimal Rootfs + QEMU Boot</a></li>
+<li><a href="distro-image-builder.html">S.A.N.E Distro Image Builder &amp; Limine Boot Architecture</a></li>
+<li><a href="glossary-i18n.html">Sane-Linux English Migration Glossary &amp; Translation Table</a></li>
+<li><a href="networking.html">Networking (Phase B)</a></li>
+<li><a href="package-format.html">S.A.N.E Package Format Specification (.spm.tar.xz)</a></li>
+<li><a href="package-manager.html" aria-current="page">S.A.N.E Package Manager (spm) Architecture &amp; CLI Reference</a></li>
+<li><a href="reliability.html">Reliability (Phase C)</a></li>
+<li><a href="toolchain-and-rootfs-from-source.html">Building S.A.N.E Linux from Source: Toolchain, Kernel, BusyBox, ninit &amp; Rootfs Assembly</a></li>
+<li><a href="try-sane.html">Mencoba SANE Linux</a></li>
+</ul>
+<p class="nav-group">Bahasa Indonesia</p><ul>
+<li><a href="id/index.html">Dokumentasi ninit</a></li>
+<li><a href="id/architecture.html">Arsitektur ninit</a></li>
+<li><a href="id/build-and-test.html">Build dan pengujian</a></li>
+<li><a href="id/configuration.html">Konfigurasi ninit</a></li>
+<li><a href="id/distro-builder.html">Distro builder: rootfs minimal + boot di QEMU</a></li>
+</ul>
+</nav>
+<main>
+<h1 id="sane-package-manager-spm-architecture-cli-reference">S.A.N.E Package Manager (<code>spm</code>) Architecture &amp; CLI Reference</h1>
+<p><em><a href="package-manager.html">English</a></em></p>
+<p>This document defines the formal architecture, flat-file database layout, concurrency locking contracts, security invariants, and CLI command interface for the S.A.N.E Package Manager (<code>spm</code>).</p>
+<hr />
+<h2 id="1-executive-summary-core-tenets">1. Executive Summary &amp; Core Tenets</h2>
+<p>The S.A.N.E Package Manager (<code>spm</code>) is a lightweight, standalone package management system for S.A.N.E Linux. It provides deterministic package lifecycle management, atomic transactions, cryptographic integrity verification, and safe uninstallation for S.A.N.E Linux appliances and distributions. <code>spm</code> is POSIX-style <code>/bin/sh</code> (uses <code>local</code>, supported by dash, ash and BusyBox ash); <code>build-package.sh</code> and its test harness use Bash.</p>
+<h3 id="core-architectural-tenets">Core Architectural Tenets</h3>
+<ol>
+<li><strong>Offline-First &amp; Self-Contained</strong>: <code>spm</code> operates entirely offline without mandatory network repositories or daemon dependencies. Packages are distributed as local cryptographically verified <code>.spm.tar.xz</code> (or <code>.spm.tar.gz</code>) containers.</li>
+<li><strong>Fail-Closed Atomic Transactions &amp; Unified Rollback</strong>: Every install transaction executes in isolated staging. Checksums, manifest parity, dependencies, path security, and declarative service snippets are verified before a single byte touches the target filesystem. A unified rollback journal snapshots both filesystem replacements and database state (<code>installed/&lt;pkg&gt;</code>, <code>providers</code>, <code>rdeps</code>, <code>world</code>). Any fault during file commit or database update triggers a full transactional rollback restoring both the filesystem and database to their exact pre-transaction state.</li>
+<li><strong>ETXTBSY Immunity (Atomic <code>rename(2)</code> Replacement)</strong>: Files and running daemons are deployed strictly using <code>mv</code> (atomic <code>rename(2)</code> / dentry replacement), completely avoiding in-place <code>cp</code> truncation or write operations that produce Linux <code>ETXTBSY</code> ("Text file busy") errors.</li>
+<li><strong>Anti-Traversal &amp; Destination Symlink Guard</strong>: Archives and manifests are pre-audited. Relative path traversal (<code>..</code>), leading slashes (<code>/</code>), double slashes (<code>//</code>), invalid characters, escaping symlinks, and existing destination path components resolving outside <code>TARGET_ROOT</code> are rejected with immediate failure.</li>
+<li><strong>Strict 1:1 Manifest &amp; Checksum Parity</strong>: Every entry in <code>.META/files</code> must bidirectionally match <code>./x/</code> payload files, preventing unrecorded payload files or ghost entries. Cryptographic verification mandates <code>.META/sha256</code> with 64-character hex digests and an exact 1:1 match for every regular file.</li>
+<li><strong>Package Upgrade Cleanup of Obsolete Files</strong>: On self-upgrade, obsolete files present in the previous package version but omitted from the new version are safely pruned bottom-up and stripped from <code>providers</code>, with automatic backup into the rollback journal for rollback protection.</li>
+<li><strong>Safe Bottom-Up Removal (Zero <code>rm -rf</code>)</strong>: File deletion traverses in reverse depth order. Directories are pruned exclusively via <code>rmdir</code> on empty nodes (<code>rmdir 2&gt;/dev/null || true</code>), strictly preventing accidental destruction of shared system directories (<code>/usr/bin</code>, <code>/etc</code>).</li>
+<li><strong>Declarative Service Integration (No Shell Hooks)</strong>: Packages cannot execute arbitrary pre/post-install shell hooks. Daemons integrate solely via declarative single-line <code>ninit</code> service snippets placed under <code>/usr/share/ninit/services/</code>.</li>
+</ol>
+<hr />
+<h2 id="2-flat-file-database-layout-varlibspm">2. Flat-File Database Layout (<code>/var/lib/spm/</code>)</h2>
+<p>The <code>spm</code> database resides at <code>/var/lib/spm/</code> (or <code>&lt;root&gt;/var/lib/spm/</code> when invoked with <code>--root &lt;path&gt;</code>). All database records use human-readable, line-delimited flat files easily inspected and debugged with standard coreutils (<code>cat</code>, <code>grep</code>, <code>awk</code>, <code>sort</code>):</p>
+<pre><code>/var/lib/spm/
+├── installed/                          # Per-package installation records
+│   ├── busybox/
+│   │   ├── package                     # Manifest (name, version, release, arch, base)
+│   │   ├── files.list                  # Absolute installed paths (/bin/busybox, /bin/sh)
+│   │   ├── sha256                      # SHA-256 digests for regular files
+│   │   ├── depends                     # Line-separated dependency declarations
+│   │   └── version                     # Upstream version and release (&lt;version&gt;-&lt;release&gt;)
+│   └── sane-hello/
+│       ├── package
+│       ├── files.list
+│       ├── sha256
+│       ├── depends
+│       └── version
+├── providers                           # Global reverse index: &lt;absolute_path&gt;\t&lt;pkg-name&gt;
+├── rdeps/                              # Reverse dependency tracking: &lt;dependency&gt;\t&lt;dependent&gt;
+│   └── busybox                         # Lists packages dependent on busybox (e.g. sane-hello)
+├── world                               # Set of explicitly requested packages (sorted, unique)
+├── staging/                            # Scratch directory for ephemeral staging transactions
+└── spm.lock                            # Exclusive flock advisory lock for concurrency protection
+</code></pre>
+<h3 id="database-component-specifications">Database Component Specifications</h3>
+<table>
+<thead>
+<tr>
+<th>File / Directory</th>
+<th>Format</th>
+<th>Invariant / Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>installed/&lt;name&gt;/package</code></td>
+<td><code>key=value</code> pairs</td>
+<td>Immutable record of the installed package manifest.</td>
+</tr>
+<tr>
+<td><code>installed/&lt;name&gt;/files.list</code></td>
+<td>Normalized absolute paths</td>
+<td>Sorted list of all installed files, symlinks, and directories.</td>
+</tr>
+<tr>
+<td><code>installed/&lt;name&gt;/sha256</code></td>
+<td><code>&lt;hash&gt;  &lt;relpath&gt;</code></td>
+<td>Checksums recorded at package build time.</td>
+</tr>
+<tr>
+<td><code>installed/&lt;name&gt;/depends</code></td>
+<td>One package name per line</td>
+<td>Direct dependencies declared by this package.</td>
+</tr>
+<tr>
+<td><code>installed/&lt;name&gt;/version</code></td>
+<td><code>&lt;version&gt;-&lt;release&gt;</code></td>
+<td>Package release version for fast O(1) query.</td>
+</tr>
+<tr>
+<td><code>providers</code></td>
+<td><code>&lt;path&gt;\t&lt;pkg-name&gt;</code></td>
+<td>Sorted unique tab-separated reverse path index for conflict detection and <code>query</code>.</td>
+</tr>
+<tr>
+<td><code>rdeps/&lt;dep-name&gt;</code></td>
+<td><code>&lt;dep&gt;\t&lt;pkg&gt;</code></td>
+<td>Reverse dependency tracking preventing premature removal of required packages.</td>
+</tr>
+<tr>
+<td><code>world</code></td>
+<td>One package name per line</td>
+<td>Canonical set of user-installed packages.</td>
+</tr>
+<tr>
+<td><code>staging/</code></td>
+<td>Ephemeral scratch directory</td>
+<td>Holds <code>tx-&lt;pkg&gt;-&lt;pid&gt;</code> trees during verification and commit. Purged upon completion.</td>
+</tr>
+<tr>
+<td><code>spm.lock</code></td>
+<td>Empty lockfile</td>
+<td>Target for <code>flock(1)</code> serialization across concurrent operations.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="3-concurrency-locking-contract">3. Concurrency &amp; Locking Contract</h2>
+<p>To ensure transaction isolation across concurrent package manager instances:</p>
+<ol>
+<li><strong>Lock Mechanism</strong>: Concurrency safety is enforced using Linux kernel file locks via <code>flock(1)</code>.</li>
+<li><strong>Exclusive Mutation Lock (<code>flock -x</code>)</strong>:</li>
+<li>Subcommands that alter persistent filesystem state or database records (<code>init</code>, <code>install</code>, <code>remove</code>) acquire an exclusive lock on <code>/var/lib/spm/spm.lock</code>.</li>
+<li>If another <code>spm</code> process currently holds the lock, the incoming instance logs a wait notice and blocks until the active transaction completes:
+     <code>bash
+     exec 9&gt;"$LOCK_FILE"
+     flock -x 9</code></li>
+<li><strong>Shared Read Lock (<code>flock -s</code>)</strong>:</li>
+<li>Query subcommands (<code>list</code>, <code>info</code>, <code>query</code>) acquire a shared read lock on <code>/var/lib/spm/spm.lock</code>. Multiple concurrent readers can execute in parallel without reading intermediate uncommitted states during an ongoing <code>install</code> or <code>remove</code>.</li>
+<li><strong>Fail-Closed Unlock Guarantee</strong>:</li>
+<li>Lock file descriptors are tied to shell process descriptors. In the event of an unhandled crash, <code>SIGKILL</code>, or <code>set -e</code> abort, the kernel automatically closes open file descriptors and releases held locks immediately.</li>
+</ol>
+<hr />
+<h2 id="4-cli-subcommand-reference">4. CLI Subcommand Reference</h2>
+<p><code>spm</code> provides a standard UNIX-style command interface. The global option <code>--root &lt;path&gt;</code> (or <code>-r &lt;path&gt;</code>) allows operating against offline targets, chroot trees, or mounted installation media.</p>
+<h3 id="synopsis">Synopsis</h3>
+<pre><code class="language-bash">spm [OPTIONS] &lt;subcommand&gt; [ARGS...]
+</code></pre>
+<h3 id="global-options">Global Options</h3>
+<ul>
+<li><code>-r, --root &lt;path&gt;</code>: Direct operations to an alternate root directory <code>&lt;path&gt;</code> (default: <code>/</code>).</li>
+<li><code>-h, --help</code>: Display usage summary and exit.</li>
+<li><code>-v, --version</code>: Display <code>spm</code> version information.</li>
+</ul>
+<hr />
+<h3 id="41-spm-init">4.1 <code>spm init</code></h3>
+<p>Initializes the flat-file database layout under <code>/var/lib/spm/</code> if it does not already exist.</p>
+<pre><code class="language-bash"># Initialize host database
+spm init
+
+# Initialize offline target rootfs
+spm init --root /mnt/target
+</code></pre>
+<p><strong>Actions</strong>:
+- Creates <code>installed/</code>, <code>rdeps/</code>, and <code>staging/</code> directories.
+- Touches empty <code>providers</code>, <code>world</code>, and <code>spm.lock</code> files.</p>
+<hr />
+<h3 id="42-spm-list">4.2 <code>spm list</code></h3>
+<p>Lists all currently installed packages along with their version, build release, target architecture, and base flag.</p>
+<pre><code class="language-bash">spm list [--root &lt;path&gt;]
+</code></pre>
+<p><strong>Example Output</strong>:</p>
+<pre><code class="language-text">busybox 1.37.0-1 x86_64 base=true
+kernel 6.6.134-1 x86_64 base=true
+limine-static 12.9.6-1 x86_64 base=true
+ninit 1.1.0-1 x86_64 base=true
+sane-hello 0.1.0-1 x86_64 base=false
+</code></pre>
+<hr />
+<h3 id="43-spm-info-pkg-name">4.3 <code>spm info &lt;pkg-name&gt;</code></h3>
+<p>Displays detailed metadata, description, and dependencies for an installed package.</p>
+<pre><code class="language-bash">spm info sane-hello [--root &lt;path&gt;]
+</code></pre>
+<p><strong>Example Output</strong>:</p>
+<pre><code class="language-text">Name: sane-hello
+Version: 0.1.0
+Release: 1
+Architecture: x86_64
+Base: false
+Description: Minimal test package for S.A.N.E Linux
+Dependencies: busybox
+</code></pre>
+<hr />
+<h3 id="44-spm-query-path">4.4 <code>spm query &lt;path&gt;</code></h3>
+<p>Finds which installed package owns a given absolute or relative filesystem path using the <code>providers</code> reverse index.</p>
+<pre><code class="language-bash"># Query absolute binary path
+spm query /usr/bin/sane-hello
+
+# Query relative path or with offline root
+spm query usr/bin/sane-hello --root /mnt/target
+</code></pre>
+<p><strong>Output</strong>:</p>
+<pre><code class="language-text">/usr/bin/sane-hello is provided by sane-hello
+</code></pre>
+<p>If no package provides the path, <code>spm</code> exits with code <code>1</code>:</p>
+<pre><code class="language-text">ERROR: No package provides /usr/bin/unknown
+</code></pre>
+<hr />
+<h3 id="45-spm-install-archivespmtarxz">4.5 <code>spm install &lt;archive.spm.tar.xz&gt;</code></h3>
+<p>Installs a package archive into the target filesystem using a 6-stage atomic transaction.</p>
+<pre><code class="language-bash">spm install /distro/packages/sane-hello-0.1.0-1-x86_64.spm.tar.xz [--root &lt;path&gt;]
+</code></pre>
+<p><strong>Transaction Stages</strong>:
+1. <strong>Archive Security Audit</strong>: Pre-inspects archive member names and symlink targets with <code>tar -tf</code> and <code>tar -tvf</code> before uncompressing payload. Rejects path traversal (<code>..</code>), leading slashes, and escaping symlinks.
+2. <strong>Metadata &amp; Dependency Audit</strong>: Reads <code>.META/package</code> and <code>.META/depends</code> directly from archive. Validates name syntax, architecture compatibility (<code>x86_64</code> or <code>all</code>), and verifies all required dependency packages are already present in <code>/var/lib/spm/installed/</code>.
+3. <strong>Collision Detection &amp; Destination Symlink Guard</strong>:
+   - Inspects <code>.META/files</code> line-by-line: rejects empty entries, leading slashes, double slashes (<code>//</code>), path traversal (<code>..</code>), dot segments, invalid characters (<code>^[a-zA-Z0-9._/+-]+$</code>), and any payload path under the reserved package-manager namespace <code>var/lib/spm/</code>. Payload symlinks whose targets resolve into <code>var/lib/spm/</code> are rejected too.
+   - Deep inspection of all destination directory path components under <code>TARGET_ROOT</code>: rejects any path component resolving outside <code>TARGET_ROOT</code> or into the reserved <code>var/lib/spm/</code> namespace via existing filesystem symlinks.
+   - Audits payload paths against <code>/var/lib/spm/providers</code>:
+     - If a path is already owned by another package: <strong>ABORT (Conflict)</strong>.
+     - If a path exists on disk but is unrecorded in <code>providers</code>:
+       - If <code>base=true</code>: allowed to claim unowned file (rootfs bootstrap).
+       - If <code>base=false</code>: <strong>ABORT (Unowned file collision)</strong>.
+     - If a path is owned by the same package: allowed (idempotent self-upgrade).
+4. <strong>Staging Extraction, Parity &amp; Checksum Verification</strong>:
+   - Extracts archive to scratch directory <code>/var/lib/spm/staging/tx-&lt;pkg&gt;-&lt;pid&gt;/</code>.
+   - <strong>Bidirectional 1:1 Manifest Parity</strong>: Compares <code>.META/files</code> against actual entries in <code>./x/</code> payload. Rejects ghost entries (in manifest but missing in payload) and unrecorded entries (in payload but missing from manifest). Rejects duplicate entries.
+   - <strong>Fail-Closed SHA-256 Verification</strong>: Mandates <code>.META/sha256</code> exists. Validates 64-character hex digests. Enforces exact 1:1 match across all regular files in payload (every regular file must have a checksum, and every checksum must correspond to a regular file).
+   - Validates declarative <code>ninit</code> service snippets (single line, no shell metacharacters, no system state or IPC keywords).
+5. <strong>Atomic Commit via <code>rename(2)</code> &amp; Obsolete File Pruning</strong>:
+   - <strong>Unified Rollback Journal</strong>: Snapshots pre-install database state (<code>installed/&lt;pkg&gt;</code>, <code>providers</code>, <code>rdeps</code>, <code>world</code>) and initializes filesystem rollback records (<code>created</code> and <code>backup</code>) in <code>/var/lib/spm/staging/tx-&lt;pkg&gt;-&lt;pid&gt;/.journal/</code>.
+   - Re-verifies destination directory path components against symlink escapes under <code>TARGET_ROOT</code>.
+   - Moves files into destination root using <code>mv -f</code> (calling <code>rename(2)</code> / atomic dentry replacement). Backs up replaced files into rollback backup.
+   - <strong>Obsolete File Pruning on Self-Upgrade</strong>: Compares old <code>installed/&lt;pkg&gt;/files.list</code> against new manifest. Obsolete files absent in the new version are safely moved to the rollback backup (pruned from disk, preserved for rollback), and empty obsolete directories are pruned bottom-up.
+   - <strong>Unified Fault Recovery</strong>: If any failure occurs during file movement or subsequent database commit, automated rollback restores both the filesystem (restoring regular files and symlinks from backup via <code>find \( -type f -o -type l \) -print0</code>, purging created files) and database state from the journal.
+6. <strong>Database Commit &amp; Journal Cleanup</strong>:
+   - Updates <code>installed/&lt;pkg&gt;/</code> (<code>package</code>, <code>sha256</code>, <code>depends</code>, <code>version</code>, <code>files.list</code>).
+   - Updates <code>providers</code> index: removes all old package entries and registers new payload files.
+   - Updates <code>rdeps/</code> reverse dependency index and <code>world</code> manifest.
+   - Atomically completes transaction, cleans up staging scratch directory, and releases lock.
+   - Every commit point above is flushed through <code>spm-fsync</code> in dependency order; see §9 for the audit table and durability limits.</p>
+<hr />
+<h3 id="46-spm-remove-pkg-name">4.6 <code>spm remove &lt;pkg-name&gt;</code></h3>
+<p>Safely uninstalls a package from the system using reverse depth bottom-up file removal.</p>
+<pre><code class="language-bash">spm remove sane-hello [--root &lt;path&gt;]
+</code></pre>
+<p><strong>Removal Stages</strong> (journaled, crash-safe):
+1. <strong>Reverse Dependency Check</strong>: Checks <code>/var/lib/spm/rdeps/&lt;pkg-name&gt;</code>. If any installed package still depends on this package, uninstallation is blocked:
+   <code>text
+   ERROR: Cannot remove 'busybox': required by dependent package(s): sane-hello</code>
+2. <strong>Journal</strong>: a snapshot of the package records, <code>providers</code>, <code>world</code> and <code>rdeps</code> is written to a transaction journal and atomically activated.
+3. <strong>Database Detach</strong>: package records are removed from <code>providers</code>, <code>rdeps/</code> of its dependencies and <code>world</code>, and <code>installed/&lt;pkg-name&gt;/</code> is deleted - the database never claims files that are about to disappear.
+4. <strong>Trash</strong>: payload files and symlinks are moved (<code>rename</code>) into the transaction trash instead of being unlinked.
+5. <strong>Commit</strong>: a <code>.committed</code> sentinel is written, then the trash is purged and now-empty directories are pruned bottom-up (<code>rmdir</code> only).</p>
+<p>A crash before the sentinel is rolled back automatically (files and database restored from the journal by <code>spm recover</code>, also run at boot); after the sentinel, recovery only purges the trash. Journal activation, database detach, trash backups and the sentinel are fsync barriers (§9).</p>
+<p>Explicit semantics:
+- Removal is a purge: payload files under <code>/etc</code> are removed too, including user edits. A crash before the sentinel restores them together with their edits.
+- Trash moves use <code>rename(2)</code>; if the target lives on another filesystem (e.g. <code>/boot</code>), spm falls back to copy+unlink - a crash in between keeps the original file, never a lost one.
+- After a post-sentinel crash, recovery purges the trash; empty directories left behind are accepted as harmless leftovers (they are pruned on a normal commit).</p>
+<hr />
+<h3 id="47-spm-recover">4.7 <code>spm recover</code></h3>
+<p>Rolls back transactions that a crash or power loss interrupted, under the exclusive database lock. Also run automatically at boot (early service in <code>/etc/init.conf</code>) and before any mutating command.</p>
+<pre><code class="language-bash">spm recover [--root &lt;path&gt;]
+</code></pre>
+<ul>
+<li>Uncommitted journals are rolled back; committed-but-uncleaned transactions are cleaned.</li>
+<li>Exit code is non-zero while any transaction still needs attention; the journal is preserved as evidence for manual handling.</li>
+<li>Read-only commands (<code>list</code>, <code>info</code>, <code>query</code>) warn when a pending transaction exists, because the database may be stale until <code>spm recover</code> runs.</li>
+<li>Before automatic recovery starts a rollback, it resolves and executes the host durability helper. If no runnable helper is available it reports the transaction as needing attention and leaves the journal untouched and retryable once the helper is available.</li>
+</ul>
+<hr />
+<h3 id="48-spm-check-helper">4.8 <code>spm check-helper</code></h3>
+<p>Verifies that this <code>spm</code> executable can resolve and execute the host durability helper using the same resolution and root/non-root override policy as a transaction, without touching any target root or database.</p>
+<pre><code class="language-bash">spm check-helper
+</code></pre>
+<ul>
+<li>Host-only and takes no arguments. Global <code>--root</code>/<code>--force</code> options are accepted by the parser but ignored; no target root or database is created.</li>
+<li>Provisioning callers (<code>scripts/make-image.sh</code>, <code>scripts/sane-install.sh</code>) run this before destructive disk or output-image replacement so a missing/unrunnable <code>spm-fsync</code> cannot be discovered only after the target was replaced.</li>
+<li>Exits <code>0</code> and prints the resolved helper path when it is available and runs successfully; exits <code>1</code> otherwise, including the helper exit code and captured helper stderr when execution fails.</li>
+</ul>
+<hr />
+<h2 id="5-declarative-service-snippet-integration-ninit">5. Declarative Service Snippet Integration (<code>ninit</code>)</h2>
+<p><code>spm</code> enforces strict security constraints on system services provided by packages:</p>
+<h3 id="file-location-permissions">File Location &amp; Permissions</h3>
+<ul>
+<li>Service snippets must reside in <code>./x/usr/share/ninit/services/&lt;name&gt;.service</code>.</li>
+<li>Filename must end in <code>.service</code>.</li>
+<li>Snippet files are strictly non-executable regular files forced to mode <code>0644</code>. Symlinks are rejected.</li>
+</ul>
+<h3 id="file-format-invariants">File Format &amp; Invariants</h3>
+<ul>
+<li>Each snippet consists of strictly a single line defining the service:
+  <code>[(&lt;name&gt;):](once|respawn):&lt;command&gt; [&lt;args&gt;...] [:&lt;option&gt;=&lt;val&gt;...]</code>
+  Examples:
+  <code>text
+  sane-hello:once:/usr/bin/sane-hello
+  respawn:/usr/sbin/sshd -D
+  sane-hello:once:/usr/bin/sane-hello:memory_max=8M:timeout=10</code></li>
+<li>Ordinary command arguments may be quoted with balanced single or double
+  quotes (quoted strings may contain spaces) or contain <code>=</code>; quotes are never
+  evaluated or executed. No new shell syntax is recognized.</li>
+<li>The tail carries only these colon-separated keys: <code>:requires=</code>,
+  <code>:memory_max=</code>, <code>:cpu_max=</code>, <code>:pids_max=</code>, <code>:timeout=</code>, <code>:grace=</code>, <code>:user=</code>,
+  <code>:group=</code>, <code>:on_fail=</code>. Unknown or legacy keys (notably <code>:deps=</code>) are rejected with the
+  full vocabulary and a <code>:requires=</code> migration hint. Empty <code>:user=</code>/<code>:group=</code>
+  and a <code>:group=</code> without <code>:user=</code> are rejected.</li>
+<li>Snippet content is validated at packaging time by the <strong>shared validator</strong>
+  in <code>spm</code> (also used during installation). Packaging only validates the
+  file; it does <strong>not</strong> wire the service. Adding the service to
+  <code>/etc/init.conf</code> remains an explicit action of the rootfs/image builder.
+  Mode <code>0644</code> normalization is applied only after validation, on the
+  validated source (builder) or staged payload (installer) path.</li>
+</ul>
+<h3 id="shared-source-audit-spm-validate-source-dir">Shared source audit (<code>spm validate-source DIR</code>)</h3>
+<p><code>spm validate-source DIR</code> is a read-only audit of a package source tree
+(<code>x/</code> + <code>.META/</code>): path invariants (no leading slash, traversal, dot or empty
+components), the same symlink policy as the archive walker (absolute targets
+only from the system allowlist; <code>/etc/hostname</code> and other unsupported
+absolute targets are rejected; valid internal relative links roundtrip),
+zero symlinks in <code>.META/</code>, and the shared snippet grammar above. It never
+takes a lock, creates a target root or DB, writes the source, or normalizes
+snippet modes. <code>build-package.sh</code> invokes it from its own script directory
+before any source mutation, so builder and installer enforce one policy.</p>
+<h3 id="forbidden-pattern-checks">Forbidden Pattern Checks</h3>
+<p><code>spm</code> rejects any package containing a service snippet that contains:
+1. IPC control endpoint: any reference to <code>initctl</code> -- the literal <code>/run/initctl</code>
+   as well as non-canonical spellings that resolve to it (<code>/run//initctl</code>,
+   <code>/run/./initctl</code>, <code>run/initctl</code>)
+2. Direct system state commands: <code>reboot</code>, <code>poweroff</code>, <code>halt</code>, <code>kill</code>, <code>signal</code>
+3. Shell metacharacters / redirects / pipes: <code>|</code>, <code>&gt;</code>, <code>&lt;</code>, <code>;</code>, <code>&amp;</code>, '<code>',</code>$`</p>
+<h3 id="hook-ban">Hook Ban</h3>
+<p><code>spm</code> strictly forbids pre-install or post-install shell hooks. <code>spm</code> never writes to <code>/run/initctl</code> or signals PID 1. Services become active only when explicitly added to <code>/etc/init.conf</code> and the system restarts.</p>
+<h3 id="privileged-doas-preservation-no-auto-grant">Privileged <code>doas</code> preservation (no auto-grant)</h3>
+<p>Generic SPM archives are unprivileged: package names, paths, hashes or base
+bits never grant setuid/setgid, and <code>build-package.sh</code> strips setuid/setgid
+from packed files. Archive setuid/setgid rejection and trusted image
+provisioning remain in force.</p>
+<p>A pre-provisioned <code>/usr/bin/doas</code> that is a regular (non-symlink), root-owned,
+mode <code>4755</code> file is treated as trusted. After staging and checksum/parity
+validation, but before any target file or database record changes, <code>spm</code>
+preflights any install/upgrade touching that path:</p>
+<ul>
+<li>staged file is a validated regular file with <strong>identical bytes</strong> → the
+  replacement is skipped, preserving the original inode, mode and bytes;
+  <code>files.list</code>, providers and records are still written;</li>
+<li>staged bytes differ, the replacement is not a regular file, or an upgrade
+  would prune the trusted binary → rejected before any executable or record
+  changes, with a diagnostic to provision the privileged binary via a trusted
+  image or an administrator-controlled path;</li>
+<li>a fresh install with no pre-provisioned privileged <code>doas</code> remains
+  unprivileged — no <code>chmod +s</code> or <code>chown</code> is ever applied to generic archive
+  payloads.</li>
+</ul>
+<p>Direct parent components must be non-symlinks at stage and target for the
+preservation path; the trusted destination containment check is reused.</p>
+<hr />
+<h2 id="6-base-package-semantics-basetrue-vs-basefalse">6. Base Package Semantics (<code>base=true</code> vs <code>base=false</code>)</h2>
+<p>The manifest field <code>base</code> distinguishes core operating system packages from user applications:</p>
+<pre><code class="language-mermaid">flowchart TD
+    A[&quot;File on Disk exists?&quot;] --&gt;|No| B[&quot;Install allowed&quot;]
+    A --&gt;|Yes| C[&quot;Owned in /var/lib/spm/providers?&quot;]
+    C --&gt;|Yes: By other package| D[&quot;ABORT: Collision with Package Q&quot;]
+    C --&gt;|Yes: By same package| E[&quot;Allow: Idempotent Upgrade&quot;]
+    C --&gt;|No: Unowned file on disk| F{&quot;Package Manifest base flag&quot;}
+    F --&gt;|base=true| G[&quot;Allow: Base package claims unowned file&quot;]
+    F --&gt;|base=false| H[&quot;ABORT: Collision with unowned system file&quot;]
+</code></pre>
+<ul>
+<li><strong><code>base=true</code></strong>: Reserved for foundational distro components (<code>busybox</code>, <code>ninit</code>, <code>kernel</code>, <code>limine-static</code>). During appliance image generation or bootstrap, base packages are authorized to claim pre-existing unowned files on disk.</li>
+<li><strong><code>base=false</code></strong>: Standard user-space packages. User packages must never overwrite pre-existing unmanaged system files or collide with files owned by other packages.</li>
+</ul>
+<hr />
+<h2 id="7-security-hardening-matrix">7. Security &amp; Hardening Matrix</h2>
+<table>
+<thead>
+<tr>
+<th>Threat Vector</th>
+<th>Mitigation Technique</th>
+<th>Enforcement Point</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Tar-Slip Directory Traversal</strong></td>
+<td>Pre-extraction inspection of member names with <code>tar -tf</code>. Rejection of <code>..</code> and leading <code>/</code>.</td>
+<td>Stage 1 (Pre-extraction)</td>
+</tr>
+<tr>
+<td><strong>Manifest Path Traversal &amp; Injection</strong></td>
+<td>Line-by-line validation of <code>.META/files</code>: rejection of leading slashes, double slashes (<code>//</code>), <code>..</code>, dot segments, characters outside <code>[a-zA-Z0-9._/+-]</code>, and payload paths under the reserved <code>var/lib/spm/</code> namespace.</td>
+<td>Stage 3 (Pre-extraction) &amp; Stage 4</td>
+</tr>
+<tr>
+<td><strong>Package-Manager Namespace Overwrite</strong></td>
+<td>Payload entries under <code>var/lib/spm/</code>, symlink targets resolving there, and symlinked destinations resolving there are rejected. The durability helper is pinned in a private host-side <code>mktemp</code> directory (<code>0700</code>, outside <code>TARGET_ROOT</code>; a <code>TMPDIR</code> inside the target root is ignored).</td>
+<td>Stage 1, Stage 3 (Manifest) &amp; transaction start</td>
+</tr>
+<tr>
+<td><strong>Payload Manifest Parity Desync</strong></td>
+<td>Bidirectional 1:1 verification between <code>.META/files</code> and extracted <code>./x/</code> payload. Rejects ghost manifest entries and unrecorded payload files.</td>
+<td>Stage 4 (Staging verification)</td>
+</tr>
+<tr>
+<td><strong>Fail-Closed Checksum Bypass</strong></td>
+<td>Mandatory <code>.META/sha256</code> manifest, 64-character hex format validation, and strict 1:1 match for every regular file in payload.</td>
+<td>Stage 4 (Staging verification)</td>
+</tr>
+<tr>
+<td><strong>Symlink Escape Attack (Payload)</strong></td>
+<td>Traversal calculation of relative symlinks (<code>cur_depth &gt;= 0</code>). Whitelisting of absolute symlink roots (<code>/bin</code>, <code>/sbin</code>, <code>/usr/bin</code>, <code>/usr/sbin</code>, <code>/lib</code>, <code>/usr/lib</code>, <code>/usr/share</code>). Explicit ban on sensitive paths (<code>/etc/shadow</code>, <code>/etc/passwd</code>, <code>/proc</code>, <code>/sys</code>, <code>/dev</code>, <code>/root</code>, <code>/home</code>) and the reserved <code>var/lib/spm/</code> namespace.</td>
+<td>Stage 1 (Pre-extraction)</td>
+</tr>
+<tr>
+<td><strong>Destination Directory Symlink Escape</strong></td>
+<td>Deep inspection of all directory path components under <code>TARGET_ROOT</code> prior to writing; aborts if any component resolves outside target root or into reserved <code>var/lib/spm/</code>.</td>
+<td>Stage 3 (Pre-extraction) &amp; Stage 5</td>
+</tr>
+<tr>
+<td><strong>Package Upgrade File Residue</strong></td>
+<td>Automatic delta analysis between old <code>files.list</code> and new manifest; obsolete files are safely pruned bottom-up and stripped from <code>providers</code>.</td>
+<td>Stage 5 (Commit) &amp; Stage 6 (DB)</td>
+</tr>
+<tr>
+<td><strong>Concurrent Mutation Race</strong></td>
+<td>Kernel <code>flock(1)</code> exclusive locks on <code>/var/lib/spm/spm.lock</code>. Shared locks for reads.</td>
+<td>Lock initialization</td>
+</tr>
+<tr>
+<td><strong>ETXTBSY on Running Daemons</strong></td>
+<td>Atomic replacement via <code>mv -f</code> (<code>rename(2)</code> dentry replacement) instead of in-place <code>cp</code>.</td>
+<td>Stage 5 (Commit)</td>
+</tr>
+<tr>
+<td><strong>Mid-Install I/O or DB Failure</strong></td>
+<td>Unified rollback journal snapshotting database state and replaced files. Restores both filesystem (regular files and symlinks via <code>find \( -type f -o -type l \)</code>) and database on any error.</td>
+<td>Stage 5 &amp; 6 (Rollback handler)</td>
+</tr>
+<tr>
+<td><strong>Supply-Chain Service Hijack</strong></td>
+<td>Ban on executable hooks, restriction to single-line declarative <code>type:command</code> service definitions, regex verification, and keyword filtering.</td>
+<td>Stage 4 (Staging verification)</td>
+</tr>
+<tr>
+<td><strong>Accidental System Destruction</strong></td>
+<td>Strict bottom-up file removal with <code>rm -f -- "$path"</code>. Pruning of directories exclusively via <code>rmdir</code> on empty nodes. Zero <code>rm -rf</code> on rootfs paths.</td>
+<td>Stage 1 (Removal)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="8-model-vs-conventional-package-managers">8. Model vs. Conventional Package Managers</h2>
+<p><code>spm</code> is deliberately a different shape from <code>apt</code>/<code>dpkg</code>, <code>pacman</code> or <code>apk</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Aspect</th>
+<th><code>spm</code> (S.A.N.E)</th>
+<th><code>apt</code> + <code>dpkg</code></th>
+<th><code>pacman</code></th>
+<th><code>apk</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Database</td>
+<td>flat files under <code>/var/lib/spm/</code></td>
+<td>dpkg status + apt lists</td>
+<td>local/sync DBs</td>
+<td>Berkeley DB / sqlite</td>
+</tr>
+<tr>
+<td>Repository client</td>
+<td>out of core (companion <code>fetch-repo.sh</code>)</td>
+<td>built in</td>
+<td>built in</td>
+<td>built in</td>
+</tr>
+<tr>
+<td>Trust anchor</td>
+<td>minisign signature over one index + per-package SHA-256</td>
+<td>OpenPGP keyring over Release files</td>
+<td>PGP keyring over package signatures</td>
+<td>RSA keys over the index</td>
+</tr>
+<tr>
+<td>Shell hooks</td>
+<td>forbidden (declarative ninit snippets only)</td>
+<td>maintainer scripts</td>
+<td>install scripts</td>
+<td>install scripts</td>
+</tr>
+<tr>
+<td>Transaction</td>
+<td>staged install + unified rollback journal</td>
+<td>dpkg unpack/configure, no apt rollback</td>
+<td>none</td>
+<td>none</td>
+</tr>
+<tr>
+<td>Dependency solver</td>
+<td>name-based closure (no SAT solver)</td>
+<td>complex</td>
+<td>complex</td>
+<td>simple</td>
+</tr>
+<tr>
+<td>Offline install</td>
+<td>first-class, no network needed</td>
+<td>needs a local cache/mirror</td>
+<td>needs a local cache</td>
+<td>needs a local cache</td>
+</tr>
+</tbody>
+</table>
+<p>Why this shape:
+- <strong>Every byte is verified before it is written.</strong> The package archive is self-describing (<code>.META/package</code>, <code>.META/files</code>, <code>.META/sha256</code>) and the installer's staging area enforces manifest parity and checksums before the commit phase touches the target.
+- <strong>The rollback journal is part of the transaction.</strong> A failed commit restores both the filesystem and the database records.
+- <strong>Packages cannot execute code at install time.</strong> Service integration is a declarative one-line ninit snippet, which keeps installs auditable.
+- <strong>The core stays offline.</strong> Distribution is a separate concern (see below), so <code>spm</code> works the same on an air-gapped appliance.</p>
+<h3 id="81-beginner-quick-start">8.1 Beginner quick start</h3>
+<pre><code class="language-sh"># on a S.A.N.E system (as root)
+spm init                                  # once: create /var/lib/spm
+
+# install a package from a local archive (dependencies first)
+spm install ./musl-1.2.5-1-x86_64.spm.tar.xz
+spm install ./nano-9.3-2-x86_64.spm.tar.xz
+
+spm list                                  # what is installed
+spm info nano                             # metadata for one package
+spm query /usr/bin/nano                   # which package owns a path
+nano --version                            # proves the installed package runs
+
+spm remove nano                           # uninstall (blocked if others depend on it)
+</code></pre>
+<p>Versions in the examples are the ones published when this document was written; the signed index always lists the current ones. <code>fetch-repo.sh</code> is POSIX <code>sh</code>, while <code>publish-repo.sh</code> needs <code>bash</code>.</p>
+<p><code>spm remove</code> refuses to remove a package that another installed package still depends on, and refuses to remove <code>base=true</code> packages without <code>--force</code>.</p>
+<p><code>--force</code> bypasses only package-protection guards - the <code>base=true</code> guard and the guard for a package providing a trusted setuid <code>/usr/bin/doas</code> (the privileged escalation binary). It never bypasses authentication: spm already runs with the privileges you authenticated for (root or via doas), and <code>--force</code> only affects what the package manager is willing to uninstall. Reverse dependencies always block, even with <code>--force</code>: removing a package that others need is a different decision and must be made explicitly (remove the dependents first). Note that removing a base package such as <code>ninit</code> with <code>--force</code> leaves a system that cannot boot - the rescue shell is part of ninit; a fallback boot entry is planned separately.</p>
+<p>Package metadata format is canonical <code>key=value</code> lines, one per line, no trailing whitespace: the parser takes the first matching line and strips only CR/LF, so <code>base=true</code> (trailing space) is NOT recognized as <code>true</code>.</p>
+<h3 id="82-online-repository-companion-not-part-of-spm">8.2 Online repository (companion, not part of <code>spm</code>)</h3>
+<p>The S.A.N.E package repository is a plain object store (currently <code>s3://spm-repo-sane</code>, served over HTTPS) holding immutable <code>packages/&lt;name&gt;-&lt;version&gt;-&lt;release&gt;-&lt;arch&gt;.spm.tar.xz</code> files plus a signed <code>index.json</code>. The companion scripts in this repository are:</p>
+<pre><code class="language-sh"># client: verify the signature first, then resolve, download and optional install
+sh scripts/fetch-repo.sh -d /tmp/pkgs nano
+sh scripts/fetch-repo.sh --install nano     # resolve + download + spm install
+
+# publisher (maintainers, needs the private signing key)
+bash scripts/publish-repo.sh --s3 s3://spm-repo-sane
+</code></pre>
+<p>Client order is fixed: download index + signature, verify the signature with the minisign public key shipped with the client (<code>scripts/repo/minisign.pub</code>), only then parse/validate the index, then download packages and check each SHA-256 against the signed index. The installer additionally refuses expired indexes and generations older than the last one it accepted. Without <code>minisign</code> the client refuses to run rather than proceeding unverified.</p>
+<h3 id="83-what-spm-does-not-do-yet">8.3 What <code>spm</code> does not do (yet)</h3>
+<ul>
+<li>No repository client inside <code>spm</code> itself (<code>spm install &lt;name&gt;</code> from a repo is the companion script's job).</li>
+<li>No post-install file integrity monitoring: recorded digests are verified at install time, not on later runs.</li>
+<li>No SAT-grade dependency resolution, delta updates or multi-architecture support.</li>
+<li>No PGP keyring: trust is a single minisign public key.</li>
+</ul>
+<hr />
+<h2 id="9-transaction-durability-fsync-commit-points">9. Transaction Durability (<code>fsync</code> commit points)</h2>
+<p><code>rename(2)</code> and <code>unlink(2)</code> are atomic but not durable: without a barrier the
+old or new directory entry can survive a power cut in either order. <code>spm</code>
+therefore flushes every commit point through a tiny helper, <code>spm-fsync
+PATH...</code>, shipped in the <code>spm</code> package at <code>/usr/libexec/spm-fsync</code>.</p>
+<h3 id="91-the-helper-and-its-resolution">9.1 The helper and its resolution</h3>
+<ul>
+<li>The helper <code>lstat</code>s each path and fsyncs only regular files and
+  directories. Symlinks (including dangling ones) and special files (FIFOs,
+  devices, sockets) are skipped: a symlink has no data of its own (its
+  directory entry is covered by the parent-directory barrier), and opening a
+  FIFO could block or a device could have side effects. It retries <code>EINTR</code>,
+  closes the descriptor, and exits non-zero after reporting <strong>every</strong> path
+  that failed. An empty path list is a successful no-op. Paths are passed
+  directly, so a leading <code>-</code> is a path, not an option.</li>
+<li>At transaction start <code>spm</code> copies the resolved helper into a private
+  host-side directory created with <code>mktemp -d</code> (<code>0700</code>, outside
+  <code>TARGET_ROOT</code>) and uses that pinned copy for every later barrier. The temp
+  base honors <code>TMPDIR</code> only when it canonicalizes outside <code>TARGET_ROOT</code>;
+  otherwise it falls back to <code>/tmp</code> or <code>/var/tmp</code>, and fails closed if no
+  host directory outside the target root is usable. A concurrent
+  self-upgrade or forced removal of <code>spm</code> cannot replace or delete it, and
+  package payload publication cannot overwrite it (the unpredictable host
+  path is outside the target, literal payload paths and symlink targets under
+  <code>var/lib/spm/</code> are rejected, and symlinked destinations resolving there are
+  rejected). The pinned copy is removed only after every barrier, including
+  the staging-parent barrier after cleanup, has completed; a <code>SIGKILL</code> may
+  leave an unused private temporary directory behind.</li>
+<li>One invocation takes many paths, so a transaction is not one process per
+  file. Lists are flushed in bounded batches (byte budget, default 128 KiB)
+  so a package with very many files cannot hit <code>E2BIG</code>/<code>ARG_MAX</code>; every
+  batch must succeed before the dependent mutation proceeds.</li>
+<li><code>spm</code> resolves the <strong>host</strong> helper: <code>SPM_FSYNC_HELPER</code> (tests),
+  <code>SPM_FSYNC</code>, then <code>/usr/libexec/spm-fsync</code>, then the helper built next to
+  the source tree (<code>packages/spm/x/usr/libexec/spm-fsync</code>). A bare override
+  name is resolved through <code>PATH</code> to an absolute filesystem path before it is
+  copied. It never looks under <code>TARGET_ROOT</code>: when installing into an offline
+  rootfs the target helper could be for a different architecture. Both
+  overrides are ignored
+  when <code>spm</code> runs as root: an environment-controlled executable path is not
+  a safe surface for a privileged process. The helper is linked statically
+  in the package, so a libc upgrade cannot change it mid-transaction.</li>
+<li><code>spm check-helper</code> resolves and executes this helper through the same policy
+  (including ignoring the overrides for a root-run <code>spm</code>) so provisioning
+  callers can prove the helper works before they destroy a disk or image.</li>
+<li>There is <strong>no <code>sync</code> fallback</strong>. A missing helper or a failed <code>fsync</code> is
+  fail-closed: the transaction stops before the next step and the journal is
+  left for <code>spm recover</code>.</li>
+</ul>
+<h3 id="92-commit-point-audit-table">9.2 Commit-point audit table</h3>
+<table>
+<thead>
+<tr>
+<th>Commit point</th>
+<th>Mutation</th>
+<th>Barrier before the next step depends on it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Transaction directory</td>
+<td><code>mkdir staging/tx-*</code>, <code>chmod 700</code></td>
+<td>fsync the transaction dir and its ancestors up to <code>TARGET_ROOT</code></td>
+</tr>
+<tr>
+<td>Journal activation</td>
+<td>write <code>.journal.prep</code> (DB snapshots, <code>created</code>, recovery metadata), rename to <code>.journal</code></td>
+<td>fsync every prep file and directory, then fsync the transaction dir after the rename</td>
+</tr>
+<tr>
+<td>Old payload / trash</td>
+<td>backup temp, rename into <code>.journal/backup/</code>, unlink live source</td>
+<td>fsync temp file before rename; fsync backup dir chain after rename; fsync source dir chain after unlink</td>
+</tr>
+<tr>
+<td>Install payload</td>
+<td>staged files renamed over live paths</td>
+<td>fsync staged file contents (batched) before any rename; fsync each published destination file (a cross-device <code>mv</code> creates a new inode) and deduplicated destination dir chains after</td>
+</tr>
+<tr>
+<td>Database switch</td>
+<td>package record, <code>providers</code>, <code>world</code>, <code>rdeps</code> via temp + rename</td>
+<td>fsync every temp file before its rename; fsync the DB files/directories after</td>
+</tr>
+<tr>
+<td>Commit sentinel</td>
+<td>create <code>.commit-uncertain</code>, rename <code>.journal</code> to <code>.committed</code></td>
+<td>fsync the uncertain marker (file and staging dir) before the rename; fsync the sentinel file and the transaction dir after</td>
+</tr>
+<tr>
+<td>Cleanup</td>
+<td>purge staging/trash, remove journal</td>
+<td>fsync the staging parent after the unlink</td>
+</tr>
+<tr>
+<td>Recovery rollback</td>
+<td>restore payload/DB, remove journal</td>
+<td>fsync restored files, directory chains and DB dirs; fsync the recovery guard before rollback; fsync <code>.rollback-done</code> before retirement; fsync the retirement marker; fsync parent after journal removal</td>
+</tr>
+<tr>
+<td>Recovery post-commit</td>
+<td>purge trash, remove journal</td>
+<td>fsync parent after the unlink</td>
+</tr>
+</tbody>
+</table>
+<p>Every barrier is batched per step and deduplicated (a directory that is the
+parent of many payload files is flushed once), so the cost is proportional to
+the number of distinct changed nodes, not files.</p>
+<h3 id="93-ordering-invariants">9.3 Ordering invariants</h3>
+<ol>
+<li><strong>Journal durable before the first mutation.</strong> No payload or DB entry is
+   changed before the activated journal survives a power cut.</li>
+<li><strong>Payload and DB durable before the sentinel.</strong> The sentinel is the commit
+   decision. If it survived while the DB switch did not, recovery would purge
+   the trash and keep an inconsistent DB.</li>
+<li><strong>Uncertain marker durable before the sentinel is published.</strong> If the
+   marker cannot be persisted, <code>.committed</code> is never created and the live
+   journal remains for rollback.</li>
+<li><strong>Newly created paths recorded before they are installed.</strong> <code>created</code>
+   entries appended during payload installation are flushed before the
+   corresponding live renames.</li>
+</ol>
+<h3 id="94-failure-semantics">9.4 Failure semantics</h3>
+<ul>
+<li>A failed barrier <strong>before</strong> the sentinel stops the transaction and leaves
+  the journal/staging for <code>spm recover</code> (which rolls back to the complete old
+  state). It never continues to the next step.</li>
+<li>Before <code>.committed</code> is published, <code>spm</code> creates and fsyncs
+  <code>.commit-uncertain</code>. If that marker cannot be made durable the sentinel is
+  not published and the live journal is left for recovery to roll back.</li>
+<li>A failed <strong>sentinel</strong> barrier means the commit decision is unknown: when
+  possible <code>.committed</code> is reverted to <code>.journal</code> and the trash/staging are
+  retained, so recovery rolls back instead of purging. If the revert itself
+  fails, <code>.commit-uncertain</code> is already durable; recovery retries the
+  sentinel barrier and only then keeps the complete new state (never a half
+  state), or retains the staging for a later retry. Because payload and DB
+  were made durable <em>before</em> the sentinel, keeping the new state is safe.
+  On a confirmed sentinel barrier the marker is removed before cleanup; a
+  crash before that removal only causes recovery to recheck the barrier.</li>
+<li>A failed barrier <strong>after</strong> the sentinel (cleanup) never rolls back a
+  committed install/removal. The committed state is kept, the command exits
+  non-zero with a message that says the transaction is committed but cleanup
+  is pending, and a retained <code>.committed</code> staging tree is finished
+  idempotently by <code>spm recover</code>.</li>
+<li>A failed automatic rollback during recovery leaves the journal guarded and
+  preserved; the current command aborts instead of starting a new transaction
+  on top of an unknown state (<code>spm recover</code> reports it).</li>
+<li>A rollback that completed but whose journal retirement was lost to a power
+  cut carries a durable <code>.rollback-done</code> marker: recovery finishes the
+  retirement instead of replaying <code>created</code>/backup entries. A live <code>.journal</code>
+  with <code>.rollback-done</code> is honored before <code>.rollback-incomplete</code>, so a crash
+  after a failed commit's guarded rollback finished but before retirement
+  cleans up instead of requiring manual recovery. The guard still blocks a
+  live journal without <code>.rollback-done</code> and any unknown/incomplete rollback.</li>
+<li>Rollback replay after an interrupted automatic recovery is conflict-aware:
+  a created regular file is removed only while its SHA-256 still matches the
+  package payload recorded in <code>.META/sha256</code>; a backup restore is idempotent
+  only when the live path matches the backup's content and mode/uid/gid,
+  and preserves any path modified away from both the backup and the new
+  payload. A replacement symlink is restored only while the live link target
+  still matches the staged payload symlink; a created symlink is removed only
+  while its target still matches the staged payload symlink too. A newer or
+  externally replaced symlink is preserved instead of overwritten. Removal
+  journals do not carry <code>.META/sha256</code> (package metadata is snapshotted under
+  <code>.journal/installed_pkg</code>); for a removal journal, an existing live path
+  that differs from its backup in content or metadata is likewise preserved
+  instead of overwritten. Legacy/fixture install journals without
+  <code>.META/sha256</code> retain the unconditional restore behavior. A preserved
+  conflict is treated as an incomplete rollback: <code>.rollback-done</code> is not
+  written and the journal and backups stay retained for manual recovery.
+  Backups and DB snapshots stay retained until journal retirement. A power
+  cut after rollback state is durable but before <code>.rollback-done</code> is durable
+  can still replay the idempotent backup/DB restore steps; per-entry rollback
+  progress journaling is not implemented.</li>
+<li>A rollback whose restore or barrier fails, or that preserves a conflicting
+  path instead of restoring it, is marked <code>.rollback-incomplete</code>: the journal,
+  backups and staging are preserved for manual recovery, and later mutating
+  commands refuse to proceed.</li>
+<li>Automatic recovery resolves and executes the host helper before calling
+  <code>do_rollback</code>. Without a runnable helper it leaves the journal unguarded
+  and retryable instead of mutating live paths and only then failing the
+  final barrier.</li>
+</ul>
+<h3 id="95-what-this-does-and-does-not-guarantee">9.5 What this does and does not guarantee</h3>
+<p>Supported assumption: the filesystem honors <code>fsync</code> for files <strong>and</strong>
+directories, and the storage stack does not lie about cache flushes.</p>
+<ul>
+<li><code>fsync</code> does <strong>not</strong> make the multi-file DB switch atomic. The package
+  record, <code>providers</code>, <code>world</code> and <code>rdeps</code> remain separate renames; the
+  journal plus recovery reconciles them. <code>fsync</code> only ensures the decision
+  and the data being reconciled are not lost.</li>
+<li>On filesystems where directory <code>fsync</code> is a no-op (<code>tmpfs</code>) or unsupported
+  (some <code>overlayfs</code> configurations return <code>EINVAL</code>), the helper either
+  succeeds without durability or fails. <code>spm</code> fails closed on an error, but a
+  no-op filesystem means the ordering tests prove <em>order</em>, not power-loss
+  durability. Real power-loss testing (QEMU with a log-writes device) is out
+  of scope for the transaction unit tests.</li>
+<li>User configuration files, runtime state and cross-device moves (e.g. a
+  separate <code>/boot</code> partition) have their own rules; a cross-device move is
+  copy+unlink, not an atomic rename.</li>
+<li>Self-upgrade and forced removal of the <code>spm</code> package are covered for the
+  transaction itself by the private host-side pinned helper copy outside
+  <code>TARGET_ROOT</code>, which survives removal of the installed helper until the
+  final staging-parent barrier finishes. If the package that provides <code>spm</code> is removed, running
+  recovery afterward still requires an <code>spm</code> copy from outside the target
+  root <strong>and</strong> a resolvable host <code>spm-fsync</code> helper for the new process's
+  barriers (for example, place <code>spm-fsync</code> next to the external <code>spm</code> script,
+  or set the non-root <code>SPM_FSYNC_HELPER</code>/<code>SPM_FSYNC</code> override). A new process
+  does not reuse the removed transaction's pinned helper; without a
+  resolvable helper, recovery fails closed before completing its barriers.
+  The commit marker is written before cleanup, so recovery can finish once
+  both are available.</li>
+</ul>
+</main>
+</div>
+<footer>Generated from <a href="https://github.com/Iky969/sane-linux">Iky969/sane-linux</a> doc/ - MIT License.</footer>
+</body>
+</html>

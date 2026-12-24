@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Networking (Phase B) - SANE Linux Documentation</title>
+<style>
+:root { color-scheme: light dark; --accent: #2f6f4f; --border: #d0d7de; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+       line-height: 1.6; color: #1f2328; background: #fff; }
+@media (prefers-color-scheme: dark) { body { color: #e6edf3; background: #0d1117; }
+  a { color: #7ee2a8; } nav { background: #161b22; border-color: #30363d; } }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header { border-bottom: 1px solid var(--border); padding: 0.8rem 1.5rem; }
+header a { font-weight: 600; color: inherit; }
+.layout { display: flex; gap: 2rem; max-width: 1200px; margin: 0 auto; padding: 1.5rem; }
+nav { flex: 0 0 260px; font-size: 0.9rem; position: sticky; top: 1rem; align-self: flex-start;
+      max-height: calc(100vh - 2rem); overflow-y: auto; }
+nav .nav-group { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em;
+                 opacity: 0.6; margin: 1rem 0 0.3rem; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav li a { display: block; padding: 0.15rem 0.4rem; border-radius: 4px; color: inherit; }
+nav li a[aria-current] { background: rgba(47, 111, 79, 0.15); font-weight: 600; }
+main { flex: 1; min-width: 0; max-width: 820px; }
+main h1, main h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; }
+main table { border-collapse: collapse; display: block; overflow-x: auto; }
+main th, main td { border: 1px solid var(--border); padding: 0.4rem 0.7rem; }
+main code { background: rgba(127, 127, 127, 0.15); padding: 0.1rem 0.3rem; border-radius: 4px; }
+main pre { background: rgba(127, 127, 127, 0.12); padding: 0.8rem; overflow-x: auto; border-radius: 6px; }
+main pre code { background: none; padding: 0; }
+main blockquote { margin: 0; padding-left: 1rem; border-left: 3px solid var(--border); opacity: 0.85; }
+footer { border-top: 1px solid var(--border); padding: 1rem 1.5rem; font-size: 0.85rem; opacity: 0.7; }
+@media (max-width: 800px) { .layout { flex-direction: column; } nav { position: static; max-height: none; } }
+</style>
+</head>
+<body>
+<header><a href="index.html">SANE Linux Documentation</a></header>
+<div class="layout">
+<nav>
+<p class="nav-group">English</p><ul>
+<li><a href="index.html">ninit Documentation</a></li>
+<li><a href="account-security.html">Account &amp; Security (Phase A)</a></li>
+<li><a href="architecture.html">ninit Architecture</a></li>
+<li><a href="boot-pipeline.html">S.A.N.E Boot Pipeline &amp; Initramfs Architecture</a></li>
+<li><a href="build-and-test.html">Build and Test Guide</a></li>
+<li><a href="configuration.html">ninit Configuration Reference</a></li>
+<li><a href="distro-builder.html">Distro Builder: Minimal Rootfs + QEMU Boot</a></li>
+<li><a href="distro-image-builder.html">S.A.N.E Distro Image Builder &amp; Limine Boot Architecture</a></li>
+<li><a href="glossary-i18n.html">Sane-Linux English Migration Glossary &amp; Translation Table</a></li>
+<li><a href="networking.html" aria-current="page">Networking (Phase B)</a></li>
+<li><a href="package-format.html">S.A.N.E Package Format Specification (.spm.tar.xz)</a></li>
+<li><a href="package-manager.html">S.A.N.E Package Manager (spm) Architecture &amp; CLI Reference</a></li>
+<li><a href="reliability.html">Reliability (Phase C)</a></li>
+<li><a href="toolchain-and-rootfs-from-source.html">Building S.A.N.E Linux from Source: Toolchain, Kernel, BusyBox, ninit &amp; Rootfs Assembly</a></li>
+<li><a href="try-sane.html">Mencoba SANE Linux</a></li>
+</ul>
+<p class="nav-group">Bahasa Indonesia</p><ul>
+<li><a href="id/index.html">Dokumentasi ninit</a></li>
+<li><a href="id/architecture.html">Arsitektur ninit</a></li>
+<li><a href="id/build-and-test.html">Build dan pengujian</a></li>
+<li><a href="id/configuration.html">Konfigurasi ninit</a></li>
+<li><a href="id/distro-builder.html">Distro builder: rootfs minimal + boot di QEMU</a></li>
+</ul>
+</nav>
+<main>
+<h1 id="networking-phase-b">Networking (Phase B)</h1>
+<p>S.A.N.E networking is intentionally userspace-only: <code>ninit</code> does not manage
+networks. A single POSIX <code>sh</code> utility, <code>/usr/bin/sane-net</code>, configures
+interfaces through the static BusyBox <code>ip</code>, <code>udhcpc</code>, and <code>curl</code> applets.</p>
+<h2 id="commands">Commands</h2>
+<pre><code>sane-net link IFACE [up|down]                 show or set link state
+sane-net static IFACE IP/CIDR GW [DNS ...]    static address + DNS
+sane-net dhcp [-f|--foreground] IFACE       start udhcpc (background, or -f foreground)
+sane-net dns SERVER [SERVER ...]              write /etc/resolv.conf atomically
+sane-net dns default                          restore /etc/resolv.conf.default
+sane-net wifi IFACE SSID PSK                  WPA2 config + wpa_supplicant
+sane-net status [IFACE]                       addresses, routes, DNS
+sane-net tls-check URL                        HTTPS check with the CA bundle
+sane-net reconnect IFACE [SECONDS]            wait for carrier, restart DHCP
+sane-net check [IFACE]                        verify link UP, IPv4, route, DNS
+</code></pre>
+<p>All DNS input is validated as a literal IPv4 or IPv6 address before being
+written; hostnames, empty strings, and malformed addresses are rejected. This
+both prevents a malformed DHCP response from injecting shell syntax into
+<code>resolv.conf</code> and guarantees that any resolver <code>sane-net</code> writes will pass its
+own <code>check</code> (writer and checker share the same validation).</p>
+<h2 id="target-root-paths">Target-root paths</h2>
+<p><code>SANE_ROOT</code> prefixes every resolver, Wi-Fi configuration, CA-bundle, DHCP pid,
+and DHCP event-script path used by <code>sane-net</code>. An unset or empty value preserves
+the classic absolute paths. <code>SANE_ROOT=/</code> does the same, and all trailing slashes
+are stripped from every other value, so <code>SANE_ROOT=/target/</code> (or <code>/target///</code>)
+uses paths such as <code>/target/etc/resolv.conf</code>, <code>/target/run/udhcpc-eth0.pid</code>, and
+<code>/target/usr/share/udhcpc/default.script</code> without a double slash. This is path
+redirection, not a <code>chroot</code>; tests use it to keep all file I/O in a temporary root.
+A companion test hook, <code>SANE_PROC</code> (default <code>/proc</code>), lets the fault suite point
+the DHCP process-identity reads at a fake process tree so PID-reuse behavior is
+exercised deterministically and without privilege.</p>
+<p><strong>Scope:</strong> <code>SANE_ROOT</code> redirects <em>file paths only</em>. The <code>ip</code> link/address/route
+mutations and the <code>udhcpc</code> client still act on the host's real interfaces, so
+<code>dhcp</code>, <code>static</code>, <code>wifi</code>, <code>reconnect</code>, and the reliability <code>net-recover</code> flow
+require the usual network privileges regardless of <code>SANE_ROOT</code>. Only the
+resolver/pid/config/script files are confined to the target root.</p>
+<h2 id="resolver-handling">Resolver handling</h2>
+<ul>
+<li><code>/etc/resolv.conf</code> is always replaced <strong>atomically</strong> via <code>mktemp</code> + <code>mv</code>,
+  mode <code>0644</code>. Readers never observe a half-written file.</li>
+<li>Both direct resolver writes and default restoration remove their temporary
+  file and fail nonzero if <code>chmod</code> or <code>mv</code> fails, leaving the old resolver in
+  place. <code>dns default</code> reports the helper's specific error on one line.</li>
+<li>The image ships <code>/etc/resolv.conf.default</code> (1.1.1.1, 8.8.8.8). The udhcpc
+  event script restores it on <code>deconfig</code>, so a lost lease cannot leave the
+  system with a stale resolver.</li>
+<li>The <code>bound</code>/<code>renew</code> script writes <code>domain</code> (when supplied) and all <code>dns</code>
+  servers, and ignores entries that are not valid IPv4/IPv6 addresses. It uses
+  the same validation as <code>sane-net</code>, so a lease it writes always passes
+  <code>sane-net check</code> (a hostname nameserver from a DHCP server is dropped).</li>
+</ul>
+<h2 id="dhcp-and-reconnect">DHCP and reconnect</h2>
+<p>Boot runs <code>network:respawn:/bin/sh -c "... exec /usr/bin/sane-net dhcp -f eth0":requires=firstboot</code>
+from <code>/etc/init.conf</code>. <code>sane-net dhcp</code> brings the link up and runs
+<code>udhcpc</code> (<code>-f -R</code> in foreground mode <code>-f</code>, or <code>-b -R</code> in default background mode)
+with <code>-s /usr/share/udhcpc/default.script</code>, storing the pid in
+<code>/run/udhcpc-&lt;iface&gt;.pid</code> (waiting cleanly via <code>trap</code> + <code>sleep 5 &amp; wait</code> when the
+interface is not yet present so <code>ninit</code> avoids <code>EAGAIN</code>/respawn noise and console logs never interleave with <code>firstboot</code>).</p>
+<p><code>sane-net reconnect IFACE [SECONDS]</code> polls the link for carrier, bringing it
+up each iteration, then restarts DHCP. The carrier limit defaults to 30 seconds
+and accepts canonical nonnegative decimal values (including <code>0</code>); leading-zero
+forms such as <code>00</code>, <code>01</code>, <code>08</code>, and <code>09</code> are rejected. No carrier within the
+limit is a clear, fail-closed error.</p>
+<p>Once carrier is up, DHCP is attempted at most 3 times. Before <strong>every</strong> attempt
+(including the first, so a client left over from boot is also handled) any
+previous client for the interface is stopped. <code>ROOT/run/udhcpc-IFACE.pid</code> is
+read, and a canonical numeric PID other than the shell's own is considered.
+<code>kill -0</code> alone is not treated as proof of identity: the PID's executable name
+and start time are read from <code>/proc</code> and must identify a <code>udhcpc</code> process, and
+that identity is re-verified immediately before SIGTERM and again before any
+SIGKILL escalation, so a reused PID can never redirect a signal at a non-DHCP
+process. A verified client is sent SIGTERM, waited on for a bounded interval,
+then SIGKILL only if still alive; the attempt proceeds only once that PID is
+confirmed gone (otherwise fail closed). A pidfile whose PID is gone, malformed,
+self, or reused by a different executable is cleaned without signalling; an
+alive but unverifiable client fails closed so no second client is started on
+top of it. Every
+<code>udhcpc</code> exit 0 is followed by a bounded lease post-check: at most 5 polls, one
+second apart, for a global IPv4 address and a default route on that interface.
+As soon as both appear, the full <code>sane-net check IFACE</code> runs. A missing
+address/route or failed full check makes that DHCP attempt fail; the default
+resolver is restored and a short backoff precedes the next attempt. A resolver
+restore failure is itself a hard error, and persistent DHCP/post-check failure
+exits nonzero.</p>
+<p><code>sane-net check [IFACE]</code> (default <code>eth0</code>) accepts no more than one interface
+argument. It is IPv4-only and verifies all four of: link UP, a global IPv4
+address on the interface, a default route on that same interface, and
+<code>/etc/resolv.conf</code> containing at least one <code>nameserver</code> that is a valid IPv4 or
+IPv6 address (the same validation used when writing the resolver), and it rejects
+any invalid <code>nameserver</code> entry. It exits 0 only when all four hold and prints a
+clear message for each failed condition. It does not establish IPv6 connectivity.</p>
+<h2 id="wi-fi">Wi-Fi</h2>
+<p><code>sane-net wifi IFACE SSID PSK</code> writes <code>/etc/wpa_supplicant.conf</code> atomically
+with mode <code>0600</code>, then starts <code>wpa_supplicant -B -D wext</code>. SSIDs are restricted
+to <code>[a-zA-Z0-9._-]</code> and PSKs must be at least 8 characters. The statically
+linked <code>wpa_supplicant</code> and <code>wpa_cli</code> are built by
+<code>packages/wpa-supplicant/build.sh</code> (pinned source, SHA-256 verified, musl +
+LibreSSL, no <code>INTERP</code>) and installed by <code>build-rootfs.sh</code> and the package
+loops in the image/installer. A missing binary is a hard error rather than a
+half-configured interface.</p>
+<p><strong>Limitation:</strong> this recipe enables only the WEXT (<code>-D wext</code>) backend.
+<code>nl80211</code>/<code>cfg80211</code> in wpa_supplicant 2.10 needs external <code>libnl</code>, which is
+not part of this single-tarball recipe, so cfg80211-only adapters are not
+supported yet.</p>
+<h2 id="outbound-tls">Outbound TLS</h2>
+<p><code>ca-certificates</code> and static <code>curl</code> are installed by <code>scripts/build-rootfs.sh</code>.
+<code>sane-net tls-check URL</code> uses <code>curl --cacert /etc/ssl/certs/ca-certificates.crt</code>
+so TLS verification never depends on a dynamic CA lookup. A missing CA bundle
+or a non-<code>https://</code> URL is a hard error.</p>
+<p><code>static</code> fails closed when <code>ip addr add</code> or <code>ip route add</code> fails. Its
+idempotency checks query the requested interface, including a default-route
+query scoped with <code>dev IFACE</code>, so another interface's route cannot suppress a
+needed route mutation. <code>dns default</code> restores the baseline through the same
+atomic <code>mktemp</code> + <code>mv</code> path as all other resolver writes.</p>
+<h2 id="fault-injection">Fault injection</h2>
+<p><code>SANE_NET_FAULT</code> lets tests exercise failure paths without a real network.
+When it is set to one of the values below, the matching operation fails
+closed BEFORE the external tool runs or the resolver is written; any other
+value (or an unset variable) never triggers a fault:</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Operation that fails closed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ip-link</code></td>
+<td>any <code>ip link set</code> mutation (<code>link up</code>/<code>down</code>, <code>static</code>, <code>dhcp</code>, <code>wifi</code>, <code>reconnect</code>)</td>
+</tr>
+<tr>
+<td><code>ip-addr</code></td>
+<td><code>ip addr add</code> in <code>static</code></td>
+</tr>
+<tr>
+<td><code>route-add</code></td>
+<td><code>ip route add</code> in <code>static</code></td>
+</tr>
+<tr>
+<td><code>udhcpc</code></td>
+<td>the DHCP start in <code>dhcp</code> and <code>reconnect</code></td>
+</tr>
+<tr>
+<td><code>resolv-write</code></td>
+<td>every resolver write/restore, including <code>dns default</code></td>
+</tr>
+</tbody>
+</table>
+<p>Faults are injected before side effects: a faulted operation leaves the
+existing <code>/etc/resolv.conf</code> untouched and records no <code>ip</code>/<code>udhcpc</code> call for
+the faulted step. The <code>resolv-write</code> check lives in the default-restore helper
+as well as the direct resolver writer, covering both <code>dns default</code> and resolver
+restoration during reconnect without a duplicate <code>cmd_dns</code> hook.</p>
+<h2 id="testing">Testing</h2>
+<p><code>scripts/test-network.sh</code> (101 assertions) stubs <code>ip</code>, <code>udhcpc</code>, <code>curl</code>, and
+<code>wpa_supplicant</code> through <code>PATH</code> and redirects all writable paths into a temp
+root, so no host network or host <code>/etc</code> is touched. It is wired into
+<code>make test</code>, <code>make test-network</code>, and CI.</p>
+<p><code>scripts/test-network-fault.sh</code> (153 assertions) uses the same temporary-root
+approach for fault injection, cleanup-after-write-failure, DHCP retry/backoff,
+bounded and delayed lease post-checks, nameserver validation (valid IPv4/IPv6
+accepted; hostnames, malformed and empty values rejected; writer output passes
+<code>check</code>), DHCP client lifecycle before the first attempt and on retry, and
+process-identity/PID-reuse safety (a reused or different-executable PID is never
+signalled, identity is re-checked before SIGKILL, and an alive-but-unverifiable
+client fails closed) via a fake <code>SANE_PROC</code> tree. It also covers reconnect
+argument validation and real-binary <code>SANE_ROOT</code> coverage. Its real-binary
+checks also assert that the host resolver checksum is unchanged.</p>
+</main>
+</div>
+<footer>Generated from <a href="https://github.com/Iky969/sane-linux">Iky969/sane-linux</a> doc/ - MIT License.</footer>
+</body>
+</html>

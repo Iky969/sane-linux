@@ -1,0 +1,778 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Build dan pengujian - SANE Linux Documentation</title>
+<style>
+:root { color-scheme: light dark; --accent: #2f6f4f; --border: #d0d7de; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+       line-height: 1.6; color: #1f2328; background: #fff; }
+@media (prefers-color-scheme: dark) { body { color: #e6edf3; background: #0d1117; }
+  a { color: #7ee2a8; } nav { background: #161b22; border-color: #30363d; } }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header { border-bottom: 1px solid var(--border); padding: 0.8rem 1.5rem; }
+header a { font-weight: 600; color: inherit; }
+.layout { display: flex; gap: 2rem; max-width: 1200px; margin: 0 auto; padding: 1.5rem; }
+nav { flex: 0 0 260px; font-size: 0.9rem; position: sticky; top: 1rem; align-self: flex-start;
+      max-height: calc(100vh - 2rem); overflow-y: auto; }
+nav .nav-group { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em;
+                 opacity: 0.6; margin: 1rem 0 0.3rem; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav li a { display: block; padding: 0.15rem 0.4rem; border-radius: 4px; color: inherit; }
+nav li a[aria-current] { background: rgba(47, 111, 79, 0.15); font-weight: 600; }
+main { flex: 1; min-width: 0; max-width: 820px; }
+main h1, main h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; }
+main table { border-collapse: collapse; display: block; overflow-x: auto; }
+main th, main td { border: 1px solid var(--border); padding: 0.4rem 0.7rem; }
+main code { background: rgba(127, 127, 127, 0.15); padding: 0.1rem 0.3rem; border-radius: 4px; }
+main pre { background: rgba(127, 127, 127, 0.12); padding: 0.8rem; overflow-x: auto; border-radius: 6px; }
+main pre code { background: none; padding: 0; }
+main blockquote { margin: 0; padding-left: 1rem; border-left: 3px solid var(--border); opacity: 0.85; }
+footer { border-top: 1px solid var(--border); padding: 1rem 1.5rem; font-size: 0.85rem; opacity: 0.7; }
+@media (max-width: 800px) { .layout { flex-direction: column; } nav { position: static; max-height: none; } }
+</style>
+</head>
+<body>
+<header><a href="../index.html">SANE Linux Documentation</a></header>
+<div class="layout">
+<nav>
+<p class="nav-group">English</p><ul>
+<li><a href="../index.html">ninit Documentation</a></li>
+<li><a href="../account-security.html">Account &amp; Security (Phase A)</a></li>
+<li><a href="../architecture.html">ninit Architecture</a></li>
+<li><a href="../boot-pipeline.html">S.A.N.E Boot Pipeline &amp; Initramfs Architecture</a></li>
+<li><a href="../build-and-test.html">Build and Test Guide</a></li>
+<li><a href="../configuration.html">ninit Configuration Reference</a></li>
+<li><a href="../distro-builder.html">Distro Builder: Minimal Rootfs + QEMU Boot</a></li>
+<li><a href="../distro-image-builder.html">S.A.N.E Distro Image Builder &amp; Limine Boot Architecture</a></li>
+<li><a href="../glossary-i18n.html">Sane-Linux English Migration Glossary &amp; Translation Table</a></li>
+<li><a href="../networking.html">Networking (Phase B)</a></li>
+<li><a href="../package-format.html">S.A.N.E Package Format Specification (.spm.tar.xz)</a></li>
+<li><a href="../package-manager.html">S.A.N.E Package Manager (spm) Architecture &amp; CLI Reference</a></li>
+<li><a href="../reliability.html">Reliability (Phase C)</a></li>
+<li><a href="../toolchain-and-rootfs-from-source.html">Building S.A.N.E Linux from Source: Toolchain, Kernel, BusyBox, ninit &amp; Rootfs Assembly</a></li>
+<li><a href="../try-sane.html">Mencoba SANE Linux</a></li>
+</ul>
+<p class="nav-group">Bahasa Indonesia</p><ul>
+<li><a href="../id/index.html">Dokumentasi ninit</a></li>
+<li><a href="../id/architecture.html">Arsitektur ninit</a></li>
+<li><a href="../id/build-and-test.html" aria-current="page">Build dan pengujian</a></li>
+<li><a href="../id/configuration.html">Konfigurasi ninit</a></li>
+<li><a href="../id/distro-builder.html">Distro builder: rootfs minimal + boot di QEMU</a></li>
+</ul>
+</nav>
+<main>
+<h1 id="build-dan-pengujian">Build dan pengujian</h1>
+<p><em><a href="build-and-test.html">Bahasa Indonesia</a> | <a href="../build-and-test.html">English</a></em></p>
+<h2 id="build">Build</h2>
+<p>Butuh <code>build-essential</code>, <code>busybox-static</code>, <code>python3</code>, <code>shellcheck</code>, dan <code>openssl</code>:</p>
+<pre><code class="language-bash">sudo apt-get update &amp;&amp; sudo apt-get install build-essential busybox-static python3 shellcheck openssl
+make            # -&gt; ./ninit  (flag hardening dari scripts/ninit-cflags.sh)
+</code></pre>
+<ul>
+<li>Biner harus <strong>statis</strong> agar bisa dipakai tanpa loader di rootfs minimal.</li>
+<li><code>Makefile</code> mengambil seluruh flag kompilasi dari <code>scripts/ninit-cflags.sh</code> (dipakai bersama <code>packages/ninit/build.sh</code>), termasuk <code>-Werror</code>, <code>-fstack-protector-strong</code>, <code>-Wformat=2</code>, dan <code>-D_FORTIFY_SOURCE=2</code>, sehingga warning menggagalkan build (<code>make clean &amp;&amp; make</code>).</li>
+<li>Pada distro tanpa libc statis yang mendukung fortify (mis. <code>musl-gcc</code> di Alpine): probe hardening gagal dengan jelas alih-alih diam-diam membuang <code>-D_FORTIFY_SOURCE</code>; gunakan toolchain glibc untuk ninit.</li>
+<li><code>make clean</code> menghapus <code>./ninit</code>. Biner hasil build diabaikan <code>.gitignore</code>.</li>
+</ul>
+<h2 id="static-pie-eksperimental-opt-in">Static PIE (eksperimental, opt-in)</h2>
+<p><code>make static-pie</code> membangun <code>./ninit-static-pie</code> dengan <code>-static-pie -fPIE</code>.
+<code>make</code> dan <code>make ninit-test</code> default tidak berubah dan tetap memakai <code>-static</code>
+biasa.</p>
+<ul>
+<li>Target mem-probe toolchain terlebih dahulu (<code>scripts/ninit-cflags.sh
+  --check-static-pie</code>). Toolchain yang tidak mendukung gagal dengan pesan
+  jelas; tidak pernah diam-diam kembali ke <code>-static</code>.</li>
+<li>Static PIE memiliki segmen <code>DYNAMIC</code> (relokasi mandiri) dan <code>DF_1_PIE</code>,
+  tetapi tidak memiliki <code>PT_INTERP</code> maupun entri <code>DT_NEEDED</code>.
+  <code>packages/ninit/build.sh</code> dan <code>scripts/build-package.sh</code> menerima tepat
+  bentuk itu dan tetap menolak ELF dinamis biasa (<code>INTERP</code> atau <code>NEEDED</code>).</li>
+<li>Kompatibilitas yang benar-benar diuji dengan gcc 14.2 / glibc 2.41: target
+  berhasil dibangun, <code>readelf</code> menunjukkan <code>DYNAMIC</code> + <code>FLAGS_1: PIE</code> tanpa
+  <code>INTERP</code>/<code>NEEDED</code>. Boot QEMU rootfs distro dengan <code>init.conf</code> minimal dan
+  <code>/sbin/init</code> = <code>ninit-static-pie</code> lolos semua pemeriksaan konsol
+  (<code>main loop ready</code> sekitar 4 detik di TCG); dengan <code>init.conf</code> stok, baik
+  build statis maupun static-PIE hanya mencapai <code>main loop ready</code> dan
+  pemeriksaan <code>console</code> menunggu input <code>firstboot</code>. <code>musl-gcc</code> 1.2.5 berhasil
+  menautkan static PIE, tetapi probe hardening menolaknya karena musl menerima
+  <code>-D_FORTIFY_SOURCE=2</code> tanpa mengimplementasikannya (kebijakan yang sama
+  dengan build default).</li>
+</ul>
+<h2 id="membangun-rootfs-distro">Membangun rootfs distro</h2>
+<p>Build sebagai root meninggalkan rootfs milik root agar <code>doas</code> tetap <code>4755</code> dan file identitas tetap milik root; hanya artefak keluaran <code>initramfs.cpio.gz</code> dan <code>vmlinuz*</code> yang dikembalikan ke <code>SUDO_USER</code>. Build non-root selesai dengan peringatan kepemilikan eksplisit (file rootfs tetap milik builder, setuid <code>doas</code> tidak efektif) dan belum bisa dipakai sampai dibangun ulang sebagai root; pengelolaan <code>distro/</code> lewat <code>clean-distro</code> mungkin memerlukan sudo.</p>
+<h2 id="uji-otomatis">Uji otomatis</h2>
+<pre><code class="language-bash">make lint                                     # lint pola/format + ShellCheck pada 13 skrip produksi
+make lint-shell                               # gate ShellCheck saja (fail-closed pada warning apa pun)
+make test                                     # 13 suite TEST_SCRIPTS: 8 butuh root/sudo + 5 tanpa root
+sudo -E BIN=./ninit-test sh ./scripts/smoke-test.sh          # 1) smoke test PID 1 (root)
+sudo -E BIN=./ninit-test sh ./scripts/test-sigterm.sh        # 2) SIGTERM sampai ke layanan (root)
+sudo -E BIN=./ninit-test sh ./scripts/test-config.sh         # 3) dependensi + rescue + :on_fail=rescue + initctl (root)
+sudo -E BIN=./ninit-test sh ./scripts/test-zombie-reap-500.sh # 4) PID 1 memanen 500 anak yatim -&gt; 0 zombie (root)
+sh ./scripts/test-qemu-report.sh                             # 5) pemeriksaan harness run-qemu.sh (tanpa root)
+sudo -E BIN=./ninit-test sh ./scripts/test-spawn-failure.sh  # 6) jalur kegagalan spawn (root)
+sudo -E BIN=./ninit-test sh ./scripts/test-cgroup-limits.sh  # 7) batasan cgroup v2 &amp; siklus orphan (root)
+sudo -E BIN=./ninit-test sh ./scripts/test-respawn-cleanup.sh # 8) pembersihan respawn &amp; grandchild (root)
+sudo -E BIN=./ninit-test sh ./scripts/test-state-machine.sh   # 9) transisi state-machine &amp; :grace= (root)
+sh ./scripts/test-accounts.sh                                # 10) siklus akun &amp; policy doas (tanpa root; root menguji owner)
+sh ./scripts/test-network.sh                                 # 11) jaringan sane-net, DNS/DHCP, TLS (tanpa root)
+sh ./scripts/test-network-fault.sh                           # 12) injeksi fault &amp; pemulihan jaringan (tanpa root)
+sh ./scripts/test-reliability.sh                             # 13) snapshot, rollback, recovery Phase C (tanpa root)
+# Terpisah dari make test:
+make integration                                             # integrasi lintas lapisan via 1 boot QEMU
+make test-lifecycle                                          # 10 skenario lifecycle QEMU (scripts/qemu_lifecycle.py)
+</code></pre>
+<p>Detail gate ShellCheck: <code>make lint-shell</code> menjalankan
+<code>shellcheck -S warning -e SC3043,SC3013</code> terhadap tepat 13 skrip shell produksi
+(<code>build-package.sh</code>, <code>build-rootfs.sh</code>, <code>make-image.sh</code>, <code>provision-accounts.sh</code>,
+<code>run-qemu.sh</code>, <code>sane-account-recovery</code>, <code>sane-accounts</code>, <code>sane-firstboot</code>,
+<code>sane-install.sh</code>, <code>sane-reliability</code>, <code>spm</code>,
+<code>packages/ninit/x/usr/bin/sane-net</code>, <code>packages/ninit/x/usr/bin/sane-ctl</code>).
+Helper test, smoke, fuzz, dan file Python sengaja dikecualikan. <code>SC3043</code>
+(<code>local</code>) dan <code>SC3013</code> (<code>-ef</code>) adalah pengecualian terdokumentasi: tidak
+terdefinisi di POSIX ketat tetapi didukung semua shell target (dash, ash,
+BusyBox sh). Severity info/style tidak digate; warning apa pun menggagalkan
+build.</p>
+<p>Recovery boot bersifat fail-closed dan tetap dapat diakses: <code>reliability:once</code>,
+<code>recovery:once</code>, dan <code>firstboot:once</code> membawa <code>:on_fail=rescue</code>, sehingga exit
+nonzero (atau kegagalan spawn) menghentikan layanan boot hilir
+(<code>firstboot</code> dan <code>getty</code> tidak start pada filesystem yang belum diperbaiki)
+<strong>dan</strong> menyerahkan kendali ke rescue shell tersupervisi PID 1 bersama
+kegagalan config/dependensi. Catatan: ketiganya memakai <code>:timeout=0</code>, jadi
+proses yang hang tidak diubah menjadi kegagalan timeout.</p>
+<h3 id="jumlah-suite-terukur-pass-terakhir">Jumlah suite terukur (pass terakhir)</h3>
+<p>Diukur pada head branch dengan <code>export PATH=/usr/sbin:/sbin:$PATH</code>. Suite
+privileged memakai <code>sudo -n -E</code> dan biner <code>ninit-test</code> ketat; dua suite paket
+dijalankan dari salinan scratch baru karena <code>test-build-package.sh</code> membangun
+ulang input BusyBox (jangan pernah menjalankannya di checkout bersama).</p>
+<table>
+<thead>
+<tr>
+<th>Suite</th>
+<th>Invokasi</th>
+<th>Hasil terukur</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Zombie reap (500)</td>
+<td><code>sudo -E BIN=./ninit-test sh scripts/test-zombie-reap-500.sh</code></td>
+<td>11 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>zombies_at_1s=0</code>, <code>I2 PASS</code>)</td>
+</tr>
+<tr>
+<td>Smoke test PID 1</td>
+<td><code>sudo -E BIN=./ninit-test sh scripts/smoke-test.sh</code></td>
+<td>7 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>RESULT: PASS</code>)</td>
+</tr>
+<tr>
+<td>Propagasi SIGTERM</td>
+<td><code>sudo -E BIN=./ninit-test sh scripts/test-sigterm.sh</code></td>
+<td>22 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>RESULT: PASS</code>)</td>
+</tr>
+<tr>
+<td>Config / initctl</td>
+<td><code>sudo -E BIN=./ninit-test sh scripts/test-config.sh</code></td>
+<td>262 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>RESULT: PASS</code>)</td>
+</tr>
+<tr>
+<td>Harness laporan QEMU</td>
+<td><code>sh scripts/test-qemu-report.sh</code></td>
+<td>21 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>RESULT: PASS</code>)</td>
+</tr>
+<tr>
+<td>Jalur kegagalan spawn</td>
+<td><code>sudo -E BIN=./ninit-test sh scripts/test-spawn-failure.sh</code></td>
+<td>37 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>RESULT: PASS</code>)</td>
+</tr>
+<tr>
+<td>Batas cgroup v2</td>
+<td><code>sudo -E BIN=./ninit-test sh scripts/test-cgroup-limits.sh</code></td>
+<td>91 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>RESULT: PASS</code>)</td>
+</tr>
+<tr>
+<td>Pembersihan respawn</td>
+<td><code>sudo -E BIN=./ninit-test sh scripts/test-respawn-cleanup.sh</code></td>
+<td>15 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>RESULT: PASS</code>)</td>
+</tr>
+<tr>
+<td>State machine</td>
+<td><code>sudo -E BIN=./ninit-test sh scripts/test-state-machine.sh</code></td>
+<td>47 <code>[ OK ]</code>, 0 <code>[FAIL]</code> (<code>RESULT: PASS</code>)</td>
+</tr>
+<tr>
+<td>Akun (tanpa root)</td>
+<td><code>sh scripts/test-accounts.sh</code></td>
+<td>438 lulus, 0 gagal</td>
+</tr>
+<tr>
+<td>Akun (root)</td>
+<td><code>sudo -n -E sh scripts/test-accounts.sh</code></td>
+<td>440 lulus, 0 gagal</td>
+</tr>
+<tr>
+<td>Reliability</td>
+<td><code>sh scripts/test-reliability.sh</code></td>
+<td>815 lulus, 0 gagal</td>
+</tr>
+<tr>
+<td>SPM</td>
+<td><code>bash scripts/test-spm.sh</code></td>
+<td>48 lulus, 0 gagal</td>
+</tr>
+<tr>
+<td>Build package</td>
+<td><code>bash scripts/test-build-package.sh</code> (isolated checkout)</td>
+<td>17 lulus, 0 gagal</td>
+</tr>
+<tr>
+<td>Build rootfs</td>
+<td><code>sh scripts/test-build-rootfs.sh</code> (isolated checkout)</td>
+<td>52 lulus, 0 gagal</td>
+</tr>
+<tr>
+<td>Jaringan</td>
+<td><code>sh scripts/test-network.sh</code></td>
+<td>101 lulus, 0 gagal</td>
+</tr>
+<tr>
+<td>Fault jaringan</td>
+<td><code>sh scripts/test-network-fault.sh</code></td>
+<td>153 lulus, 0 gagal</td>
+</tr>
+</tbody>
+</table>
+<p>CI menjalankan seluruh baterai 13 suite <code>make test</code> (menjalankan
+<code>test-accounts.sh</code> di bawah <code>sudo -E</code> agar pemeriksaan kepemilikan root ikut
+dieksekusi).</p>
+<h3 id="1-smoke-test-pid-1-scriptssmoke-testsh">1. Smoke test PID 1 (<code>scripts/smoke-test.sh</code>)</h3>
+<p>Cara kerja:</p>
+<ol>
+<li>Membuat rootfs sementara (<code>mktemp -d</code>), menyalin biner uji ke <code>&lt;root&gt;/ninit</code>
+   dan busybox statis ke <code>&lt;root&gt;/bin/sh</code>, lalu menulis
+   <code>/etc/init.conf</code> berisi <code>shell:respawn:/bin/sh</code>.</li>
+<li>Menjalankan ninit sebagai <strong>PID 1</strong> di PID + mount namespace baru:</li>
+</ol>
+<p><code>bash
+   unshare --pid --fork --kill-child=SIGKILL --mount --propagation private \
+       sh -c 'mount -t proc proc &lt;root&gt;/proc &amp;&amp; exec chroot &lt;root&gt; /ninit'</code></p>
+<ol>
+<li>Menunggu sampai ninit benar-benar jalan (banner + <code>main loop ready</code>).</li>
+<li>Mengirim <code>SIGTERM</code> ke PID 1 namespace lewat <code>kill</code> dari host, mengukur latensi.</li>
+<li>Memeriksa log dan keluar dengan status non-zero bila ada yang gagal.</li>
+</ol>
+<p>Pemeriksaan yang dijalankan:</p>
+<table>
+<thead>
+<tr>
+<th>Pemeriksaan</th>
+<th>Arti</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>banner <code>ninit start (PID 1)</code></td>
+<td>init benar-benar start sebagai PID 1</td>
+</tr>
+<tr>
+<td><code>main loop ready</code></td>
+<td>parsing konfigurasi + spawn awal berhasil, event loop jalan</td>
+</tr>
+<tr>
+<td><code>started shell</code></td>
+<td>layanan dari <code>init.conf</code> dijalankan</td>
+</tr>
+<tr>
+<td><code>graceful shutdown</code></td>
+<td><code>SIGTERM</code> diproses dan jalur shutdown dieksekusi</td>
+</tr>
+<tr>
+<td>tidak ada respawn setelah shutdown</td>
+<td>regresi "respawn saat shutdown" tidak kembali</td>
+</tr>
+<tr>
+<td>latensi <code>SIGTERM → berhenti &lt; 5000 ms</code></td>
+<td>loop tidak terblokir <code>sleep()</code>/respawn; diukur lewat <code>sync()</code> yang fluktuatif di VPS/CI, ambang bisa dioverride lewat <code>LATENCY_LIMIT_MS</code></td>
+</tr>
+</tbody>
+</table>
+<p>Script memakai <code>sudo</code> sendiri bila bukan root, membersihkan rootfs + proc lewat
+<code>trap</code>, dan mencetak seluruh log ninit agar kegagalan bisa dibaca langsung.</p>
+<h3 id="2-test-sigterm-ke-layanan-scriptstest-sigtermsh">2. Test SIGTERM ke layanan (<code>scripts/test-sigterm.sh</code>)</h3>
+<p>Uji ini menjaga satu bug halus: anak hasil <code>fork()</code> mewarisi <strong>signal mask</strong> PID 1
+(<code>main()</code> memblokir <code>SIGTERM</code>/<code>SIGCHLD</code>/<code>SIGINT</code>/<code>SIGUSR1</code>/<code>SIGUSR2</code> untuk
+<code>ppoll</code>). Bila mask itu tidak dibersihkan di anak, layanan tidak pernah menerima
+<code>SIGTERM</code>: trap-nya tidak jalan, jendela grace 5 detik habis, dan init memakai
+<code>SIGKILL</code> — layanan yang sebenarnya sopan pun tampak "keras kepala".</p>
+<p>Script menyiapkan rootfs dengan satu layanan uji yang menutup diri lewat trap
+(ditulis ke <code>/sigterm-service.sh</code> di dalam rootfs):</p>
+<pre><code class="language-sh">#!/bin/sh
+trap 'echo &quot;Received SIGTERM, bye!&quot;; exit 0' TERM
+echo &quot;sigterm-service: waiting for SIGTERM (pid $$)&quot;
+while true; do sleep 1; done
+</code></pre>
+<p>dengan <code>/etc/init.conf</code> berisi <code>sigterm-test:once:/sigterm-service.sh</code>, lalu
+mengukur waktu dari <code>SIGTERM</code> sampai baris <code>exit status</code> muncul di log.</p>
+<table>
+<thead>
+<tr>
+<th>Pemeriksaan</th>
+<th>Arti</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>waiting for SIGTERM</code></td>
+<td>layanan uji benar-benar start</td>
+</tr>
+<tr>
+<td>bit <code>SIGTERM</code> (<code>0x4000</code>) tidak ada di <code>SigBlk</code> proses layanan</td>
+<td>mask warisan PID 1 sudah dibersihkan di anak</td>
+</tr>
+<tr>
+<td><code>Received SIGTERM, bye!</code></td>
+<td>trap milik layanan jalan → sinyal benar-benar diantarkan</td>
+</tr>
+<tr>
+<td><code>exit status=0x0</code> dan tidak ada <code>0x9</code></td>
+<td>layanan keluar sendiri, bukan dibunuh paksa <code>SIGKILL</code></td>
+</tr>
+<tr>
+<td>ack &lt; 4000 ms (jendela grace 5000 ms)</td>
+<td>shutdown tidak bergantung pada fallback <code>SIGKILL</code></td>
+</tr>
+</tbody>
+</table>
+<p>Bila <code>ps</code> tidak menemukan proses layanan, pemeriksaan mask dilewati dengan
+penanda <code>[ -- ]</code>; pemeriksaan lain tetap menentukan hasil. Contoh log yang lulus
+(layanan busybox <code>sh</code> menunggu <code>sleep 1</code> selesai, jadi ack-nya sekitar 1 detik):</p>
+<pre><code>  | [2026-01-01 00:00:00] ninit: started sigterm-test (pid 3)
+  | [2026-01-01 00:00:00] [service] sigterm-service: waiting for SIGTERM (pid 3)
+  | [2026-01-01 00:00:00] ninit: main loop ready
+  | [2026-01-01 00:00:05] ninit: graceful shutdown (cmd=1126301404)
+  | [2026-01-01 00:00:06] ninit: sigterm-test (pid 3) exit status=0x0
+  | [2026-01-01 00:00:06] [service] Received SIGTERM, bye!
+</code></pre>
+<h3 id="3-uji-konfigurasi-ipc-scriptstest-configsh">3. Uji konfigurasi &amp; IPC (<code>scripts/test-config.sh</code>)</h3>
+<p>Uji ini mengunci reliabilitas parser, <code>:on_fail=rescue</code>, supervised rescue mode,
+dan streaming <code>/run/initctl</code> across isolated rootfs runs:</p>
+<table>
+<thead>
+<tr>
+<th>Bagian</th>
+<th>Yang diperiksa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1a</td>
+<td>dependensi berlian (<code>a:requires=b,c</code> + <code>b:requires=c</code>) dijalankan berurutan <code>c → b → a</code> dan <strong>tidak</strong> dilaporkan sebagai cycle</td>
+</tr>
+<tr>
+<td>1b</td>
+<td>konfigurasi padat tepat 64 layanan (<code>root</code> butuh <code>s2..s64</code>, <code>s63</code> butuh <code>s62,s61</code>) → 64/64 dijalankan tanpa <code>FATAL</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>web:once:echo web:requires=db</code> → <code>FATAL: Dependency 'db' for 'web' not found</code> + supervised rescue shell; <code>main loop ready</code> tidak pernah muncul</td>
+</tr>
+<tr>
+<td>2d</td>
+<td>kehabisan fork-retry (<code>pids.max=2</code>, <code>:on_fail=rescue</code>) → <code>SVC_STATE_FAILED</code> masuk ke supervised rescue shell (<code>Enter rescue</code>, <code>/run/initctl</code> tetap hidup)</td>
+</tr>
+<tr>
+<td>2e</td>
+<td>respawn crash-loop menuju <code>SVC_STATE_FAILED</code> dengan <code>:on_fail=rescue</code> → membatalkan dependen &amp; masuk ke supervised rescue shell</td>
+</tr>
+<tr>
+<td>3a</td>
+<td><code>printf 'poweroff\nreboot\n' &gt; /run/initctl</code> → hanya baris pertama yang dieksekusi (<code>reboot</code> tidak pernah dilaporkan)</td>
+</tr>
+<tr>
+<td>3b</td>
+<td><code>printf 'status\npoweroff\n' &gt; /run/initctl</code> → baris pertama tetap dicatat (<code>initctl cmd: 'status'</code>) dan <code>poweroff</code> di baris kedua tetap dieksekusi</td>
+</tr>
+<tr>
+<td>4a</td>
+<td>config tidak bisa dibuka (dan config dengan 0 layanan valid) → <code>Config failed to read/parse!</code> / no valid services + supervised rescue shell; <code>main loop ready</code> tidak pernah muncul</td>
+</tr>
+<tr>
+<td>4b</td>
+<td>siklus <code>a:requires=b</code> + <code>b:requires=a</code> → <code>FATAL: CYCLE DETECTED</code> + rescue shell, dan <code>SigBlk</code> shell itu <code>0</code> (Ctrl+C berfungsi; biner lama mewarisi <code>0000000000014a02</code>)</td>
+</tr>
+<tr>
+<td>4c</td>
+<td>keluar dari rescue shell (<code>EOF</code>/<code>exit</code>) → PID 1 tetap hidup memanen exit shell dan me-respawn shell secara terbatas</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Kenapa bagian 1b penting.</strong> <code>sort_services()</code> versi lama menandai node saat
+di-<em>expand</em>, bukan saat di-<em>push</em>, sehingga layanan yang masih "pending" di stack
+bisa di-push berulang. Pada konfigurasi 1b <code>stack_top</code> mencapai 65 untuk
+<code>stack[64]</code>. Terbukti dengan AddressSanitizer pada kode sebelum perbaikan (harness
+yang memanggil <code>sort_services()</code> langsung):</p>
+<pre><code>==1731==ERROR: AddressSanitizer: stack-buffer-overflow ...
+WRITE of size 4 ... in sort_services ninit-old.c:250
+    [672, 928) 'stack' (line 228) &lt;== Memory access at offset 928 overflows this variable
+</code></pre>
+<p>Versi sekarang menandai <code>temp_visited[...] = 1</code> <strong>sebelum</strong> <code>stack[stack_top++]</code>
+dan menolak push saat <code>stack_top &gt;= MAX_SERVICES</code>, jadi satu layanan hanya masuk
+stack sekali. Bagian 1b juga menjaga agar konfigurasi valid selalu berakhir di
+64/64 <code>started</code> tanpa <code>FATAL</code>.</p>
+<p><strong>Kenapa bagian 4 penting.</strong> Sebelum v1.0.0, <code>parse_config()</code> yang gagal hanya
+menulis <code>config gagal, masuk rescue mode</code> lalu <strong>melanjutkan boot</strong> dengan nol
+layanan, dan rescue shell (jalur dependensi/siklus) mewarisi signal mask PID 1 —
+<code>SIGINT</code> tetap diblokir sehingga Ctrl+C di shell darurat tidak berfungsi.
+<code>enter_rescue_mode()</code> memanggil <code>ensure_rescue_fds()</code> (mempertahankan <code>/run/initctl</code>
+dan <code>/run/log.fifo</code> dengan <code>O_CLOEXEC</code>) lalu masuk ke <code>rescue_loop()</code> untuk
+men-fork <code>/bin/sh</code> berulang dengan mask sinyal dan <code>SIGPIPE</code>/<code>SIGCHLD</code> bersih,
+sehingga PID 1 tidak pernah mati meski rescue shell keluar.
+Bagian 4b membaca <code>/proc/&lt;pid&gt;/status</code> shell darurat dan menuntut <code>SigBlk=0</code>;
+pada biner lama nilainya <code>0000000000014a02</code> (bit <code>SIGINT</code> + <code>SIGTERM</code> + <code>SIGCHLD</code>
++ <code>SIGUSR1</code> + <code>SIGUSR2</code> terpasang).</p>
+<h3 id="kenapa-bukan-unshare-mount-procdir">Kenapa bukan <code>unshare --mount-proc=&lt;dir&gt;</code>?</h3>
+<p>Pada sebagian kernel (termasuk sandbox/CI tertentu) util-linux melakukan
+bind-mount lalu mengubah mount propagation, dan kernelnya menolak dengan:</p>
+<pre><code>unshare: cannot change &lt;dir&gt;/proc filesystem propagation: Invalid argument
+</code></pre>
+<p>Varian <code>--mount --propagation private</code> + <code>mount -t proc</code> manual memiliki efek yang
+sama (PID namespace + mount namespace + <code>proc</code> ter-mount untuk chroot) tetapi
+portabel. Perintah manual asli tetap bisa dipakai di mesin yang mendukungnya:</p>
+<pre><code class="language-bash">sudo timeout 5 unshare --pid --fork --mount-proc=/tmp/myrootfs/proc chroot /tmp/myrootfs /ninit
+</code></pre>
+<h3 id="4-pemeriksaan-harness-run-qemush-scriptstest-qemu-reportsh">4. Pemeriksaan harness run-qemu.sh (<code>scripts/test-qemu-report.sh</code>)</h3>
+<p>Kenapa ada: catatan PR #1 ("Temuan berikutnya") — <code>run-qemu.sh</code> mode otomatis
+bisa melaporkan LULUS padahal layanan console mati. Baris <code>started console</code>
+ditulis <code>spawn_service()</code> saat <em>fork</em>, bukan setelah <code>exec</code> berhasil, sehingga
+<code>console:respawn:/bin/does-not-exist</code> menghasilkan <code>started console</code> berulang
+(diselingi <code>exit status=0x7f00</code> dan <code>respawn delayed</code>) sementara tiga pemeriksaan
+lama tetap cocok semua.</p>
+<p>Cara kerja: <code>scripts/run-qemu.sh</code> dijalankan dengan <code>REPORT_ONLY=1</code> terhadap
+fixture log konsol — tidak ada QEMU yang di-boot, tidak butuh root. Setiap
+skenario menuntut kode keluar DAN baris pemeriksaan spesifik yang diharapkan,
+sehingga kegagalan tidak boleh datang dari pemeriksaan yang salah sasaran:</p>
+<table>
+<thead>
+<tr>
+<th>Skenario</th>
+<th>Fixture</th>
+<th>Hasil diharapkan</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>boot sehat (tiap baris ninit dobel: <code>/dev/kmsg</code> + stderr)</td>
+<td>LULUS; <code>console start tepat satu PID</code> membuktikan deduplikasi baris</td>
+</tr>
+<tr>
+<td>2</td>
+<td>console mati + respawn loop (pembuktian regresi PR #1)</td>
+<td>GAGAL oleh 3 pemeriksaan liveness baru (PID unik, <code>exit status</code>, <code>respawn delayed</code>) — sementara pemeriksaan lama tetap <code>[ OK ]</code>, bukti lama harness akan LULUS</td>
+</tr>
+<tr>
+<td>3</td>
+<td>console keluar sekali, satu PID</td>
+<td>GAGAL oleh pemeriksaan <code>exit status</code> saja</td>
+</tr>
+<tr>
+<td>4</td>
+<td>kernel panic</td>
+<td>GAGAL oleh <code>absent Kernel panic</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>started console</code> tidak pernah muncul</td>
+<td>GAGAL; hitungan PID unik = 0</td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>main loop ready</code> tidak pernah muncul</td>
+<td>GAGAL; <code>ready_ms</code> kosong</td>
+</tr>
+<tr>
+<td>7</td>
+<td>console sehat, layanan respawn LAIN (<code>web</code>) tertunda</td>
+<td>LULUS; <code>web: respawn delayed</code> tidak menyeret harness (check ter-scope ke console)</td>
+</tr>
+</tbody>
+</table>
+<p>Pemeriksaan liveness yang dijaga (ada di <code>report()</code> <code>scripts/run-qemu.sh</code>):
+jumlah PID unik pada <code>started console (pid N)</code> harus tepat satu; baris
+<code>console (pid N) exit status</code> dan <code>console: respawn delayed</code> tidak boleh muncul.
+Pemeriksaan respawn <strong>di-scope ke console</strong> (bukan <code>respawn delayed</code> generik):
+layanan respawn lain yang menunda jendela respawn adalah perilaku normal pada
+<code>init.conf</code> multi-layanan — pola global akan memberi GAGAL palsu (catatan
+review PR #6).</p>
+<p>Pemakaian: <code>sh ./scripts/test-qemu-report.sh</code> (sudah termasuk <code>make test</code>
+dan CI).</p>
+<h3 id="5-jalur-kegagalan-spawn-scriptstest-spawn-failuresh">5. Jalur kegagalan spawn (<code>scripts/test-spawn-failure.sh</code>)</h3>
+<p>Kenapa ada: audit eksternal atas <code>main</code> (af3388f) menuduh kegagalan <code>fork()</code>
+mengunci PID 1 dalam <code>do ... while (progress)</code> sehingga tidak pernah kembali ke
+<code>ppoll()</code>. Dugaan itu tidak terbukti saat direproduksi — <code>spawn_service()</code>
+sudah men-set <code>last_start</code> SEBELUM <code>fork()</code>, jadi jendela <code>RESPAWN_DELAY</code>
+memaksa loop keluar. Pengujian ulang jalur yang sama menemukan dua cacat nyata
+yang justru tidak tercakup suite mana pun:</p>
+<ol>
+<li><code>respawn_services()</code> tidak membaca dependensi sama sekali, sehingga layanan
+   yang sudah "dibatalkan" karena dependensi <code>once</code>-nya gagal tetap
+   dihidupkan ulang selamanya — urutan <code>requires=</code> dilanggar lewat jalur respawn.</li>
+<li>Layanan <code>once</code> yang <code>fork()</code>-nya gagal tidak punya jalur retry (<code>respawn_services()</code>
+   hanya menangani <code>svc-&gt;respawn</code>) dan tidak pernah mencapai state terminal: ia
+   tertinggal di <code>SVC_STATE_STOPPED</code> selamanya sementara dependennya menunggu
+   tanpa pesan.</li>
+</ol>
+<p>Cara kerja (butuh root; <code>sudo make test</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Skenario</th>
+<th>Konfigurasi</th>
+<th>Yang dituntut</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>boot:once</code> keluar 3 + <code>app:respawn:requires=boot</code></td>
+<td><code>app</code> dibatalkan dan <code>started app</code> TIDAK pernah muncul</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>ping:once</code> (pemicu SIGCHLD) + <code>slow:once</code> tidur 4 s + <code>app:respawn:requires=slow</code></td>
+<td>baris <code>SLOW-DONE</code> mendahului <code>APP-START</code> di <code>/var/order</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>boot:once</code> + <code>app:respawn:requires=boot</code>, <code>fork()</code> dipaksa EAGAIN</td>
+<td><code>boot</code> berakhir <code>FAILED</code> setelah maks. 3 percobaan, <code>app</code> dibatalkan, <code>main loop ready</code> tetap tercetak</td>
+</tr>
+</tbody>
+</table>
+<p>Skenario 2 butuh layanan <code>ping</code>: tanpa peristiwa SIGCHLD, event loop lama
+memblokir di <code>ppoll()</code> tanpa timeout sampai <code>slow</code> selesai, sehingga jalur
+respawn yang salah tidak pernah dieksekusi dan testnya jadi hampa.</p>
+<p>Skenario 3 memaksa <code>fork()</code> gagal secara deterministik lewat controller
+<code>pids</code> di cgroup v2: proses yang akan menjadi ninit memindahkan dirinya ke
+cgroup dengan <code>pids.max=1</code> sebelum <code>exec</code>, jadi setiap <code>fork()</code> berikutnya
+mengembalikan <code>EAGAIN</code>. <code>RLIMIT_NPROC</code> (<code>ulimit -u</code>) tidak bisa dipakai karena
+kernel mengecualikan uid 0 darinya. Bila cgroup v2 atau delegasi <code>pids</code> tidak
+tersedia, skenario ini dicetak <code>[ -- ]</code> (dilewati) tanpa membuat suite gagal.</p>
+<p>Pemakaian: <code>sudo sh ./scripts/test-spawn-failure.sh</code> (sudah termasuk
+<code>make test</code> dan CI). Variabel: <code>WAIT1</code>/<code>WAIT2</code>/<code>WAIT3</code> jendela observasi tiap
+skenario.</p>
+<h3 id="6-batasan-resource-cgroup-v2-validasi-parser-siklus-hidup-orphan-scriptstest-cgroup-limitssh">6. Batasan resource cgroup v2, validasi parser &amp; siklus hidup orphan (<code>scripts/test-cgroup-limits.sh</code>)</h3>
+<p>Kenapa ada: Suite pengujian otomatis untuk memverifikasi penegakan batas memori (OOM), batas PID (fork limit EAGAIN), batas CPU, verifikasi nilai leaf cgroup v2 (<code>memory.max</code>, <code>cpu.max</code>, <code>pids.max</code>), urutan opsi bebas, validasi semantik parser (format valid vs malformed dengan penanganan graceful), toleransi environment nested/container pada subtree control, interaksi PR #9 (layanan <code>once</code> + <code>pids_max=1</code> fork EAGAIN -&gt; retry habis -&gt; FAILED -&gt; pembatalan dependen), serta pembersihan siklus hidup orphan via <code>cgroup_kill_service</code> pada jalur exit layanan <code>respawn</code> maupun <code>once</code> sebelum <code>rmdir</code>.</p>
+<p>Mode file git &amp; kebersihan host (host hygiene):
+- File <code>scripts/test-cgroup-limits.sh</code> memiliki mode berkas git <strong><code>100755</code></strong> (<code>chmod +x</code>). Mode izin eksekusi ini dipertahankan secara ketat pada tree repositori agar script dapat langsung dieksekusi oleh CI dan proses pengujian lokal tanpa memerlukan <code>chmod</code> manual.
+- Suite dilengkapi fungsi trap <code>cleanup()</code> komprehensif yang secara otomatis melepas unshare mount (<code>umount -R</code>), menghapus direktori kerja rootfs sementara, menyapu bersih seluruh leaf cgroup <code>/sys/fs/cgroup/ninit/*</code> menggunakan <code>cgroup.kill</code> dan <code>rmdir</code>, serta membersihkan ephemeral cgroup yang terdaftar dalam <code>CG_DYNAMIC</code> sehingga sistem host terbebas dari artefak cgroup yang menggantung setelah pengujian selesai.</p>
+<p>Cara kerja (butuh root; <code>sudo make test</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Skenario</th>
+<th>Konfigurasi</th>
+<th>Yang dituntut</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>mem_test:once:/bin/mem_hog:memory_max=16M</code></td>
+<td>Workload alokasi melebihi 16MB deterministik memicu OOM killer kernel (<code>SIGKILL</code>, exit status <code>0x9</code>); ninit mencatat batas <code>memory.max = 16M</code>, menangani exit status tanpa crash, dan membersihkan leaf cgroup.</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>pids_test:once:/bin/fork_test:pids_max=5</code></td>
+<td>Proses induk melakukan fork anak loop; setelah 5 proses dalam cgroup tercapai, fork berikutnya deterministik ditolak dengan <code>EAGAIN</code> (<code>EAGAIN_CONFIRMED count=4</code>); leaf cgroup dibersihkan setelah selesai.</td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>leak:respawn:/bin/sh /bin/leak.sh</code></td>
+<td>Pemimpin layanan keluar setelah membuat proses anak background (<code>sleep 300 &amp;</code>); <code>cgroup_kill_service</code> menyapu bersih seluruh proses orphan pada jeda <code>RESPAWN_DELAY</code> sebelum generasi baru dihidupkan (<code>LINGERING_ORPHANS=0</code>); leaf cgroup dibersihkan saat shutdown.</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>limits_audit:once:...:pids_max=20:cpu_max=50000 100000:memory_max=32M</code></td>
+<td>Nilai batas terbaca langsung dari filesystem leaf cgroup (<code>33554432</code> byte pada <code>memory.max</code>, <code>50000 100000</code> pada <code>cpu.max</code>, <code>20</code> pada <code>pids.max</code>), membuktikan controller terdelegasi dan parser mendukung urutan tag bebas.</td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>valid_svc:once:...:memory_max=64M:cpu_max=50000 100000:pids_max=25</code> + opsi rusak (<code>64MB</code>, <code>-100M</code>, <code>corrupted!@#</code>, <code>invalid 100000</code>, <code>50000  100000</code>, <code>50000</code>, <code>-5</code>, <code>invalid</code>, <code>0</code>)</td>
+<td>Parser menolak nilai rusak dengan log peringatan informatif (<code>invalid ..., limit ignored</code>), batas rusak TIDAK pernah diterapkan ke leaf cgroup, limit valid tetap diterapkan ke <code>valid_svc</code> (<code>VALID_OK</code>), event loop berjalan stabil, dan shutdown bersih.</td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>svc_nested:once:...:pids_max=10</code> pada subtree control read-only (tiruan nested/container)</td>
+<td>Kegagalan penulisan subtree control ditoleransi dengan log informatif <code>(nested/container tolerant)</code> tanpa menghentikan boot; layanan berhasil di-spawn (<code>NESTED_OK</code>), event loop tetap responsif, dan shutdown bersih.</td>
+</tr>
+<tr>
+<td>7</td>
+<td><code>boot_pr9:once:exit 0</code> + <code>app_dep:respawn:exit 0:requires=boot_pr9</code> dalam cgroup berbatas <code>pids.max=1</code></td>
+<td>Cgroup exhaustion memicu kegagalan <code>fork()</code> dengan <code>EAGAIN</code>; layanan <code>once</code> mencoba ulang hingga batas <code>MAX_SPAWN_RETRY</code> (3x) tanpa busy-loop, lalu bertransisi ke status <code>FAILED</code>; layanan dependen <code>app_dep</code> dibatalkan secara deterministik (<code>service 'app_dep' cancelled: dependency 'boot_pr9' failed</code>).</td>
+</tr>
+<tr>
+<td>8</td>
+<td><code>orphan_maker:once:/bin/sh /bin/once_fork.sh</code> (menelurkan <code>sleep 300 &amp;</code>) + <code>checker:once:...:requires=orphan_maker</code></td>
+<td>Saat layanan <code>once</code> keluar (<code>exit 0</code>), <code>cgroup_kill_service</code> menyapu bersih proses anak/orphan sebelum <code>rmdir</code>; leaf cgroup <code>orphan_maker</code> berhasil dihapus tanpa kegagalan <code>EBUSY</code> (<code>Device or resource busy</code>); layanan dependen <code>checker</code> memverifikasi tidak ada proses orphan yang bertahan (<code>LINGERING_ONCE_ORPHANS=0</code>), pembersihan leaf cgroup terjadi sebelum <code>graceful shutdown</code>, dan sistem shutdown bersih.</td>
+</tr>
+</tbody>
+</table>
+<p>Pemakaian: <code>sudo sh ./scripts/test-cgroup-limits.sh</code> (sudah termasuk <code>make test</code>
+dan CI). Variabel: <code>WAIT1</code> sampai <code>WAIT8</code> jendela observasi tiap skenario.</p>
+<h3 id="7-uji-integrasi-lintas-lapisan-scriptstest-integrationsh">7. Uji integrasi lintas lapisan (<code>scripts/test-integration.sh</code>)</h3>
+<p>Kenapa ada: suite 1–5 menguji satu lapisan pada satu waktu (parser di chroot,
+report() lewat fixture). Inkonsistensi ANTAR lapisan lolos dari semuanya —
+misalnya escape oktal fstab yang benar di unit test tapi <code>mount()</code> gagal di
+kernel asli, atau opsi data yang terbaca parser namun hilang saat rootfs
+di-pack ke initramfs.</p>
+<p>Cara kerja (butuh root + QEMU; <code>sudo make integration</code>):</p>
+<ol>
+<li>Menulis fixture <code>fstab</code> (entri normal <code>size=1m</code>, mountpoint ber-escape
+   oktal <code>/mnt/a\040b</code>, dan duplikat mountpoint) + <code>init.conf</code> berisi layanan
+   <code>mountproof:once:</code> yang membaca <code>/proc/mounts</code> dari DALAM guest.</li>
+<li>Membangun rootfs lewat hook <code>EXTRA_FSTAB</code>/<code>EXTRA_INIT_CONF</code>
+   <code>scripts/build-rootfs.sh</code>, lalu SATU boot QEMU via <code>run-qemu.sh</code>.</li>
+<li>Menuntut hasil lintas lapisan:</li>
+</ol>
+<table>
+<thead>
+<tr>
+<th>Pemeriksaan</th>
+<th>Arti</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>fstab: mount ... [data: size=1m] ok</code></td>
+<td>opsi data fstab benar-benar diteruskan ke <code>mount()</code> kernel</td>
+</tr>
+<tr>
+<td><code>fstab: mount tmpfs -&gt; /mnt/a b ... ok</code></td>
+<td>dekode escape oktal bekerja terhadap kernel nyata (regresi PR #3-C1)</td>
+</tr>
+<tr>
+<td><code>skipped (duplicate mountpoint</code></td>
+<td>entri duplikat tidak di-mount dua kali (regresi PR #3-C2)</td>
+</tr>
+<tr>
+<td><code>INTEGRATION-MOUNT-VISIBLE</code></td>
+<td>mount fstab terlihat dari <code>/proc/mounts</code> sudut pandang layanan</td>
+</tr>
+<tr>
+<td>urutan baris konsol</td>
+<td>semua aktivitas <code>fstab:</code> mendahului layanan pertama dan <code>main loop ready</code></td>
+</tr>
+<tr>
+<td><code>report()</code> LULUS</td>
+<td>boot ber-fstab uji tetap memenuhi harness standar (bagian 4)</td>
+</tr>
+</tbody>
+</table>
+<p>Catatan TCG: mode otomatis kini memakai <code>-cpu max</code> bila <code>/dev/kvm</code> tidak ada.
+Tanpa itu, CPU default <code>qemu64</code> tidak punya AVX dan toolchain host modern
+(x86-64-v3, mis. Ubuntu 26.04) langsung SIGILL — kernel panic jauh sebelum
+banner ninit, tanpa petunjuk penyebabnya.</p>
+<p>Pemakaian: <code>sudo sh ./scripts/test-integration.sh</code> (CI: step terakhir job
+<code>rootfs-distro</code>). Variabel: <code>SECS=40</code> (jendela boot TCG), <code>BUSYBOX_MODE</code>
+diteruskan ke build-rootfs.</p>
+<p>Catatan <code>BUSYBOX_MODE</code>: suite default memakai <code>prebuilt</code> (cepat, cocok CI).
+Hook <code>EXTRA_FSTAB</code>/<code>EXTRA_INIT_CONF</code> tidak bergantung mode, tetapi <strong>isi
+rootfs bisa berbeda</strong> antar mode — mis. set applet dari sumber (<code>defconfig</code>)
+tidak selalu sama dengan <code>busybox-static</code> cadangan. Sesekali jalankan juga
+dengan <code>BUSYBOX_MODE=auto|source</code> untuk memastikan fixture tetap lulus pada
+rootfs hasil kompilasi sumber, bukan hanya binary cadangan.</p>
+<h2 id="uji-manual-di-chroot-tanpa-script">Uji manual di chroot (tanpa script)</h2>
+<pre><code class="language-bash"># 1. rootfs dummy
+mkdir -p /tmp/myrootfs/{proc,sys,dev,run,tmp,etc,var/log,bin}
+cp ninit /tmp/myrootfs/
+cp /bin/busybox /tmp/myrootfs/bin/sh
+printf 'shell:respawn:/bin/sh\n' &gt; /tmp/myrootfs/etc/init.conf
+
+# 2. jalankan sebagai PID 1 di namespace baru
+sudo timeout -k 5 8 unshare --pid --fork --kill-child=SIGKILL --mount --propagation private \
+    sh -c 'mount -t proc proc /tmp/myrootfs/proc &amp;&amp; exec chroot /tmp/myrootfs /ninit'
+</code></pre>
+<p>Log lengkap juga tersimpan di <code>/tmp/myrootfs/var/log/ninit.log</code> (di dalam chroot).</p>
+<p>Menjalankan langsung di VM sebagai init sungguhan (uji akhir):</p>
+<pre><code class="language-bash">install -m0755 ninit /sbin/init      # pastikan /etc/init.conf sudah ada
+</code></pre>
+<p>Cara yang sudah otomatis ada di repo: <code>make rootfs &amp;&amp; make qemu</code> -- rootfs
+minimal (BusyBox statis) + initramfs di-boot QEMU dengan konsol serial; lihat
+<a href="distro-builder.html">distro-builder.md</a>.</p>
+<h2 id="ci-githubworkflowsciyml">CI (<code>.github/workflows/ci.yml</code>)</h2>
+<p>Workflow berjalan di runner <code>ubuntu-latest</code> dengan seluruh action ter-pin SHA pada lima job:
+- <code>security-scan</code>: pemindaian riwayat komit untuk mencegah kebocoran secret atau kredensial via Gitleaks (<code>gitleaks-action</code>).
+- <code>build-and-smoke-test</code>: install <code>build-essential</code>, <code>busybox-static</code>, <code>python3</code>, <code>shellcheck</code>, <code>openssl</code> → <code>make</code> (flag hardening bersama dari <code>scripts/ninit-cflags.sh</code>) → cek biner statis lewat <code>readelf</code> (tidak boleh ada <code>INTERP</code>) → <code>make lint</code> (pola/format + <code>lint-shell</code> pada 13 skrip produksi) → <code>make ninit-test</code> → menjalankan seluruh <strong>13</strong> suite <code>make test</code> (8 root lewat <code>sudo -E BIN=./ninit-test</code> plus <code>sudo -E sh ./scripts/test-accounts.sh</code> untuk pemeriksaan kepemilikan root, dan 4 suite tanpa root lainnya) serta memeriksa tidak ada kebocoran cgroup <code>/sys/fs/cgroup/ninit*</code> → fuzz harness.
+- <code>rootfs-distro</code>: membangun <code>rootfs</code>, menjalankan boot QEMU (<code>sudo SECS=20 sh ./scripts/run-qemu.sh</code>, dengan kernel Alpine terverifikasi SHA-256), <code>test-integration.sh</code>, serta regresi kernel-panic dengan <code>BIN=./ninit-test</code>.
+- <code>boot-lifecycle</code>: membangun image disk dan menjalankan ke-10 skenario QEMU (<code>make test-lifecycle</code>, gagal eksplisit bila <code>CI=true</code> dan prasyarat tidak terpenuhi).
+- <code>clawrza-packages</code>: membangun tiga resep paket self-hosting dan memasangnya dengan <code>spm</code> ke root sementara sambil memverifikasi checksum payload.</p>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<table>
+<thead>
+<tr>
+<th>Gejala</th>
+<th>Penyebab &amp; solusi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>unshare: cannot change ... filesystem propagation: Invalid argument</code></td>
+<td>Kernel menolak perubahan propagation; pakai varian <code>--mount --propagation private</code> seperti di atas.</td>
+</tr>
+<tr>
+<td>Proses uji perlu <code>SIGKILL</code> (exit 137)</td>
+<td><code>shutdown_all()</code> menunggu jendela grace 5 detik; beri <code>timeout -k</code> lebih panjang dari 5 detik, atau kirim <code>SIGUSR1</code>/<code>SIGUSR2</code> untuk jalur force.</td>
+</tr>
+<tr>
+<td>Exit code 124 dari <code>timeout</code></td>
+<td>Normal: proses berhenti sendiri setelah <code>SIGTERM</code>.</td>
+</tr>
+<tr>
+<td><code>ninit must be run as PID 1</code></td>
+<td>Dipanggil bukan sebagai PID 1; gunakan <code>unshare --pid --fork</code> (di dalam container juga perlu namespace PID baru).</td>
+</tr>
+<tr>
+<td><code>cgroup: mkdir ... failed: Permission denied</code></td>
+<td>Tidak berjalan sebagai root, atau <code>/sys/fs/cgroup</code> sudah dikelola sistem lain. Kegagalan ini hanya di-log; init tetap jalan.</td>
+</tr>
+<tr>
+<td>Layanan tidak dapat dijalankan, <code>execl</code> gagal</td>
+<td><code>/bin/sh</code> tidak ada di rootfs; pasang busybox statis sebagai <code>/bin/sh</code>.</td>
+</tr>
+<tr>
+<td>Log layanan tidak muncul</td>
+<td><code>/run</code> harus ter-mount <code>tmpfs</code> (otomatis oleh <code>setup_pseudo_fs()</code>) dan layanan menulis ke stdout/stderr.</td>
+</tr>
+<tr>
+<td>Layanan <code>exit status=0x9</code> (dibunuh paksa)</td>
+<td><code>SIGTERM</code> tidak sampai ke layanan: mask sinyal warisan PID 1 tidak dibersihkan, atau layanan memang mengabaikan <code>SIGTERM</code>. Verifikasi dengan <code>sudo sh ./scripts/test-sigterm.sh</code>.</td>
+</tr>
+<tr>
+<td><code>collect2: cannot find -lc</code> saat build</td>
+<td>Libc statis tidak terpasang; gunakan <code>gcc-multilib</code>/<code>libc6-dev-static</code> sesuai distro. ninit membutuhkan libc yang mendukung fortify, jadi <code>musl-gcc</code> ditolak oleh probe hardening.</td>
+</tr>
+<tr>
+<td>Pesan fstab hanya di console, bukan di file log</td>
+<td>Urutan yang disengaja: <code>mount_fstab()</code> berjalan sebelum <code>/var/log/ninit.log</code> dibuka.</td>
+</tr>
+<tr>
+<td><code>FATAL: Dependency '&lt;x&gt;' for '&lt;y&gt;' not found</code></td>
+<td><code>:requires=</code> menunjuk layanan yang tidak ada di <code>/etc/init.conf</code> (termasuk bila barisnya terpotong karena melewati batas 64 layanan). Init masuk rescue shell; perbaiki konfigurasi lalu boot ulang.</td>
+</tr>
+<tr>
+<td><code>FATAL: CYCLE DETECTED at &lt;x&gt; -&gt; &lt;y&gt;</code></td>
+<td>Dependensi melingkar; pecahkan salah satu <code>:requires=</code> agar tidak ada siklus.</td>
+</tr>
+<tr>
+<td><code>FATAL: Stack overflow in topological sort!</code></td>
+<td>Jaring pengaman <code>sort_services()</code>; bila muncul pada konfigurasi &lt; 64 layanan, laporkan sebagai bug.</td>
+</tr>
+</tbody>
+</table>
+</main>
+</div>
+<footer>Generated from <a href="https://github.com/Iky969/sane-linux">Iky969/sane-linux</a> doc/ - MIT License.</footer>
+</body>
+</html>
