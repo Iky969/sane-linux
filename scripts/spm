@@ -165,8 +165,7 @@ VALIDATE_SOURCE_TMP=""
 LOCK_FD=9
 LOCK_HELD=false
 LOCK_MODE=""
-LOCK_HOLDER_PID=""
-LOCK_STATUS_FILE=""
+LOCK_OWNER_PID=""
 CURRENT_STAGING_DIR=""
 CURRENT_PKG_NAME=""
 IN_TRANSACTION=false
@@ -1201,97 +1200,28 @@ trap on_signal INT TERM
 
 JOURNAL_TMP_DIR=""
 
-# --- Lock holder process ------------------------------------------------
-# The flock lock lives in a dedicated background child of spm. The main spm
-# shell never opens the lock fd, so ordinary child processes (and any
-# daemonized grandchild) do not inherit it and cannot accidentally keep the
-# lock alive. The holder releases the lock when released by release_lock() or
-# as soon as its parent spm process disappears (including SIGKILL/power loss).
-lock_parent_process_alive() {
-    local pid="$1" stat_line="" state=""
-    kill -0 "$pid" 2>/dev/null || return 1
-    if [ -r "/proc/$pid/stat" ]; then
-        IFS= read -r stat_line < "/proc/$pid/stat" 2>/dev/null || return 1
-        stat_line="${stat_line##*) }"
-        state="${stat_line%% *}"
-        [ "$state" = "Z" ] && return 1
-    fi
-    return 0
-}
-
-lock_pause() {
-    # Run the pause in a subshell that closes the lock fd before exec, so the
-    # sleep process never inherits the lock while the holder keeps it open.
-    (
-        if command -v sleep >/dev/null 2>&1; then
-            sleep 0.02 9>&- 2>/dev/null || :
-        elif [ -x /bin/sleep ]; then
-            /bin/sleep 0.02 9>&- 2>/dev/null || :
-        elif [ -x /usr/bin/sleep ]; then
-            /usr/bin/sleep 0.02 9>&- 2>/dev/null || :
-        fi
-    ) 2>/dev/null || :
-}
-
-lock_holder_main() {
-    local mode="$1" lockfile="$2" parent_pid="$3" status_file="$4"
-    local rc=0 tries=0
-    # Ignore group signals (Ctrl-C/SIGTERM) so the holder cannot drop the lock
-    # while the parent is still running its cleanup or rollback. Normal release
-    # sends SIGKILL; parent death is detected via /proc below.
-    trap - 0 2>/dev/null || true
-    trap '' INT TERM
-    if [ "$mode" = shared ]; then
-        exec 9<"$lockfile" || { printf 'OPEN_FAILED\n' > "$status_file"; exit 1; }
-    else
-        exec 9>>"$lockfile" || { printf 'OPEN_FAILED\n' > "$status_file"; exit 1; }
-    fi
-    while :; do
-        rc=0
-        if [ "$mode" = shared ]; then
-            flock -n -s 9 2>/dev/null || rc=$?
-        else
-            flock -n -x 9 2>/dev/null || rc=$?
-        fi
-        [ "$rc" -eq 0 ] && break
-        # rc 1 is lock contention. Retry briefly so a holder from a process
-        # that just died has time to release, then fail closed.
-        if [ "$rc" -eq 1 ] && [ "$tries" -lt 4 ]; then
-            tries=$((tries + 1))
-            lock_pause
-            continue
-        fi
-        break
-    done
-    if [ "$rc" -eq 0 ]; then
-        printf 'OK\n' > "$status_file" || exit 1
-    elif [ "$rc" -eq 1 ]; then
-        printf 'CONTENDED\n' > "$status_file"
-        exit 1
-    else
-        printf 'FLOCK_FAILED rc=%s\n' "$rc" > "$status_file"
-        exit 1
-    fi
-    while lock_parent_process_alive "$parent_pid"; do
-        lock_pause
-    done
-    exec 9>&- 2>/dev/null || true
-    rm -f "$status_file" 2>/dev/null || true
-    exit 0
-}
-
-# Verify the lock file path still resolves to the inode held by the lock
-# holder. An administrator replacing or unlinking the lock file mid-transaction
-# must abort before the commit sentinel instead of continuing under the illusion
-# of being locked.
+# --- Persistent target lock --------------------------------------------
+# The lock is held directly by the main spm shell on fd 9. The fd is
+# intentionally inherited by synchronous child processes: if spm dies while a
+# mutation child is still running (for example a slow rm during remove), the
+# child keeps the flock alive until it exits, so a new spm cannot acquire the
+# lock and recover/overwrite live paths underneath an in-flight mutation.
+# release_lock() performs an explicit flock(LOCK_UN), which releases the lock
+# for the whole open file description even if a descendant still holds a copy
+# of the fd. spm never daemonizes a child; any future background/daemon child
+# must explicitly close fd 9 before detaching.
+#
+# Verify the lock file path still resolves to the inode held on fd 9. An
+# administrator replacing or unlinking the lock file mid-transaction must
+# abort before the commit sentinel instead of continuing under the illusion of
+# being locked.
 lock_inode_matches() {
-    local holder_id="" path_id=""
+    local owner_id="" path_id=""
     [ "$LOCK_HELD" = true ] || return 1
-    [ -n "${LOCK_HOLDER_PID:-}" ] || return 1
-    kill -0 "$LOCK_HOLDER_PID" 2>/dev/null || return 1
-    holder_id="$(stat -L -c '%d:%i' "/proc/$LOCK_HOLDER_PID/fd/$LOCK_FD" 2>/dev/null || true)"
+    [ -n "${LOCK_OWNER_PID:-}" ] || return 1
+    owner_id="$(stat -L -c '%d:%i' "/proc/$LOCK_OWNER_PID/fd/$LOCK_FD" 2>/dev/null || true)"
     path_id="$(stat -L -c '%d:%i' "$LOCK_FILE" 2>/dev/null || true)"
-    [ -n "$holder_id" ] && [ -n "$path_id" ] && [ "$holder_id" = "$path_id" ]
+    [ -n "$owner_id" ] && [ -n "$path_id" ] && [ "$owner_id" = "$path_id" ]
 }
 
 abort_if_lock_lost() {
@@ -1335,7 +1265,7 @@ prepare_lock_file() {
 }
 
 lock_acquire() {
-    local mode="$1" desc="$2" status_val="" tries=0 stat_line=""
+    local mode="$1" desc="$2" rc=0 stat_line=""
     if [ "$LOCK_HELD" = true ]; then
         if [ "$mode" = exclusive ] && [ "$LOCK_MODE" = shared ]; then
             die "Cannot upgrade a shared lock to an exclusive lock on $LOCK_FILE; acquire exclusive from the start"
@@ -1348,70 +1278,28 @@ lock_acquire() {
         die "stat(1) is required to verify the lock inode: $LOCK_FILE"
     prepare_lock_file
 
-    LOCK_STATUS_FILE="$(mktemp "${TMPDIR:-/tmp}/spm-lock-status.XXXXXX")" || \
-        die "Cannot create lock status file for $LOCK_FILE"
-    : > "$LOCK_STATUS_FILE" 2>/dev/null || {
-        rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
-        LOCK_STATUS_FILE=""
-        die "Cannot initialize lock status file for $LOCK_FILE"
-    }
-
     # Resolve this shell's PID even when called from a subshell.
-    LOCK_PARENT_PID="$$"
+    LOCK_OWNER_PID="$$"
     if [ -r /proc/self/stat ]; then
         if IFS= read -r stat_line < /proc/self/stat 2>/dev/null; then
-            LOCK_PARENT_PID="${stat_line%% *}"
+            LOCK_OWNER_PID="${stat_line%% *}"
         fi
     fi
 
-    lock_holder_main "$mode" "$LOCK_FILE" "$LOCK_PARENT_PID" "$LOCK_STATUS_FILE" \
-        </dev/null >/dev/null 2>&1 &
-    LOCK_HOLDER_PID=$!
-
-    while [ ! -s "$LOCK_STATUS_FILE" ]; do
-        if ! kill -0 "$LOCK_HOLDER_PID" 2>/dev/null; then
-            break
-        fi
-        tries=$((tries + 1))
-        if [ "$tries" -gt 100000 ]; then
-            break
-        fi
-        lock_pause
-    done
-    status_val="$(cat "$LOCK_STATUS_FILE" 2>/dev/null | tr -d '\r\n' || true)"
-    case "$status_val" in
-        OK)
-            ;;
-        CONTENDED)
-            wait "$LOCK_HOLDER_PID" 2>/dev/null || true
-            LOCK_HOLDER_PID=""
-            rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
-            LOCK_STATUS_FILE=""
+    # Append/open without truncating or replacing the persistent lock file.
+    exec 9>>"$LOCK_FILE"
+    if [ "$mode" = shared ]; then
+        flock -n -s "$LOCK_FD" 2>/dev/null || rc=$?
+    else
+        flock -n -x "$LOCK_FD" 2>/dev/null || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+        { exec 9>&-; } 2>/dev/null || true
+        if [ "$rc" -eq 1 ]; then
             die "Cannot acquire $desc lock on $LOCK_FILE: another spm process holds it"
-            ;;
-        FLOCK_FAILED*)
-            wait "$LOCK_HOLDER_PID" 2>/dev/null || true
-            LOCK_HOLDER_PID=""
-            rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
-            LOCK_STATUS_FILE=""
-            die "Cannot acquire $desc lock on $LOCK_FILE: flock failed ($status_val); refusing to continue without a lock"
-            ;;
-        OPEN_FAILED)
-            wait "$LOCK_HOLDER_PID" 2>/dev/null || true
-            LOCK_HOLDER_PID=""
-            rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
-            LOCK_STATUS_FILE=""
-            die "Cannot open lock file $LOCK_FILE for $desc lock"
-            ;;
-        *)
-            kill -KILL "$LOCK_HOLDER_PID" 2>/dev/null || true
-            wait "$LOCK_HOLDER_PID" 2>/dev/null || true
-            LOCK_HOLDER_PID=""
-            rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
-            LOCK_STATUS_FILE=""
-            die "Timed out or failed acquiring $desc lock on $LOCK_FILE"
-            ;;
-    esac
+        fi
+        die "Cannot acquire $desc lock on $LOCK_FILE: flock failed (rc=$rc); refusing to continue without a lock"
+    fi
 
     LOCK_HELD=true
     LOCK_MODE="$mode"
@@ -1437,15 +1325,12 @@ acquire_shared_lock() {
 }
 
 release_lock() {
-    if [ -n "${LOCK_HOLDER_PID:-}" ]; then
-        kill -KILL "$LOCK_HOLDER_PID" 2>/dev/null || true
-        wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+    if [ "$LOCK_HELD" = true ]; then
+        # Explicit unlock releases the lock for the whole open file
+        # description, including any inherited fd in a lingering child.
+        flock -u "$LOCK_FD" 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
     fi
-    LOCK_HOLDER_PID=""
-    if [ -n "${LOCK_STATUS_FILE:-}" ]; then
-        rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
-    fi
-    LOCK_STATUS_FILE=""
     LOCK_HELD=false
     LOCK_MODE=""
     return 0

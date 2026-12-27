@@ -113,17 +113,17 @@ followed by `die` are harmless no-ops in the trap.
   instead of queueing indefinitely. The error names the lock path and states
   that another `spm` process holds the lock:
   `ERROR: Cannot acquire exclusive lock on <path>: another spm process holds it`.
-  There is no PID-file authority and no unbounded queueing; only a short
-  bounded retry lets a just-killed holder release before the contender fails.
+  There is no PID-file authority, no polling loop, and no unbounded queueing.
 - **File identity:** the lock file is opened without truncating or replacing it.
-  `release_lock` only stops the lock holder / closes the fd; it never unlinks
-  or renames the lock file. The inode stays stable across commands.
+  `release_lock` explicitly unlocks with `flock -u` and closes the fd; it never
+  unlinks or renames the lock file. The inode stays stable across commands.
 - **Crash and power loss:** the lock lives in the kernel for an open file
-  description. `SIGKILL`, a crash, or power loss closes the fd and releases
-  `flock`; no stale lock or manual cleanup is needed. The persistent file
-  remains for the next process. The next exclusive holder runs journal
-  recovery after acquiring the lock, so interrupted transactions are
-  reconciled before new work starts.
+  description. `SIGKILL`, a crash, or power loss closes all descriptors and
+  releases `flock`; no stale lock or manual cleanup is needed. If a synchronous
+  mutation child is still running when the parent is killed, it keeps the lock
+  until it exits (see §3.4). The persistent file remains for the next process.
+  The next exclusive process runs journal recovery after acquiring the lock,
+  so interrupted transactions are reconciled before new work starts.
 
 ### 3.3 Target root, aliases and bootstrap
 
@@ -145,12 +145,15 @@ followed by `die` are harmless no-ops in the trap.
 
 ### 3.4 Lock ownership, inheritance and commit check
 
-- The lock is held in a dedicated child process (`lock_holder_main`) that opens
-  fd 9 and takes the `flock`. The main `spm` shell does **not** open the lock
-  fd, so ordinary transaction children do not inherit it and a daemonized
-  grandchild cannot silently keep the lock alive. The holder watches its
-  parent's `/proc/<pid>/stat` state and exits (releasing the lock) if the
-  parent disappears, including on `SIGKILL`.
+- The lock is held directly by the main `spm` shell on fd 9. The descriptor is
+  **intentionally inherited by synchronous child processes**: if `spm` is
+  `SIGKILL`ed while a mutation child (`rm`, `mv`, `spm-fsync`, …) is still
+  running, that child keeps the `flock` open until it exits, so a new `spm`
+  cannot acquire the lock and recover or overwrite live paths underneath an
+  in-flight mutation. Because `release_lock` calls `flock -u` on the shared
+  open file description, normal completion unlocks even if a descendant still
+  holds a copy of the fd. `spm` never daemonizes a child; any future
+  background/daemon child must explicitly close fd 9 before detaching.
 - `LOCK_HELD` and `LOCK_MODE` (`exclusive`/`shared`) are explicit globals.
   Acquiring the exclusive lock again in the same process is a reentrant no-op
   (so recursive dependency installs cannot deadlock). A shared lock is never
@@ -158,18 +161,17 @@ followed by `die` are harmless no-ops in the trap.
   command that may mutate must take exclusive from the start (or release,
   reacquire and revalidate all state).
 - Before publishing `.committed` (install and remove commit sentinels), `spm`
-  verifies that `$LOCK_FILE` still resolves to the exact device/inode held by
-  the lock holder (`stat -L` on the holder's `/proc/<pid>/fd/9`). If an
-  administrator replaces or unlinks the lock file mid-transaction, the
-  transaction aborts with an error before the sentinel; the live journal is
-  preserved for `spm recover`. Recovery performs the same check before
-  retiring a journal.
+  verifies that `$LOCK_FILE` still resolves to the exact device/inode held on
+  fd 9 (`stat -L` on `/proc/<pid>/fd/9`). If an administrator replaces or
+  unlinks the lock file mid-transaction, the transaction aborts with an error
+  before the sentinel; the live journal is preserved for `spm recover`.
+  Recovery performs the same check before retiring a journal.
 - Replacing the `spm` script, BusyBox, or the `flock` executable while a lock is
-  held does not create a second lock domain: the old holder keeps its open file
-  description on the persistent lock file and a new process opening that same
-  path is excluded. Package payloads cannot touch `var/lib/spm/`, and the lock
-  file is not owned by any package, so self-upgrade and forced self-removal
-  preserve it.
+  held does not create a second lock domain: the old process keeps its open
+  file description on the persistent lock file and a new process opening that
+  same path is excluded. Package payloads cannot touch `var/lib/spm/`, and the
+  lock file is not owned by any package, so self-upgrade and forced
+  self-removal preserve it.
 - A multi-package upgrade must hold one exclusive lock across all packages; it
   must not release between packages. (`spm` has no upgrade command yet; any
   future one must preserve this contract.)
@@ -188,10 +190,11 @@ no package/DB output. This prevents readers from observing a half-switched DB.
   fails closed rather than running unlocked. Network filesystems must provide
   coherent `flock` semantics to count as supported.
 - The base/live/rescue BusyBox configuration keeps `CONFIG_FLOCK=y`;
-  `scripts/build-rootfs.sh` forces it when compiling BusyBox and links
-  `bin/flock`, and `packages/busybox/build.sh` includes `flock` in its applet
-  list. If the applet is nevertheless missing at runtime, `spm` fails closed
-  with a clear error.
+  `scripts/build-rootfs.sh` forces and verifies it when compiling BusyBox,
+  requires the `flock` applet for prebuilt BusyBox inputs too, and links
+  `bin/flock`. `packages/busybox/build.sh` includes `flock` in its applet list.
+  If the applet is nevertheless missing at runtime, `spm` fails closed with a
+  clear error.
 - Never manually delete or replace `spm.lock` while `spm` may be running. The
   lock is tied to the inode, not the pathname: removing/recreating the file
   makes old and new holders lock different inodes and defeats mutual

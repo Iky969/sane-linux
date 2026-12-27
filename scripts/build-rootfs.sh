@@ -216,6 +216,12 @@ use_prebuilt_busybox() {
 	[ -x "$BUSYBOX_PREBUILT" ] || die "fallback busybox '$BUSYBOX_PREBUILT' not found"
 	is_static "$BUSYBOX_PREBUILT" \
 		|| die "fallback busybox '$BUSYBOX_PREBUILT' is not static (install the busybox-static package)"
+	# spm requires the flock applet for every locking command. The source build
+	# forces and verifies CONFIG_FLOCK; the prebuilt path must prove it too
+	# instead of silently leaving /bin/flock out of the rootfs.
+	if ! "$BUSYBOX_PREBUILT" --list 2>/dev/null | grep -qx flock; then
+		die "prebuilt BusyBox '$BUSYBOX_PREBUILT' lacks the flock applet required by spm"
+	fi
 	# A previous run's `make install` tree is not part of the fallback busybox.
 	# Without this, install_busybox() would silently install the stale source build
 	# in $BUILD_DIR even though this run uses BUSYBOX_PREBUILT.
@@ -251,6 +257,8 @@ install_busybox() {
 	fi
 	[ -x "$ROOTFS/bin/busybox" ] || die "/bin/busybox is not installed in the rootfs"
 	APPLET_LIST=$("$ROOTFS/bin/busybox" --list 2>/dev/null || true)
+	printf '%s\n' "$APPLET_LIST" | grep -qx flock \
+		|| die "BusyBox '$BUSYBOX_BIN' lacks the flock applet required by spm"
 
 	# Standard symlinks that must exist; skip applets that were not compiled.
 	for a in sh ash awk cat chmod chown cp cttyhack cut date dd df dirname dmesg \

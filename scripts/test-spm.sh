@@ -78,6 +78,21 @@ test_fail() {
     printf '[FAIL] %s: %s\n' "$name" "$reason" >&2
 }
 
+# Bounded FIFO helpers for deterministic synchronization: both opening the
+# FIFO and the read/write themselves are inside timeout(1), so a died partner
+# can never hang the suite.
+fifo_read_bounded() {
+    local fifo="$1" limit="${2:-5}" rc=0
+    timeout "$limit" sh -c 'IFS= read -r _ < "$1"' sh "$fifo" || rc=$?
+    return "$rc"
+}
+
+fifo_write_bounded() {
+    local fifo="$1" msg="${2:-go}" limit="${3:-5}" rc=0
+    timeout "$limit" sh -c 'printf "%s\n" "$2" > "$1"' sh "$fifo" "$msg" || rc=$?
+    return "$rc"
+}
+
 # -----------------------------------------------------------------------------
 # Python Package Generation Helper
 # -----------------------------------------------------------------------------
@@ -7129,7 +7144,13 @@ test_lock_sigkill_recovery() {
         read -r _ < "$tdir/release"
     ) &
     local holder=$!
-    read -r _ < "$tdir/ready"
+    if ! fifo_read_bounded "$tdir/ready"; then
+        kill -9 "$holder" 2>/dev/null || true
+        wait "$holder" 2>/dev/null || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L3" "timed out waiting for external flock holder readiness"
+        return
+    fi
     kill -9 "$holder" 2>/dev/null || true
     wait "$holder" 2>/dev/null || true
     rm -f "$tdir/ready" "$tdir/release"
@@ -7167,9 +7188,22 @@ SH
     SPM_FSYNC_HELPER="$tdir/block-helper.sh" \
         timeout 10 "$SPM_BIN" init --root "$root" >"$tdir/one.out" 2>&1 &
     local pid1=$!
-    read -r _ < "$tdir/ready"
+    if ! fifo_read_bounded "$tdir/ready"; then
+        kill -9 "$pid1" 2>/dev/null || true
+        wait "$pid1" 2>/dev/null || true
+        fifo_write_bounded "$tdir/release" go 1 || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L4" "timed out waiting for the first init to hold the lock"
+        return
+    fi
     timeout 5 "$SPM_BIN" init --root "$root" >"$tdir/two.out" 2>&1 || rc2=$?
-    printf 'go\n' > "$tdir/release"
+    if ! fifo_write_bounded "$tdir/release" go; then
+        kill -9 "$pid1" 2>/dev/null || true
+        wait "$pid1" 2>/dev/null || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L4" "timed out releasing the first init"
+        return
+    fi
     wait "$pid1" || rc1=$?
     rm -f "$tdir/ready" "$tdir/release"
 
@@ -7500,7 +7534,14 @@ SH
         timeout 10 "$bindir/spm" install "$tdir/a.spm.tar.xz" --root "$root" \
         >"$tdir/first.out" 2>&1 &
     local pid1=$!
-    read -r _ < "$tdir/ready"
+    if ! fifo_read_bounded "$tdir/ready"; then
+        kill -9 "$pid1" 2>/dev/null || true
+        wait "$pid1" 2>/dev/null || true
+        fifo_write_bounded "$tdir/release" go 1 || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L8" "timed out waiting for the first install to hold the lock"
+        return
+    fi
 
     # Replace both the running spm script and the flock executable in PATH
     # while the first transaction holds the lock.
@@ -7520,7 +7561,7 @@ SH
         >"$tdir/second.out" 2>&1 || rc2=$?
     if [ "$rc2" -eq 0 ] || [ "$rc2" -eq 124 ]; then
         test_fail "L8" "second writer was not blocked after binary replacement (rc=$rc2 out=$(cat "$tdir/second.out"))"
-        printf 'go\n' > "$tdir/release"
+        fifo_write_bounded "$tdir/release" go 1 || true
         wait "$pid1" 2>/dev/null || true
         rm -f "$tdir/ready" "$tdir/release"
         return
@@ -7528,7 +7569,7 @@ SH
     if ! grep -qF "$lockfile" "$tdir/second.out" ||
        ! grep -qi "another spm process holds it" "$tdir/second.out"; then
         test_fail "L8" "second writer diagnostic missing lock path/holder: $(cat "$tdir/second.out")"
-        printf 'go\n' > "$tdir/release"
+        fifo_write_bounded "$tdir/release" go 1 || true
         wait "$pid1" 2>/dev/null || true
         rm -f "$tdir/ready" "$tdir/release"
         return
@@ -7536,13 +7577,13 @@ SH
     if [ -e "$root/usr/bin/lock-self-b" ] ||
        [ -d "$root/var/lib/spm/installed/lock-self-b" ]; then
         test_fail "L8" "second writer mutated state while first held the lock"
-        printf 'go\n' > "$tdir/release"
+        fifo_write_bounded "$tdir/release" go 1 || true
         wait "$pid1" 2>/dev/null || true
         rm -f "$tdir/ready" "$tdir/release"
         return
     fi
 
-    printf 'go\n' > "$tdir/release"
+    fifo_write_bounded "$tdir/release" go || { kill -9 "$pid1" 2>/dev/null || true; wait "$pid1" 2>/dev/null || true; rm -f "$tdir/ready" "$tdir/release"; test_fail "L8" "timed out releasing the first install"; return; }
     wait "$pid1" || rc1=$?
     rm -f "$tdir/ready" "$tdir/release"
     if [ "$rc1" -ne 0 ] ||
@@ -7555,10 +7596,11 @@ SH
 }
 
 # -----------------------------------------------------------------------------
-# L9: the lock fd is not inherited by children; a daemonized child cannot hold
-# the lock after spm exits
+# L9: the lock fd is inherited by synchronous children (documented decision):
+# a lingering child does not pin the lock after normal release, while an
+# in-flight mutation child keeps the lock alive if the parent is SIGKILLed.
 # -----------------------------------------------------------------------------
-test_lock_fd_not_inherited() {
+test_lock_fd_inheritance() {
     local tdir="$TEST_TMP/lock_fd_inherit"
     local root="$tdir/root"
     local bindir="$tdir/bin"
@@ -7584,7 +7626,6 @@ exec "$REAL_AWK" "$@"
 SH
     chmod +x "$bindir/awk"
 
-    # Start with no fd 9 in this process.
     { exec 9>&-; } 2>/dev/null || true
     if ! PATH="$bindir:$PATH" \
         LOCK_INHERIT_FLAG="$tdir/inherit.flag" \
@@ -7593,32 +7634,105 @@ SH
         REAL_AWK="$real_awk" \
         timeout 10 "$SPM_BIN" install "$tdir/p.spm.tar.xz" --root "$root" \
         >"$tdir/install.out" 2>&1; then
-        test_fail "L9" "install with instrumented awk failed (this test needs /bin/sleep): $(cat "$tdir/install.out")"
+        test_fail "L9" "install with instrumented awk failed: $(cat "$tdir/install.out")"
         return
     fi
     if [ ! -f "$tdir/inherit.flag" ] || [ ! -f "$tdir/sleep.pid" ]; then
         test_fail "L9" "instrumented awk was not invoked"
         return
     fi
+    if [ ! -f "$tdir/inherit.log" ] ||
+       ! grep -qx "fd9-inherited" "$tdir/inherit.log"; then
+        test_fail "L9" "transaction child did not inherit lock fd 9 as documented"
+        return
+    fi
     local sleep_pid
     sleep_pid="$(cat "$tdir/sleep.pid" 2>/dev/null || true)"
-    if [ -f "$tdir/inherit.log" ]; then
-        test_fail "L9" "transaction child inherited lock fd 9"
-        [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true
+    if [ -z "$sleep_pid" ] || ! kill -0 "$sleep_pid" 2>/dev/null; then
+        test_fail "L9" "lingering child exited before the release check"
         return
     fi
-    if ! kill -0 "$sleep_pid" 2>/dev/null; then
-        test_fail "L9" "daemonized sleep child exited before the follow-up lock test"
-        return
-    fi
+    # Normal release explicitly unlocks the open file description, so a
+    # lingering child does not keep the lock after spm finishes.
     local rc_after=0
     timeout 5 "$SPM_BIN" list --root "$root" >/dev/null 2>&1 || rc_after=$?
     kill "$sleep_pid" 2>/dev/null || true
     if [ "$rc_after" -ne 0 ] || [ "$rc_after" -eq 124 ]; then
-        test_fail "L9" "daemonized child kept the lock alive (rc=$rc_after)"
+        test_fail "L9" "lingering child pinned the lock after normal release (rc=$rc_after)"
         return
     fi
-    test_pass "L9: lock fd is not inherited by children and a daemonized child cannot hold the lock"
+
+    # Parent SIGKILL while an in-flight helper child holds the inherited fd:
+    # the lock must stay held until that child exits.
+    local root2="$tdir/root2"
+    mkdir -p "$root2"
+    "$SPM_BIN" init --root "$root2" >/dev/null 2>&1 \
+        || { test_fail "L9" "root2 init failed"; return; }
+    python_pkg_helper create_valid "$tdir/p2.spm.tar.xz" "lock-fd2" "1.0.0" "false" \
+        "lock fd 2" "usr/bin/lock-fd2:payload2"
+    cat > "$tdir/slow-helper.sh" <<'SH'
+#!/bin/sh
+if [ ! -f "$LOCK_SLOW_FLAG" ]; then
+    : > "$LOCK_SLOW_FLAG"
+    printf 'ready\n' > "$LOCK_SLOW_READY"
+    read -r _ < "$LOCK_SLOW_RELEASE"
+fi
+"$LOCK_SLOW_REAL" "$@"
+rc=$?
+: > "$LOCK_SLOW_DONE"
+exit $rc
+SH
+    chmod +x "$tdir/slow-helper.sh"
+    mkfifo "$tdir/ready" "$tdir/release"
+    SPM_FSYNC_HELPER="$tdir/slow-helper.sh" \
+    LOCK_SLOW_FLAG="$tdir/slow.flag" \
+    LOCK_SLOW_READY="$tdir/ready" \
+    LOCK_SLOW_RELEASE="$tdir/release" \
+    LOCK_SLOW_REAL="$SPM_FSYNC_BIN" \
+    LOCK_SLOW_DONE="$tdir/slow.done" \
+        "$SPM_BIN" install "$tdir/p2.spm.tar.xz" --root "$root2" \
+        >"$tdir/slow.out" 2>&1 &
+    local spm_pid=$!
+    if ! fifo_read_bounded "$tdir/ready"; then
+        kill -9 "$spm_pid" 2>/dev/null || true
+        wait "$spm_pid" 2>/dev/null || true
+        fifo_write_bounded "$tdir/release" go 1 || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L9" "timed out waiting for the in-flight helper child"
+        return
+    fi
+    kill -9 "$spm_pid" 2>/dev/null || true
+    wait "$spm_pid" 2>/dev/null || true
+
+    local rc_held=0
+    timeout 5 "$SPM_BIN" list --root "$root2" >"$tdir/held.out" 2>"$tdir/held.err" || rc_held=$?
+    if [ "$rc_held" -eq 0 ] || [ "$rc_held" -eq 124 ] ||
+       ! grep -qF "$root2/var/lib/spm/spm.lock" "$tdir/held.err" ||
+       ! grep -qi "another spm process holds it" "$tdir/held.err"; then
+        fifo_write_bounded "$tdir/release" go 1 || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L9" "in-flight child stopped protecting the lock after parent SIGKILL (rc=$rc_held err=$(cat "$tdir/held.err"))"
+        return
+    fi
+
+    if ! fifo_write_bounded "$tdir/release" go; then
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L9" "timed out releasing the in-flight helper child"
+        return
+    fi
+    if ! timeout 5 sh -c 'while [ ! -e "$1" ]; do sleep 0.02; done' sh "$tdir/slow.done"; then
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L9" "in-flight helper child did not finish after release"
+        return
+    fi
+    rm -f "$tdir/ready" "$tdir/release"
+    local rc_done=0
+    timeout 5 "$SPM_BIN" list --root "$root2" >/dev/null 2>&1 || rc_done=$?
+    if [ "$rc_done" -ne 0 ] || [ "$rc_done" -eq 124 ]; then
+        test_fail "L9" "lock was not released after the in-flight child exited (rc=$rc_done)"
+        return
+    fi
+    test_pass "L9: lock fd inheritance keeps in-flight children protected after parent SIGKILL while normal release unlocks"
 }
 
 # -----------------------------------------------------------------------------
@@ -7858,7 +7972,7 @@ main() {
     test_lock_inode_stable
     test_lock_replaced_mid_transaction
     test_lock_binary_replacement
-    test_lock_fd_not_inherited
+    test_lock_fd_inheritance
     test_lock_reader_pending_journal
     test_lock_reentrant_same_process
     test_lock_busybox_flock_audit

@@ -185,8 +185,39 @@ fi
 # only when the build host lacks /bin/busybox. On hosts with busybox-static
 # (e.g. CI) the absolute links resolve and this is a happy-path build check.
 # The deterministic, host-independent regression for the bug is Part A/A2.
-BB="$REPO_ROOT/packages/busybox/x/bin/busybox"
-[ -x "$BB" ] || BB=$(command -v busybox || true)
+#
+# spm requires the BusyBox flock applet. Prefer a source-built busybox (the
+# CI rootfs job builds one first), then the package-local prebuilt, then any
+# host busybox. If none provides flock, verify build-rootfs rejects the
+# prebuilt path with a clear error instead of silently omitting /bin/flock.
+BB=""
+BB_NOFLOCK=""
+for bb_candidate in \
+	"$REPO_ROOT/distro/rootfs/bin/busybox" \
+	"$REPO_ROOT/packages/busybox/x/bin/busybox" \
+	"$(command -v busybox || true)"; do
+	[ -n "$bb_candidate" ] && [ -x "$bb_candidate" ] || continue
+	if "$bb_candidate" --list 2>/dev/null | grep -qx flock; then
+		BB="$bb_candidate"
+		break
+	fi
+	[ -n "$BB_NOFLOCK" ] || BB_NOFLOCK="$bb_candidate"
+done
+if [ -z "$BB" ] && [ -n "$BB_NOFLOCK" ]; then
+	: > "$T/noflock-ninit"
+	chmod 0755 "$T/noflock-ninit"
+	if DISTRO_DIR="$T/distro-noflock" ROOTFS="$T/distro-noflock/rootfs" \
+		INITRAMFS="$T/distro-noflock/initramfs.cpio.gz" \
+		NINIT="$T/noflock-ninit" BUSYBOX_MODE=prebuilt \
+		BUSYBOX_PREBUILT="$BB_NOFLOCK" \
+		sh "$BUILD" >"$T/noflock.log" 2>&1; then
+		fail "build-rootfs rejects a prebuilt BusyBox without the flock applet"
+	elif grep -q "lacks the flock applet required by spm" "$T/noflock.log"; then
+		pass "build-rootfs rejects a prebuilt BusyBox without the flock applet"
+	else
+		fail "build-rootfs rejects a prebuilt BusyBox without the flock applet (diagnostic: $(cat "$T/noflock.log"))"
+	fi
+fi
 if [ -n "$BB" ] && [ -x "$BB" ]; then
 	NINIT="$T/ninit"
 	if gcc -static -O2 -o "$NINIT" "$REPO_ROOT/ninit.c" 2>"$T/gcc.err"; then
