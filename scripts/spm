@@ -106,6 +106,35 @@ done
 
 [ -n "$SUBCOMMAND" ] || { usage >&2; exit 1; }
 
+is_locking_subcommand() {
+    case "$1" in
+        init|list|info|query|install|remove|recover) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Probe flock(1) before creating anything, so a missing or unusable lock
+# mechanism fails closed with zero target-root mutation.
+flock_preflight() {
+    local probe_dir="${TMPDIR:-/tmp}" probe=""
+    command -v flock >/dev/null 2>&1 || \
+        die "flock(1) is required to lock the SPM database but was not found in PATH"
+    if [ ! -d "$probe_dir" ] || [ ! -w "$probe_dir" ]; then
+        probe_dir=/tmp
+    fi
+    probe="$(mktemp "$probe_dir/spm-flock-probe.XXXXXX")" || \
+        die "Cannot create flock probe file in $probe_dir"
+    if ! ( exec 8>"$probe"; flock -n -x 8 ) >/dev/null 2>&1; then
+        rm -f "$probe" 2>/dev/null || true
+        die "flock(1) is not usable (cannot lock a private file); refusing to run SPM without a lock"
+    fi
+    rm -f "$probe" 2>/dev/null || true
+}
+
+if is_locking_subcommand "$SUBCOMMAND"; then
+    flock_preflight
+fi
+
 # Normalize TARGET_ROOT -- never create a target root for the read-only/host-only
 # validate-source and check-helper subcommands. Other commands retain their
 # existing mkdir -p behavior.
@@ -127,8 +156,17 @@ STAGING_BASE="${SPM_DB_DIR}/staging"
 LOCK_FILE="${SPM_DB_DIR}/spm.lock"
 VALIDATE_SOURCE_TMP=""
 
-# Locking management via flock(1)
+# Locking management (issue 109): exactly one mechanism, Linux flock(2) via
+# flock(1) on the persistent lock file under the target database directory.
+# There is no mkdir-lock fallback. Missing/unusable flock, a filesystem that
+# rejects flock, or contention is fail-closed before any mutation. The lock
+# file is never unlinked or replaced on release: flock attaches to the open
+# file description/inode, so the inode must stay stable.
 LOCK_FD=9
+LOCK_HELD=false
+LOCK_MODE=""
+LOCK_HOLDER_PID=""
+LOCK_STATUS_FILE=""
 CURRENT_STAGING_DIR=""
 CURRENT_PKG_NAME=""
 IN_TRANSACTION=false
@@ -1080,7 +1118,6 @@ cleanup_all() {
 
     [ -z "$VALIDATE_SOURCE_TMP" ] || { rm -f "$VALIDATE_SOURCE_TMP"; VALIDATE_SOURCE_TMP=""; }
     [ -z "${FSYNC_LIST:-}" ] || { rm -f "$FSYNC_LIST"; FSYNC_LIST=""; }
-    [ -z "$PROBE_TMP" ] || { rm -f "$PROBE_TMP"; PROBE_TMP=""; }
     rm -f "$SPM_DB_DIR"/.sorted_depth.$$ "$SPM_DB_DIR"/.sorted_depth.$$.sorted \
           "$SPM_DB_DIR"/.sorted_rem.$$ "$SPM_DB_DIR"/.dirs_rem.$$ 2>/dev/null || true
     local handled_staging=false
@@ -1162,104 +1199,231 @@ on_signal() {
 trap cleanup_all EXIT
 trap on_signal INT TERM
 
-# flock is preferred; when the applet/binary is unavailable (minimal
-# systems, early boot) an atomic mkdir lock is used instead so spm and the
-# boot recovery never depend on an optional tool.
-LOCK_DIR=""
-LOCK_MODE=""
-FLOCK_WORKS=""
-PROBE_TMP=""
 JOURNAL_TMP_DIR=""
 
-flock_works() {
-    if [ -z "$FLOCK_WORKS" ]; then
-        # Probe on a PRIVATE file: every process locking the same inode (e.g.
-        # /dev/null) races - one probe blocks another and the loser wrongly
-        # concludes flock is unavailable, then takes the mkdir lock which a
-        # flock holder does not exclude.
-        local probe
-        # Same directory (and filesystem) as the real lock: flock support is a
-        # property of the filesystem, and $SPM_DB_DIR exists by now.
-        # A failed allocation is transient (e.g. full disk): do not cache it.
-        probe="$(mktemp "${LOCK_FILE}.probe.XXXXXX")" || return 1
-        PROBE_TMP="$probe"
-        # Explicit if, no bare command under errexit: a missing flock must
-        # mean fallback, never an abort.
-        if ( exec 8>"$probe"; flock -n -x 8 ) 2>/dev/null; then
-            FLOCK_WORKS=true
-        else
-            FLOCK_WORKS=false
-        fi
-        rm -f "$probe"
-        PROBE_TMP=""
+# --- Lock holder process ------------------------------------------------
+# The flock lock lives in a dedicated background child of spm. The main spm
+# shell never opens the lock fd, so ordinary child processes (and any
+# daemonized grandchild) do not inherit it and cannot accidentally keep the
+# lock alive. The holder releases the lock when released by release_lock() or
+# as soon as its parent spm process disappears (including SIGKILL/power loss).
+lock_parent_process_alive() {
+    local pid="$1" stat_line="" state=""
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -r "/proc/$pid/stat" ]; then
+        IFS= read -r stat_line < "/proc/$pid/stat" 2>/dev/null || return 1
+        stat_line="${stat_line##*) }"
+        state="${stat_line%% *}"
+        [ "$state" = "Z" ] && return 1
     fi
-    [ "$FLOCK_WORKS" = true ]
+    return 0
 }
 
-# Process start time (field 22 of /proc/<pid>/stat): distinguishes a live
-# holder from an unrelated process that reused its PID.
-start_time_of() {
-    [ -r "/proc/$1/stat" ] || return 1
-    sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
+lock_pause() {
+    # Run the pause in a subshell that closes the lock fd before exec, so the
+    # sleep process never inherits the lock while the holder keeps it open.
+    (
+        if command -v sleep >/dev/null 2>&1; then
+            sleep 0.02 9>&- 2>/dev/null || :
+        elif [ -x /bin/sleep ]; then
+            /bin/sleep 0.02 9>&- 2>/dev/null || :
+        elif [ -x /usr/bin/sleep ]; then
+            /usr/bin/sleep 0.02 9>&- 2>/dev/null || :
+        fi
+    ) 2>/dev/null || :
 }
 
-lock_dir_acquire() {
-    local lockdir="${LOCK_FILE}.d" holder pid expect start tries=0
-    while ! mkdir "$lockdir" 2>/dev/null; do
-        holder="$(cat "$lockdir/pid" 2>/dev/null || true)"
-        pid="${holder%% *}"
-        expect="${holder#* }"
-        if [ -z "$pid" ]; then
-            # A live holder may be stalled between mkdir and the pid write.
-            # Never reclaim it automatically: fail closed instead.
+lock_holder_main() {
+    local mode="$1" lockfile="$2" parent_pid="$3" status_file="$4"
+    local rc=0 tries=0
+    # Ignore group signals (Ctrl-C/SIGTERM) so the holder cannot drop the lock
+    # while the parent is still running its cleanup or rollback. Normal release
+    # sends SIGKILL; parent death is detected via /proc below.
+    trap - 0 2>/dev/null || true
+    trap '' INT TERM
+    if [ "$mode" = shared ]; then
+        exec 9<"$lockfile" || { printf 'OPEN_FAILED\n' > "$status_file"; exit 1; }
+    else
+        exec 9>>"$lockfile" || { printf 'OPEN_FAILED\n' > "$status_file"; exit 1; }
+    fi
+    while :; do
+        rc=0
+        if [ "$mode" = shared ]; then
+            flock -n -s 9 2>/dev/null || rc=$?
+        else
+            flock -n -x 9 2>/dev/null || rc=$?
+        fi
+        [ "$rc" -eq 0 ] && break
+        # rc 1 is lock contention. Retry briefly so a holder from a process
+        # that just died has time to release, then fail closed.
+        if [ "$rc" -eq 1 ] && [ "$tries" -lt 4 ]; then
             tries=$((tries + 1))
-            if [ "$tries" -ge 60 ]; then
-                die "Lock $lockdir has no owner pid; if no spm is running, remove it manually"
-            fi
-            sleep 1
+            lock_pause
             continue
         fi
-        if ! kill -0 "$pid" 2>/dev/null; then
-            rm -rf "$lockdir" 2>/dev/null || true
-            tries=0
-            continue
+        break
+    done
+    if [ "$rc" -eq 0 ]; then
+        printf 'OK\n' > "$status_file" || exit 1
+    elif [ "$rc" -eq 1 ]; then
+        printf 'CONTENDED\n' > "$status_file"
+        exit 1
+    else
+        printf 'FLOCK_FAILED rc=%s\n' "$rc" > "$status_file"
+        exit 1
+    fi
+    while lock_parent_process_alive "$parent_pid"; do
+        lock_pause
+    done
+    exec 9>&- 2>/dev/null || true
+    rm -f "$status_file" 2>/dev/null || true
+    exit 0
+}
+
+# Verify the lock file path still resolves to the inode held by the lock
+# holder. An administrator replacing or unlinking the lock file mid-transaction
+# must abort before the commit sentinel instead of continuing under the illusion
+# of being locked.
+lock_inode_matches() {
+    local holder_id="" path_id=""
+    [ "$LOCK_HELD" = true ] || return 1
+    [ -n "${LOCK_HOLDER_PID:-}" ] || return 1
+    kill -0 "$LOCK_HOLDER_PID" 2>/dev/null || return 1
+    holder_id="$(stat -L -c '%d:%i' "/proc/$LOCK_HOLDER_PID/fd/$LOCK_FD" 2>/dev/null || true)"
+    path_id="$(stat -L -c '%d:%i' "$LOCK_FILE" 2>/dev/null || true)"
+    [ -n "$holder_id" ] && [ -n "$path_id" ] && [ "$holder_id" = "$path_id" ]
+}
+
+abort_if_lock_lost() {
+    local point="$1"
+    if lock_inode_matches; then
+        return 0
+    fi
+    warn "Lock file $LOCK_FILE no longer refers to the inode held by this process"
+    CURRENT_STAGING_DIR=""
+    CURRENT_PKG_NAME=""
+    IN_TRANSACTION=false
+    release_lock
+    die "SPM lock lost before $point: $LOCK_FILE was replaced or removed"
+}
+
+prepare_lock_file() {
+    local p=""
+    for p in "${TARGET_ROOT}/var" "${TARGET_ROOT}/var/lib" "$SPM_DB_DIR"; do
+        if [ -L "$p" ]; then
+            die "Refusing to follow symlinked SPM database path: $p"
         fi
-        if [ -n "$expect" ]; then
-            start="$(start_time_of "$pid" || true)"
-            if [ -n "$start" ] && [ "$start" != "$expect" ]; then
-                # PID was reused by an unrelated process: the lock is stale.
-                rm -rf "$lockdir" 2>/dev/null || true
-                tries=0
-                continue
-            fi
+        if [ -e "$p" ] && [ ! -d "$p" ]; then
+            die "SPM database path is not a directory: $p"
+        fi
+    done
+    mkdir -p "$SPM_DB_DIR" || die "Cannot create SPM database directory: $SPM_DB_DIR"
+    if [ -L "$SPM_DB_DIR" ]; then
+        die "Refusing to follow symlinked SPM database path: $SPM_DB_DIR"
+    fi
+    [ -d "$SPM_DB_DIR" ] || die "SPM database path is not a directory: $SPM_DB_DIR"
+    if [ -L "$LOCK_FILE" ]; then
+        die "Refusing to follow symlinked SPM lock file: $LOCK_FILE"
+    fi
+    if [ -e "$LOCK_FILE" ]; then
+        [ -f "$LOCK_FILE" ] || die "SPM lock path is not a regular file: $LOCK_FILE"
+    else
+        ( umask 022; : >> "$LOCK_FILE" ) || die "Cannot create SPM lock file: $LOCK_FILE"
+    fi
+    [ -f "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ] || \
+        die "Cannot create a regular SPM lock file: $LOCK_FILE"
+}
+
+lock_acquire() {
+    local mode="$1" desc="$2" status_val="" tries=0 stat_line=""
+    if [ "$LOCK_HELD" = true ]; then
+        if [ "$mode" = exclusive ] && [ "$LOCK_MODE" = shared ]; then
+            die "Cannot upgrade a shared lock to an exclusive lock on $LOCK_FILE; acquire exclusive from the start"
+        fi
+        return 0
+    fi
+    command -v flock >/dev/null 2>&1 || \
+        die "flock(1) is required to lock $LOCK_FILE but was not found in PATH"
+    command -v stat >/dev/null 2>&1 || \
+        die "stat(1) is required to verify the lock inode: $LOCK_FILE"
+    prepare_lock_file
+
+    LOCK_STATUS_FILE="$(mktemp "${TMPDIR:-/tmp}/spm-lock-status.XXXXXX")" || \
+        die "Cannot create lock status file for $LOCK_FILE"
+    : > "$LOCK_STATUS_FILE" 2>/dev/null || {
+        rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
+        LOCK_STATUS_FILE=""
+        die "Cannot initialize lock status file for $LOCK_FILE"
+    }
+
+    # Resolve this shell's PID even when called from a subshell.
+    LOCK_PARENT_PID="$$"
+    if [ -r /proc/self/stat ]; then
+        if IFS= read -r stat_line < /proc/self/stat 2>/dev/null; then
+            LOCK_PARENT_PID="${stat_line%% *}"
+        fi
+    fi
+
+    lock_holder_main "$mode" "$LOCK_FILE" "$LOCK_PARENT_PID" "$LOCK_STATUS_FILE" \
+        </dev/null >/dev/null 2>&1 &
+    LOCK_HOLDER_PID=$!
+
+    while [ ! -s "$LOCK_STATUS_FILE" ]; do
+        if ! kill -0 "$LOCK_HOLDER_PID" 2>/dev/null; then
+            break
         fi
         tries=$((tries + 1))
-        [ "$tries" -ge 120 ] && die "Timed out waiting for lock $lockdir (held by pid $pid); remove it manually if stale"
-        sleep 1
+        if [ "$tries" -gt 100000 ]; then
+            break
+        fi
+        lock_pause
     done
-    start="$(start_time_of "$$" || true)"
-    if ! printf '%s %s\n' "$$" "$start" > "$lockdir/pid"; then
-        rm -rf "$lockdir" 2>/dev/null || true
-        die "Cannot record lock owner in $lockdir"
+    status_val="$(cat "$LOCK_STATUS_FILE" 2>/dev/null | tr -d '\r\n' || true)"
+    case "$status_val" in
+        OK)
+            ;;
+        CONTENDED)
+            wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+            LOCK_HOLDER_PID=""
+            rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
+            LOCK_STATUS_FILE=""
+            die "Cannot acquire $desc lock on $LOCK_FILE: another spm process holds it"
+            ;;
+        FLOCK_FAILED*)
+            wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+            LOCK_HOLDER_PID=""
+            rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
+            LOCK_STATUS_FILE=""
+            die "Cannot acquire $desc lock on $LOCK_FILE: flock failed ($status_val); refusing to continue without a lock"
+            ;;
+        OPEN_FAILED)
+            wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+            LOCK_HOLDER_PID=""
+            rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
+            LOCK_STATUS_FILE=""
+            die "Cannot open lock file $LOCK_FILE for $desc lock"
+            ;;
+        *)
+            kill -KILL "$LOCK_HOLDER_PID" 2>/dev/null || true
+            wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+            LOCK_HOLDER_PID=""
+            rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
+            LOCK_STATUS_FILE=""
+            die "Timed out or failed acquiring $desc lock on $LOCK_FILE"
+            ;;
+    esac
+
+    LOCK_HELD=true
+    LOCK_MODE="$mode"
+    if ! lock_inode_matches; then
+        warn "Lock file $LOCK_FILE changed while acquiring the $desc lock"
+        release_lock
+        die "Lock file $LOCK_FILE does not match the held lock inode; refusing to continue"
     fi
-    LOCK_DIR="$lockdir"
 }
 
 acquire_lock() {
-    mkdir -p "$SPM_DB_DIR"
-    touch "$LOCK_FILE"
-    if flock_works; then
-        exec 9>"$LOCK_FILE"
-        if ! flock -n -x "$LOCK_FD" 2>/dev/null; then
-            log "Waiting for exclusive lock on $LOCK_FILE..."
-            flock -x "$LOCK_FD"
-        fi
-        LOCK_MODE=flock
-    else
-        log "flock unavailable; using mkdir lock ${LOCK_FILE}.d"
-        lock_dir_acquire
-        LOCK_MODE=dir
-    fi
+    lock_acquire exclusive "exclusive"
     recover_interrupted_journals
     # A failed recovery leaves target/DB state unknown: never start a new
     # transaction on top of it. 'spm recover' reports every leftover.
@@ -1269,32 +1433,22 @@ acquire_lock() {
 }
 
 acquire_shared_lock() {
-    mkdir -p "$SPM_DB_DIR"
-    touch "$LOCK_FILE"
-    if flock_works; then
-        exec 9<"$LOCK_FILE"
-        flock -s "$LOCK_FD"
-        LOCK_MODE=flock
-    else
-        # No shared primitive without flock: the exclusive fallback is safe,
-        # just stricter.
-        lock_dir_acquire
-        LOCK_MODE=dir
-    fi
+    lock_acquire shared "shared"
 }
 
 release_lock() {
-    case "$LOCK_MODE" in
-        flock)
-            flock -u "$LOCK_FD" 2>/dev/null || true
-            { exec 9>&-; } 2>/dev/null || true
-            ;;
-        dir)
-            [ -n "$LOCK_DIR" ] && rm -rf "$LOCK_DIR" 2>/dev/null || true
-            ;;
-    esac
-    LOCK_DIR=""
+    if [ -n "${LOCK_HOLDER_PID:-}" ]; then
+        kill -KILL "$LOCK_HOLDER_PID" 2>/dev/null || true
+        wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+    fi
+    LOCK_HOLDER_PID=""
+    if [ -n "${LOCK_STATUS_FILE:-}" ]; then
+        rm -f "$LOCK_STATUS_FILE" 2>/dev/null || true
+    fi
+    LOCK_STATUS_FILE=""
+    LOCK_HELD=false
     LOCK_MODE=""
+    return 0
 }
 
 # Helper to read key=value manifest
@@ -1326,13 +1480,13 @@ spm_test_crash() {
     exit 137
 }
 
-warn_pending_transactions() {
+refuse_pending_transactions() {
     local d pending=0
     for d in "$STAGING_BASE"/tx-*; do
         [ -d "$d" ] && pending=$((pending + 1))
     done
     if [ "$pending" -gt 0 ]; then
-        warn "$pending unfinished spm transaction(s); database state may be stale - run 'spm recover'"
+        die "$pending unfinished spm transaction(s) found; database state may be stale - run 'spm recover'"
     fi
 }
 
@@ -1346,6 +1500,9 @@ SPM_RECOVER_REPORT=false
 
 recover_interrupted_journals() {
     [ -d "$STAGING_BASE" ] || return 0
+    if [ "$LOCK_HELD" = true ] && ! lock_inode_matches; then
+        die "SPM lock lost before recovery: $LOCK_FILE was replaced or removed"
+    fi
     for staging_dir in "$STAGING_BASE"/tx-*; do
         [ -d "$staging_dir" ] || continue
 
@@ -1454,6 +1611,9 @@ recover_interrupted_journals() {
             rm -f "$staging_dir/.commit-uncertain" 2>/dev/null || true
             if [ "$ROLLBACK_INCOMPLETE" = true ]; then
                 warn "Interrupted transaction still needs recovery; journal preserved at $staging_dir"
+                FAILED_TX=$((FAILED_TX + 1))
+            elif [ "$LOCK_HELD" = true ] && ! lock_inode_matches; then
+                warn "Lock lost during recovery; journal preserved at $staging_dir"
                 FAILED_TX=$((FAILED_TX + 1))
             elif ! mv -fT "$staging_dir/.journal" "$staging_dir/.committed" 2>/dev/null; then
                 warn "Recovery cleanup failed; journal preserved at $staging_dir"
@@ -2343,7 +2503,7 @@ cmd_init() {
 # Subcommand: list
 cmd_list() {
     acquire_shared_lock
-    warn_pending_transactions
+    refuse_pending_transactions
     if [ -d "$INSTALLED_DIR" ]; then
         for pdir in "$INSTALLED_DIR"/*; do
             [ -d "$pdir" ] || continue
@@ -2371,7 +2531,7 @@ cmd_info() {
     validate_pkg_name "$pkg_name"
 
     acquire_shared_lock
-    warn_pending_transactions
+    refuse_pending_transactions
     local pdir="$INSTALLED_DIR/$pkg_name"
     local pmanifest="$pdir/package"
 
@@ -2425,7 +2585,7 @@ cmd_query() {
     [ "$query_path" = "/" ] || query_path="${query_path%/}"
 
     acquire_shared_lock
-    warn_pending_transactions
+    refuse_pending_transactions
     if [ ! -f "$PROVIDERS_FILE" ]; then
         release_lock
         die "No package provides $query_path"
@@ -3163,6 +3323,8 @@ cmd_install() {
 
     # Two-phase commit sentinel: atomically rename .journal -> .committed BEFORE cleanup
     # so SIGKILL during cleanup never causes recovery to roll back a committed package.
+    # The lock must still refer to the inode we hold before we commit.
+    abort_if_lock_lost "install commit sentinel"
     IN_TRANSACTION=false
     spm_test_crash post-db
 
@@ -3174,6 +3336,7 @@ cmd_install() {
         leave_for_recovery "cannot persist commit-uncertain marker"
     fi
     spm_test_crash commit-marker
+    abort_if_lock_lost "install commit sentinel"
     if ! mv -fT "$ROLLBACK_JOURNAL" "$STAGING_DIR/.committed" 2>/dev/null; then
         rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
         leave_for_recovery "cannot create commit sentinel"
@@ -3500,13 +3663,16 @@ cmd_remove() {
 
     log "Step 3/3: Committing removal..."
     # Two-phase commit sentinel: all detached DB state and source directory
-    # removals are durable before .committed can be published.
+    # removals are durable before .committed can be published. The lock must
+    # still refer to the inode we hold before we commit.
+    abort_if_lock_lost "removal commit sentinel"
     IN_TRANSACTION=false
     if ! mark_commit_uncertain "$STAGING_DIR"; then
         rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
         leave_for_recovery "cannot persist removal commit-uncertain marker"
     fi
     spm_test_crash commit-marker
+    abort_if_lock_lost "removal commit sentinel"
     if ! mv -fT "$ROLLBACK_JOURNAL" "$STAGING_DIR/.committed" 2>/dev/null; then
         rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
         leave_for_recovery "cannot create removal commit sentinel"

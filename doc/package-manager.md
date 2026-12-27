@@ -46,7 +46,7 @@ The `spm` database resides at `/var/lib/spm/` (or `<root>/var/lib/spm/` when inv
 │   └── busybox                         # Lists packages dependent on busybox (e.g. sane-hello)
 ├── world                               # Set of explicitly requested packages (sorted, unique)
 ├── staging/                            # Scratch directory for ephemeral staging transactions
-└── spm.lock                            # Exclusive flock advisory lock for concurrency protection
+└── spm.lock                            # Persistent flock(2) lock target (never unlinked/replaced)
 ```
 
 ### Database Component Specifications
@@ -62,26 +62,141 @@ The `spm` database resides at `/var/lib/spm/` (or `<root>/var/lib/spm/` when inv
 | `rdeps/<dep-name>` | `<dep>\t<pkg>` | Reverse dependency tracking preventing premature removal of required packages. |
 | `world` | One package name per line | Canonical set of user-installed packages. |
 | `staging/` | Ephemeral scratch directory | Holds `tx-<pkg>-<pid>` trees during verification and commit. Purged upon completion. |
-| `spm.lock` | Empty lockfile | Target for `flock(1)` serialization across concurrent operations. |
+| `spm.lock` | Empty persistent lockfile | Target for `flock(2)` via `flock(1)`; one stable inode, never unlinked or replaced. |
 
 ---
 
 ## 3. Concurrency & Locking Contract
 
-To ensure transaction isolation across concurrent package manager instances:
+There is exactly **one** locking mechanism: Linux `flock(2)` (invoked through
+the `flock(1)` command) on the persistent lock file
+`$TARGET_ROOT/var/lib/spm/spm.lock` (canonicalized target root; for the live
+system `/var/lib/spm/spm.lock`). There is **no mkdir-lock fallback** and no
+fallback to unlocked operation.
 
-1. **Lock Mechanism**: Concurrency safety is enforced using Linux kernel file locks via `flock(1)`.
-2. **Exclusive Mutation Lock (`flock -x`)**:
-   - Subcommands that alter persistent filesystem state or database records (`init`, `install`, `remove`) acquire an exclusive lock on `/var/lib/spm/spm.lock`.
-   - If another `spm` process currently holds the lock, the incoming instance logs a wait notice and blocks until the active transaction completes:
-     ```bash
-     exec 9>"$LOCK_FILE"
-     flock -x 9
-     ```
-3. **Shared Read Lock (`flock -s`)**:
-   - Query subcommands (`list`, `info`, `query`) acquire a shared read lock on `/var/lib/spm/spm.lock`. Multiple concurrent readers can execute in parallel without reading intermediate uncommitted states during an ongoing `install` or `remove`.
-4. **Fail-Closed Unlock Guarantee**:
-   - Lock file descriptors are tied to shell process descriptors. In the event of an unhandled crash, `SIGKILL`, or `set -e` abort, the kernel automatically closes open file descriptors and releases held locks immediately.
+### 3.1 Command lock matrix
+
+| Command | Lock mode | Acquire point | Release point | Recovery / notes |
+|---|---|---|---|---|
+| `init` | Exclusive (`flock -x`) | `cmd_init` before DB directory/index initialization | `cmd_init` after durable DB layout init (EXIT trap fallback) | `acquire_lock` runs journal recovery after taking the lock |
+| `install` | Exclusive (`flock -x`) | `cmd_install` after archive path validation, before DB bootstrap, archive checks and the transaction | `cmd_install` after committed cleanup and the final staging-parent durability barrier (EXIT trap fallback) | Held through recovery scan, helper pin, transaction, cleanup and final barrier |
+| `remove` | Exclusive (`flock -x`) | `cmd_remove` after argument/name validation, before DB checks and the transaction | `cmd_remove` after committed cleanup, directory prune barrier and final staging-parent barrier | Same lifetime as install |
+| `recover` | Exclusive (`flock -x`) | `cmd_recover` before the recovery scan | `cmd_recover` after recovery and temporary-file cleanup | Reports failures after release; EXIT trap fallback |
+| `list` | Shared (`flock -s`) | `cmd_list` before pending-transaction check and DB read | End of `cmd_list` | Never runs recovery; refuses if a transaction is pending |
+| `info` | Shared (`flock -s`) | `cmd_info` after argument/name validation, before DB read | End of `cmd_info` | Never runs recovery; refuses if a transaction is pending |
+| `query` | Shared (`flock -s`) | `cmd_query` after path normalization, before `providers` read | Before every return/error path in `cmd_query` | Reads the target DB, so it is a reader; never runs recovery; refuses if a transaction is pending |
+| `validate-source` | None | — | — | Source/archive policy only; does not read the target DB, create the target root, or touch lock state |
+| `check-helper` | None | — | — | Host durability-helper preflight only; takes no `--root` action and creates no DB/lock state |
+
+`--help`/`--version` also take no lock. The order for a locking subcommand is:
+parse arguments → `flock_preflight` (flock exists and can lock a private file)
+→ canonicalize target root → acquire the target lock → run automatic recovery
+(for exclusive commands) → command work (bootstrap under lock, helper pin,
+transaction, cleanup) → release lock. `release_lock` is idempotent; every early
+`die` and signal path goes through the `EXIT` trap's `cleanup_all`, which
+releases the lock as its final action after any staging/rollback work. A
+missing release cannot leak the lock past process exit, and explicit releases
+followed by `die` are harmless no-ops in the trap.
+
+### 3.2 One mechanism, fail-closed
+
+- **Availability:** every locking subcommand runs `flock_preflight` before
+  creating the target root. If `flock(1)` is missing from `PATH`, not
+  executable, or cannot lock a private file, the command exits non-zero before
+  any target-root or database mutation. The actual lock acquisition is also
+  fail-closed if the filesystem rejects `flock` or the lock file cannot be
+  opened.
+- **No mkdir fallback:** the old directory/PID lock (`spm.lock.d`), its stale-lock
+  takeover and its `LOCK_MODE=dir` branch are removed. A system without
+  `flock` cannot mutate or read the DB through `spm`.
+- **Contention:** acquisition uses `flock -n`. Writers (and readers) fail fast
+  instead of queueing indefinitely. The error names the lock path and states
+  that another `spm` process holds the lock:
+  `ERROR: Cannot acquire exclusive lock on <path>: another spm process holds it`.
+  There is no PID-file authority and no unbounded queueing; only a short
+  bounded retry lets a just-killed holder release before the contender fails.
+- **File identity:** the lock file is opened without truncating or replacing it.
+  `release_lock` only stops the lock holder / closes the fd; it never unlinks
+  or renames the lock file. The inode stays stable across commands.
+- **Crash and power loss:** the lock lives in the kernel for an open file
+  description. `SIGKILL`, a crash, or power loss closes the fd and releases
+  `flock`; no stale lock or manual cleanup is needed. The persistent file
+  remains for the next process. The next exclusive holder runs journal
+  recovery after acquiring the lock, so interrupted transactions are
+  reconciled before new work starts.
+
+### 3.3 Target root, aliases and bootstrap
+
+- Relative roots, trailing slashes, `..` components and symlinked root paths
+  are canonicalized with `cd` + `pwd -P` before deriving `SPM_DB_DIR` and
+  `LOCK_FILE`, so every alias opens the same lock inode. Bind mounts of the
+  same database also share the same underlying inode and therefore lock each
+  other.
+- `$TARGET_ROOT/var`, `$TARGET_ROOT/var/lib` and `$TARGET_ROOT/var/lib/spm`
+  are checked for symlinks (and non-directory types) before lock creation.
+  Symlinked database paths and a symlinked `spm.lock` are rejected, never
+  silently followed.
+- `mkdir -p "$SPM_DB_DIR"` and creation of the empty lock file are the only
+  idempotent bootstrap steps before locking. Index initialization
+  (`installed/`, `rdeps/`, `staging/`, `providers`, `world`) happens only
+  inside the exclusive holder (`init` / `install`). Concurrent fresh-root
+  `init` calls race on `flock`: one wins and the loser fails fast; the layout
+  stays complete.
+
+### 3.4 Lock ownership, inheritance and commit check
+
+- The lock is held in a dedicated child process (`lock_holder_main`) that opens
+  fd 9 and takes the `flock`. The main `spm` shell does **not** open the lock
+  fd, so ordinary transaction children do not inherit it and a daemonized
+  grandchild cannot silently keep the lock alive. The holder watches its
+  parent's `/proc/<pid>/stat` state and exits (releasing the lock) if the
+  parent disappears, including on `SIGKILL`.
+- `LOCK_HELD` and `LOCK_MODE` (`exclusive`/`shared`) are explicit globals.
+  Acquiring the exclusive lock again in the same process is a reentrant no-op
+  (so recursive dependency installs cannot deadlock). A shared lock is never
+  upgraded in place to exclusive: `acquire_lock` refuses with an error; a
+  command that may mutate must take exclusive from the start (or release,
+  reacquire and revalidate all state).
+- Before publishing `.committed` (install and remove commit sentinels), `spm`
+  verifies that `$LOCK_FILE` still resolves to the exact device/inode held by
+  the lock holder (`stat -L` on the holder's `/proc/<pid>/fd/9`). If an
+  administrator replaces or unlinks the lock file mid-transaction, the
+  transaction aborts with an error before the sentinel; the live journal is
+  preserved for `spm recover`. Recovery performs the same check before
+  retiring a journal.
+- Replacing the `spm` script, BusyBox, or the `flock` executable while a lock is
+  held does not create a second lock domain: the old holder keeps its open file
+  description on the persistent lock file and a new process opening that same
+  path is excluded. Package payloads cannot touch `var/lib/spm/`, and the lock
+  file is not owned by any package, so self-upgrade and forced self-removal
+  preserve it.
+- A multi-package upgrade must hold one exclusive lock across all packages; it
+  must not release between packages. (`spm` has no upgrade command yet; any
+  future one must preserve this contract.)
+
+### 3.5 Readers and pending journals
+
+`list`, `info` and `query` take only a shared lock and never invoke recovery.
+If any `staging/tx-*` transaction directory is present, they fail with
+`unfinished spm transaction` and direct the caller to `spm recover`, producing
+no package/DB output. This prevents readers from observing a half-switched DB.
+
+### 3.6 Filesystems, BusyBox and manual lock-file handling
+
+- Supported filesystems: local Linux filesystems that implement `flock(2)`
+  and honor directory operations. On a filesystem that rejects `flock`, `spm`
+  fails closed rather than running unlocked. Network filesystems must provide
+  coherent `flock` semantics to count as supported.
+- The base/live/rescue BusyBox configuration keeps `CONFIG_FLOCK=y`;
+  `scripts/build-rootfs.sh` forces it when compiling BusyBox and links
+  `bin/flock`, and `packages/busybox/build.sh` includes `flock` in its applet
+  list. If the applet is nevertheless missing at runtime, `spm` fails closed
+  with a clear error.
+- Never manually delete or replace `spm.lock` while `spm` may be running. The
+  lock is tied to the inode, not the pathname: removing/recreating the file
+  makes old and new holders lock different inodes and defeats mutual
+  exclusion. Use `spm recover` to reconcile an interrupted transaction; do not
+  `rm` the lock file or create `spm.lock.d` manually.
 
 ---
 
@@ -114,7 +229,7 @@ spm init --root /mnt/target
 
 **Actions**:
 - Creates `installed/`, `rdeps/`, and `staging/` directories.
-- Touches empty `providers`, `world`, and `spm.lock` files.
+- Creates empty `providers` and `world` files if missing; the persistent `spm.lock` file is created for the exclusive `flock(2)` lock and is never removed or replaced.
 
 ---
 
@@ -253,7 +368,7 @@ spm recover [--root <path>]
 
 - Uncommitted journals are rolled back; committed-but-uncleaned transactions are cleaned.
 - Exit code is non-zero while any transaction still needs attention; the journal is preserved as evidence for manual handling.
-- Read-only commands (`list`, `info`, `query`) warn when a pending transaction exists, because the database may be stale until `spm recover` runs.
+- Read-only commands (`list`, `info`, `query`) fail with an `unfinished spm transaction` error when a pending transaction exists; they never read a half-applied DB and never run recovery themselves. Run `spm recover` first.
 - Before automatic recovery starts a rollback, it resolves and executes the host durability helper. If no runnable helper is available it reports the transaction as needing attention and leaves the journal untouched and retryable once the helper is available.
 
 ---
@@ -387,7 +502,7 @@ flowchart TD
 | **Symlink Escape Attack (Payload)** | Traversal calculation of relative symlinks (`cur_depth >= 0`). Whitelisting of absolute symlink roots (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/lib`, `/usr/lib`, `/usr/share`). Explicit ban on sensitive paths (`/etc/shadow`, `/etc/passwd`, `/proc`, `/sys`, `/dev`, `/root`, `/home`) and the reserved `var/lib/spm/` namespace. | Stage 1 (Pre-extraction) |
 | **Destination Directory Symlink Escape** | Deep inspection of all directory path components under `TARGET_ROOT` prior to writing; aborts if any component resolves outside target root or into reserved `var/lib/spm/`. | Stage 3 (Pre-extraction) & Stage 5 |
 | **Package Upgrade File Residue** | Automatic delta analysis between old `files.list` and new manifest; obsolete files are safely pruned bottom-up and stripped from `providers`. | Stage 5 (Commit) & Stage 6 (DB) |
-| **Concurrent Mutation Race** | Kernel `flock(1)` exclusive locks on `/var/lib/spm/spm.lock`. Shared locks for reads. | Lock initialization |
+| **Concurrent Mutation Race** | Single mechanism: Linux `flock(2)` via `flock(1)` on persistent `/var/lib/spm/spm.lock`; exclusive locks for mutations, shared locks for readers; fail-fast contention, no mkdir fallback, inode verified before commit. | Lock initialization and pre-commit sentinel |
 | **ETXTBSY on Running Daemons** | Atomic replacement via `mv -f` (`rename(2)` dentry replacement) instead of in-place `cp`. | Stage 5 (Commit) |
 | **Mid-Install I/O or DB Failure** | Unified rollback journal snapshotting database state and replaced files. Restores both filesystem (regular files and symlinks via `find \( -type f -o -type l \)`) and database on any error. | Stage 5 & 6 (Rollback handler) |
 | **Supply-Chain Service Hijack** | Ban on executable hooks, restriction to single-line declarative `type:command` service definitions, regex verification, and keyword filtering. | Stage 4 (Staging verification) |

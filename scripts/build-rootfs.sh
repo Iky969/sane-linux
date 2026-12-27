@@ -183,14 +183,21 @@ build_busybox_source() {
 	[ -f "$src/.config" ] || { bb_fail "make defconfig did not produce a .config"; return 1; }
 	set_bb_config "$src/.config" CONFIG_STATIC y
 	set_bb_config "$src/.config" CONFIG_TC n
+	# spm serializes all DB access with flock(2) (via the flock applet); the
+	# base/live rootfs must never fall back to an unlocked or mkdir lock.
+	set_bb_config "$src/.config" CONFIG_FLOCK y
 	( cd "$src" && make oldconfig >/dev/null 2>&1 </dev/null ) || true
 	grep -q '^CONFIG_STATIC=y' "$src/.config" \
 		|| { bb_fail "CONFIG_STATIC could not be enabled in the busybox .config"; return 1; }
+	grep -q '^CONFIG_FLOCK=y' "$src/.config" \
+		|| { bb_fail "CONFIG_FLOCK could not be enabled in the busybox .config"; return 1; }
 
 	info "compiling busybox $BB_VERSION statically with $JOBS jobs (1-3 minutes)..."
 	( cd "$src" && make -j"$JOBS" LDFLAGS="-static" ) \
 		|| { bb_fail "busybox compilation failed (see the make output above)"; return 1; }
 	[ -x "$src/busybox" ] || { bb_fail "busybox binary was not produced"; return 1; }
+	"$src/busybox" --list 2>/dev/null | grep -qx flock \
+		|| { bb_fail "compiled busybox is missing the flock applet required by spm"; return 1; }
 
 	if ! is_static "$src/busybox"; then
 		info "WARNING: the compiled busybox is not static"
@@ -247,7 +254,7 @@ install_busybox() {
 
 	# Standard symlinks that must exist; skip applets that were not compiled.
 	for a in sh ash awk cat chmod chown cp cttyhack cut date dd df dirname dmesg \
-	         du echo env expr false find grep gzip head hostname id kill \
+	         du echo env expr false find flock grep gzip head hostname id kill \
 	         ln login ls mkdir mknod mktemp more mount mountpoint mv od passwd printf ps pwd readlink \
 	         realpath rm rmdir sed seq sha256sum sleep sort stat stty sync tail tar tee \
 	         touch tr true umount uname uniq wc wget whoami xargs; do
