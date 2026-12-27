@@ -6,7 +6,7 @@ import sys
 import urllib.error
 import urllib.request
 
-MAX_DIFF_CHARS = 12000
+MAX_DIFF_CHARS = 300000
 DIFF_EXCLUDES = (":(exclude)*.lock", ":(exclude)dist/*")
 
 
@@ -178,8 +178,8 @@ def call_llm(api_key, model, base_url, system_prompt, diff_text):
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"Repository diff to audit:\n\n{diff_text}"},
         ],
-        "temperature": 0.1,
-        "max_tokens": 10000,
+        "temperature": 0.7,
+        "max_tokens": 1000000,
     }
 
     req = urllib.request.Request(
