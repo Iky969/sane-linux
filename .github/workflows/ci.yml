@@ -181,7 +181,7 @@ jobs:
         run: sudo SECS=20 sh ./scripts/run-qemu.sh
 
       - name: Cross-layer integration test fstab <-> kernel <-> services (second QEMU boot)
-        run: sudo env SANE_WEAK_DEFAULT_CREDS=1 SECS=40 sh ./scripts/test-integration.sh
+        run: sudo env BUSYBOX_MODE=source SANE_WEAK_DEFAULT_CREDS=1 SECS=40 sh ./scripts/test-integration.sh
 
       - name: Panic-path regression (QEMU)
         run: sudo -E BIN=./ninit-test sh ./scripts/test-kernel-panic-specific.sh
@@ -198,6 +198,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev \
             byacc bison bzip2 cpio curl qemu-system-x86 squashfs-tools dosfstools gdisk e2fsprogs
+
+      - name: Build rootfs from source (provides the BusyBox flock applet)
+        run: |
+          make
+          sudo env BUSYBOX_MODE=source SANE_WEAK_DEFAULT_CREDS=1 JOBS=$(nproc) sh ./scripts/build-rootfs.sh
+          test -s distro/initramfs.cpio.gz
+          sudo chown -R $(id -u):$(id -g) distro/
 
       - name: Build disk image
         run: make image

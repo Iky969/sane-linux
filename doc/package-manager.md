@@ -192,9 +192,10 @@ no package/DB output. This prevents readers from observing a half-switched DB.
 - The base/live/rescue BusyBox configuration keeps `CONFIG_FLOCK=y`;
   `scripts/build-rootfs.sh` forces and verifies it when compiling BusyBox,
   requires the `flock` applet for prebuilt BusyBox inputs too, and links
-  `bin/flock`. `packages/busybox/build.sh` includes `flock` in its applet list.
-  If the applet is nevertheless missing at runtime, `spm` fails closed with a
-  clear error.
+  `bin/flock`. `scripts/make-image.sh` also refuses to assemble an image from a
+  selected BusyBox that lacks `flock`. `packages/busybox/build.sh` includes
+  `flock` in its applet list. If the applet is nevertheless missing at runtime,
+  `spm` fails closed with a clear error.
 - Never manually delete or replace `spm.lock` while `spm` may be running. The
   lock is tied to the inode, not the pathname: removing/recreating the file
   makes old and new holders lock different inodes and defeats mutual

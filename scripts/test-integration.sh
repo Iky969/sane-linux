@@ -16,7 +16,7 @@
 #
 # Variabel:
 #   SECS=40             boot window (TCG without KVM is slow; raise if needed)
-#   BUSYBOX_MODE=prebuilt  passed through to build-rootfs.sh (auto|source|prebuilt)
+#   BUSYBOX_MODE=auto      passed through to build-rootfs.sh (auto|source|prebuilt)
 #   DISTRO_DIR, ROOTFS, INITRAMFS, CONSOLE_LOG  as in run-qemu.sh
 #
 # Requires: same as build-rootfs.sh + run-qemu.sh (qemu-system-x86, cpio,
@@ -31,7 +31,7 @@ DISTRO_DIR=${DISTRO_DIR:-$REPO_ROOT/distro}
 CONSOLE_LOG=${CONSOLE_LOG:-$DISTRO_DIR/qemu-console.log}
 INITRAMFS=${INITRAMFS:-$DISTRO_DIR/initramfs.cpio.gz}
 SECS=${SECS:-40}
-BUSYBOX_MODE=${BUSYBOX_MODE:-prebuilt}
+BUSYBOX_MODE=${BUSYBOX_MODE:-auto}
 
 log()  { printf '== %s\n' "$1"; }
 info() { printf '   %s\n' "$1"; }

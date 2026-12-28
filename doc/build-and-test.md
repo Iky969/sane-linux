@@ -276,6 +276,8 @@ Validates interactions across the filesystem, kernel, and init layers during a r
 | Console line order | All `fstab:` activity completes before services start |
 | `report()` PASS | Test fstab boot satisfies all standard harness checks |
 
+Note on `BUSYBOX_MODE`: the suite defaults to `auto` (matching `build-rootfs.sh`), so the rootfs is compiled from source and provides the `flock` applet required by `spm`. The `prebuilt` mode is only usable when the prebuilt BusyBox provides `flock`; Ubuntu's `busybox-static` does not, so that path fails closed. CI runs the integration step with `BUSYBOX_MODE=source`.
+
 Note on TCG CPU model: Automated mode employs `-cpu max` in the absence of `/dev/kvm`. Default QEMU `qemu64` CPUs lack modern instruction sets, causing immediate SIGILL on modern toolchains (e.g. Ubuntu x86-64-v3).
 
 ## Manual Testing in chroot
@@ -299,8 +301,8 @@ Full init logs are recorded in `/tmp/myrootfs/var/log/ninit.log`.
 Runs on `ubuntu-latest` with SHA-pinned actions across five jobs:
 - `security-scan`: Scans git history for secret leaks using Gitleaks (`gitleaks-action`).
 - `build-and-smoke-test`: Installs dependencies (`build-essential`, `busybox-static`, `python3`, `shellcheck`, `openssl`, …) → `make` (shared hardening flags from `scripts/ninit-cflags.sh`) → verifies static binary via `readelf` (asserts no `INTERP`) → `make lint` (pattern/format linters + `lint-shell` gate across 13 production scripts) → builds `./ninit-test` → runs all 13 `make test` suites (8 privileged via `sudo -E BIN=./ninit-test`, plus `sudo -E sh ./scripts/test-accounts.sh` for root owner checks, and the 4 other unprivileged suites) → checks zero `/sys/fs/cgroup/ninit*` cgroup leaks → fuzz harness.
-- `rootfs-distro`: Validates distro builder and QEMU boot paths: installs dependencies → builds `ninit` and `ninit-test` → `sudo sh ./scripts/build-rootfs.sh` → boots QEMU (`sudo SECS=20 sh ./scripts/run-qemu.sh`, with pinned SHA-256 verification for Alpine `vmlinuz-virt`) → runs cross-layer integration boot (`sudo SECS=40 sh ./scripts/test-integration.sh`) → panic-path regression (`BIN=./ninit-test`).
-- `boot-lifecycle`: Builds the disk image and runs the 10 QEMU lifecycle scenarios (`make test-lifecycle`), failing explicitly under `CI=true` if prerequisites or the image are missing instead of skipping.
+- `rootfs-distro`: Validates distro builder and QEMU boot paths: installs dependencies → builds `ninit` and `ninit-test` → `sudo sh ./scripts/build-rootfs.sh` → boots QEMU (`sudo SECS=20 sh ./scripts/run-qemu.sh`, with pinned SHA-256 verification for Alpine `vmlinuz-virt`) → runs cross-layer integration boot (`sudo env BUSYBOX_MODE=source SECS=40 sh ./scripts/test-integration.sh`) → panic-path regression (`BIN=./ninit-test`).
+- `boot-lifecycle`: Builds a source rootfs (BusyBox with the `flock` applet), builds the disk image, and runs the 10 QEMU lifecycle scenarios (`make test-lifecycle`), failing explicitly under `CI=true` if prerequisites or the image are missing instead of skipping.
 - `clawrza-packages`: Builds the three self-hosting recipe packages and installs them with `spm` into a temporary root, verifying payload checksums.
 
 ## Troubleshooting

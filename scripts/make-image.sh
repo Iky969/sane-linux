@@ -244,6 +244,12 @@ if readelf -l "$BUSYBOX_BIN" 2>/dev/null | grep -q "INTERP"; then
     die "Selected BusyBox binary '$BUSYBOX_BIN' is dynamically linked (PT_INTERP detected); static ELF binary required"
 fi
 
+# spm requires the flock applet for every locking command. Refuse to assemble an
+# image whose BusyBox lacks it; run scripts/build-rootfs.sh in source mode first.
+if ! "$BUSYBOX_BIN" --list 2>/dev/null | grep -qx flock; then
+    die "Selected BusyBox '$BUSYBOX_BIN' lacks the flock applet required by spm (build the rootfs from source first)"
+fi
+
 # Ensure kernel storage modules exist in cache
 mkdir -p "$CACHE_DIR"
 MODLOOP_VIRT="${CACHE_DIR}/modloop-virt"

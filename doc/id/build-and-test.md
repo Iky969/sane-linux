@@ -387,16 +387,18 @@ Tanpa itu, CPU default `qemu64` tidak punya AVX dan toolchain host modern
 (x86-64-v3, mis. Ubuntu 26.04) langsung SIGILL — kernel panic jauh sebelum
 banner ninit, tanpa petunjuk penyebabnya.
 
-Pemakaian: `sudo sh ./scripts/test-integration.sh` (CI: step terakhir job
-`rootfs-distro`). Variabel: `SECS=40` (jendela boot TCG), `BUSYBOX_MODE`
-diteruskan ke build-rootfs.
+Pemakaian: `sudo sh ./scripts/test-integration.sh` (CI: step job `rootfs-distro`
+dengan `BUSYBOX_MODE=source`). Variabel: `SECS=40` (jendela boot TCG),
+`BUSYBOX_MODE` diteruskan ke build-rootfs.
 
-Catatan `BUSYBOX_MODE`: suite default memakai `prebuilt` (cepat, cocok CI).
-Hook `EXTRA_FSTAB`/`EXTRA_INIT_CONF` tidak bergantung mode, tetapi **isi
-rootfs bisa berbeda** antar mode — mis. set applet dari sumber (`defconfig`)
-tidak selalu sama dengan `busybox-static` cadangan. Sesekali jalankan juga
-dengan `BUSYBOX_MODE=auto|source` untuk memastikan fixture tetap lulus pada
-rootfs hasil kompilasi sumber, bukan hanya binary cadangan.
+Catatan `BUSYBOX_MODE`: suite default memakai `auto` (sama seperti
+`build-rootfs.sh`), sehingga rootfs di kompilasi dari sumber dan menyediakan
+applet `flock` yang wajib untuk `spm`. Mode `prebuilt` hanya bisa dipakai bila
+BusyBox prebuilt menyediakan applet `flock`; BusyBox bawaan Ubuntu tidak
+menyediakannya sehingga build gagal tertutup. Hook `EXTRA_FSTAB`/
+`EXTRA_INIT_CONF` tidak bergantung mode, tetapi **isi rootfs bisa berbeda**
+antar mode — mis. set applet dari sumber (`defconfig`) tidak selalu sama dengan
+`busybox-static` cadangan.
 
 ## Uji manual di chroot (tanpa script)
 
@@ -429,8 +431,8 @@ minimal (BusyBox statis) + initramfs di-boot QEMU dengan konsol serial; lihat
 Workflow berjalan di runner `ubuntu-latest` dengan seluruh action ter-pin SHA pada lima job:
 - `security-scan`: pemindaian riwayat komit untuk mencegah kebocoran secret atau kredensial via Gitleaks (`gitleaks-action`).
 - `build-and-smoke-test`: install `build-essential`, `busybox-static`, `python3`, `shellcheck`, `openssl` → `make` (flag hardening bersama dari `scripts/ninit-cflags.sh`) → cek biner statis lewat `readelf` (tidak boleh ada `INTERP`) → `make lint` (pola/format + `lint-shell` pada 13 skrip produksi) → `make ninit-test` → menjalankan seluruh **13** suite `make test` (8 root lewat `sudo -E BIN=./ninit-test` plus `sudo -E sh ./scripts/test-accounts.sh` untuk pemeriksaan kepemilikan root, dan 4 suite tanpa root lainnya) serta memeriksa tidak ada kebocoran cgroup `/sys/fs/cgroup/ninit*` → fuzz harness.
-- `rootfs-distro`: membangun `rootfs`, menjalankan boot QEMU (`sudo SECS=20 sh ./scripts/run-qemu.sh`, dengan kernel Alpine terverifikasi SHA-256), `test-integration.sh`, serta regresi kernel-panic dengan `BIN=./ninit-test`.
-- `boot-lifecycle`: membangun image disk dan menjalankan ke-10 skenario QEMU (`make test-lifecycle`, gagal eksplisit bila `CI=true` dan prasyarat tidak terpenuhi).
+- `rootfs-distro`: membangun `rootfs`, menjalankan boot QEMU (`sudo SECS=20 sh ./scripts/run-qemu.sh`, dengan kernel Alpine terverifikasi SHA-256), `test-integration.sh` dengan `BUSYBOX_MODE=source`, serta regresi kernel-panic dengan `BIN=./ninit-test`.
+- `boot-lifecycle`: membangun rootfs dari sumber (BusyBox dengan applet `flock`), lalu `make image` dan ke-10 skenario siklus hidup QEMU (`make test-lifecycle`, gagal eksplisit bila `CI=true` dan prasyarat tidak terpenuhi).
 - `clawrza-packages`: membangun tiga resep paket self-hosting dan memasangnya dengan `spm` ke root sementara sambil memverifikasi checksum payload.
 
 ## Troubleshooting

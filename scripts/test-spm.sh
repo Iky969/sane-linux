@@ -7868,6 +7868,10 @@ test_lock_busybox_flock_audit() {
         test_fail "L12" "busybox package applet list does not include flock"
         return
     fi
+    if ! grep -q 'lacks the flock applet required by spm' "$REPO_ROOT/scripts/make-image.sh"; then
+        test_fail "L12" "make-image does not reject a selected BusyBox without the flock applet"
+        return
+    fi
     test_pass "L12: base/live BusyBox audit enables and links the flock applet"
 }
 
