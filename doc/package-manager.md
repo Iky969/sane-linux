@@ -86,7 +86,7 @@ fallback to unlocked operation.
 | `info` | Shared (`flock -s`) | `cmd_info` after argument/name validation, before DB read | End of `cmd_info` | Never runs recovery; refuses if a transaction is pending |
 | `query` | Shared (`flock -s`) | `cmd_query` after path normalization, before `providers` read | Before every return/error path in `cmd_query` | Reads the target DB, so it is a reader; never runs recovery; refuses if a transaction is pending |
 | `validate-source` | None | — | — | Source/archive policy only; does not read the target DB, create the target root, or touch lock state |
-| `check-helper` | None | — | — | Host durability-helper preflight only; takes no `--root` action and creates no DB/lock state |
+| `check-helper` | None | — | — | Host preflight for `flock(1)` usability and the durability helper; takes no `--root` action and creates no target DB/lock state |
 
 `--help`/`--version` also take no lock. The order for a locking subcommand is:
 parse arguments → `flock_preflight` (flock exists and can lock a private file)
@@ -115,8 +115,11 @@ followed by `die` are harmless no-ops in the trap.
   `ERROR: Cannot acquire exclusive lock on <path>: another spm process holds it`.
   There is no PID-file authority, no polling loop, and no unbounded queueing.
 - **File identity:** the lock file is opened without truncating or replacing it.
-  `release_lock` explicitly unlocks with `flock -u` and closes the fd; it never
-  unlinks or renames the lock file. The inode stays stable across commands.
+  Shared readers open it read-only (`9<`), so a readable but non-writable
+  `spm.lock` still allows `list`, `info` and `query`; exclusive writers use
+  append mode (`9>>`) and require write access. `release_lock` explicitly
+  unlocks with `flock -u` and closes the fd; it never unlinks or renames the
+  lock file. The inode stays stable across commands.
 - **Crash and power loss:** the lock lives in the kernel for an open file
   description. `SIGKILL`, a crash, or power loss closes all descriptors and
   releases `flock`; no stale lock or manual cleanup is needed. If a synchronous
@@ -193,9 +196,12 @@ no package/DB output. This prevents readers from observing a half-switched DB.
   `scripts/build-rootfs.sh` forces and verifies it when compiling BusyBox,
   requires the `flock` applet for prebuilt BusyBox inputs too, and links
   `bin/flock`. `scripts/make-image.sh` also refuses to assemble an image from a
-  selected BusyBox that lacks `flock`. `packages/busybox/build.sh` includes
-  `flock` in its applet list. If the applet is nevertheless missing at runtime,
-  `spm` fails closed with a clear error.
+  selected BusyBox that lacks `flock`, and both `scripts/make-image.sh` and
+  `scripts/sane-install.sh` verify the installed persistent root's own
+  `/bin/busybox` provides a usable `flock` applet and `/bin/flock` link before
+  completing provisioning. `packages/busybox/build.sh` includes `flock` in its
+  applet list. If the applet is nevertheless missing at runtime, `spm` fails
+  closed with a clear error.
 - Never manually delete or replace `spm.lock` while `spm` may be running. The
   lock is tied to the inode, not the pathname: removing/recreating the file
   makes old and new holders lock different inodes and defeats mutual
@@ -378,15 +384,16 @@ spm recover [--root <path>]
 ---
 
 ### 4.8 `spm check-helper`
-Verifies that this `spm` executable can resolve and execute the host durability helper using the same resolution and root/non-root override policy as a transaction, without touching any target root or database.
+Verifies that this `spm` executable can use host `flock(1)` and resolve and execute the host durability helper using the same resolution and root/non-root override policy as a transaction, without touching any target root or database.
 
 ```bash
 spm check-helper
 ```
 
 - Host-only and takes no arguments. Global `--root`/`--force` options are accepted by the parser but ignored; no target root or database is created.
-- Provisioning callers (`scripts/make-image.sh`, `scripts/sane-install.sh`) run this before destructive disk or output-image replacement so a missing/unrunnable `spm-fsync` cannot be discovered only after the target was replaced.
-- Exits `0` and prints the resolved helper path when it is available and runs successfully; exits `1` otherwise, including the helper exit code and captured helper stderr when execution fails.
+- Runs the same `flock_preflight` check as locking commands: `flock(1)` must exist in `PATH` and be able to lock a private probe file.
+- Provisioning callers (`scripts/make-image.sh`, `scripts/sane-install.sh`) run this before destructive disk or output-image replacement so a missing/unrunnable host `flock` or `spm-fsync` cannot be discovered only after the target was replaced.
+- Exits `0` and prints the resolved `flock` and helper paths when they are usable and run successfully; exits `1` otherwise, including the helper exit code and captured helper stderr when execution fails.
 
 ---
 
@@ -628,9 +635,10 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
   when `spm` runs as root: an environment-controlled executable path is not
   a safe surface for a privileged process. The helper is linked statically
   in the package, so a libc upgrade cannot change it mid-transaction.
-- `spm check-helper` resolves and executes this helper through the same policy
-  (including ignoring the overrides for a root-run `spm`) so provisioning
-  callers can prove the helper works before they destroy a disk or image.
+- `spm check-helper` verifies host `flock(1)` and resolves and executes this
+  helper through the same policy (including ignoring the overrides for a
+  root-run `spm`) so provisioning callers can prove the host prerequisites work
+  before they destroy a disk or image.
 - There is **no `sync` fallback**. A missing helper or a failed `fsync` is
   fail-closed: the transaction stops before the next step and the journal is
   left for `spm recover`.

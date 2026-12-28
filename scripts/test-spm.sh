@@ -6666,6 +6666,20 @@ test_check_helper_subcommand() {
         return
     fi
 
+    # Host lock preflight must fail before provisioning crosses its destructive
+    # boundary: a flock that cannot lock a private file must be rejected.
+    mkdir -p "$tdir/badflock"
+    printf '#!/bin/sh\nexit 1\n' > "$tdir/badflock/flock"
+    chmod +x "$tdir/badflock/flock"
+    rc=0
+    out="$(PATH="$tdir/badflock:$PATH" SPM_FSYNC_HELPER= SPM_FSYNC= \
+        "$preflight_spm" check-helper 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       ! printf '%s\n' "$out" | grep -q "flock(1) is not usable"; then
+        test_fail "check-helper" "unusable host flock was not rejected: rc=$rc out=$out"
+        return
+    fi
+
     printf '#!/bin/sh\necho "helper boom" >&2\nexit 7\n' > "$default_helper"
     chmod +x "$default_helper"
     rc=0
@@ -7872,7 +7886,56 @@ test_lock_busybox_flock_audit() {
         test_fail "L12" "make-image does not reject a selected BusyBox without the flock applet"
         return
     fi
+    if ! grep -q 'Installed root BusyBox lacks the flock applet required by spm' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -q 'Installed root BusyBox lacks the flock applet required by spm' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer do not validate the installed root BusyBox flock applet"
+        return
+    fi
     test_pass "L12: base/live BusyBox audit enables and links the flock applet"
+}
+
+# -----------------------------------------------------------------------------
+# L13: shared readers open spm.lock read-only (0444 lock file still readable)
+# -----------------------------------------------------------------------------
+test_lock_shared_readonly_lockfile() {
+    local tdir="$TEST_TMP/lock_shared_readonly"
+    local root="$tdir/root"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L13" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/p.spm.tar.xz" "lock-ro" "1.0.0" "false" \
+        "lock readonly" "usr/bin/lock-ro:ro-content"
+    "$SPM_BIN" install "$tdir/p.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L13" "baseline install failed"; return; }
+
+    chmod 0444 "$lockfile"
+    local rc_l=0 rc_i=0 rc_q=0
+    timeout 5 "$SPM_BIN" list --root "$root" >"$tdir/list.out" 2>"$tdir/list.err" || rc_l=$?
+    timeout 5 "$SPM_BIN" info lock-ro --root "$root" >"$tdir/info.out" 2>"$tdir/info.err" || rc_i=$?
+    timeout 5 "$SPM_BIN" query /usr/bin/lock-ro --root "$root" >"$tdir/query.out" 2>"$tdir/query.err" || rc_q=$?
+    if [ "$(id -u)" -ne 0 ]; then
+        local rc_w=0
+        timeout 5 "$SPM_BIN" init --root "$root" >"$tdir/w.out" 2>"$tdir/w.err" || rc_w=$?
+        if [ "$rc_w" -eq 0 ] || [ "$rc_w" -eq 124 ]; then
+            chmod 0644 "$lockfile"
+            test_fail "L13" "exclusive writer unexpectedly succeeded on a read-only lock file (rc=$rc_w)"
+            return
+        fi
+    fi
+    chmod 0644 "$lockfile"
+    if [ "$rc_l" -ne 0 ] || [ "$rc_i" -ne 0 ] || [ "$rc_q" -ne 0 ] ||
+       [ "$rc_l" -eq 124 ] || [ "$rc_i" -eq 124 ] || [ "$rc_q" -eq 124 ]; then
+        test_fail "L13" "shared readers failed on a 0444 lock file (l=$rc_l i=$rc_i q=$rc_q err=$(cat "$tdir/list.err" "$tdir/info.err" "$tdir/query.err"))"
+        return
+    fi
+    if ! grep -q "lock-ro" "$tdir/list.out" ||
+       ! grep -q "Name: lock-ro" "$tdir/info.out" ||
+       ! grep -q "provided by lock-ro" "$tdir/query.out"; then
+        test_fail "L13" "shared reader output missing on a 0444 lock file"
+        return
+    fi
+    test_pass "L13: shared readers open spm.lock read-only and work with a 0444 lock file"
 }
 
 # -----------------------------------------------------------------------------
@@ -7980,6 +8043,7 @@ main() {
     test_lock_reader_pending_journal
     test_lock_reentrant_same_process
     test_lock_busybox_flock_audit
+    test_lock_shared_readonly_lockfile
 
     printf '\n==================================================\n'
     printf 'SPM Test Suite Summary: %d passed, %d failed\n' "$PASSED_COUNT" "$FAILED_COUNT"

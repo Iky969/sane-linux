@@ -501,11 +501,12 @@ if ! command -v blockdev >/dev/null 2>&1 && ! command -v partprobe >/dev/null 2>
     die "neither blockdev nor partprobe is available to re-read the partition table; refusing to repartition $TARGET"
 fi
 
-# Verify the selected SPM can resolve and run its host durability helper before
-# crossing the destructive boundary below. This uses the same executable,
-# privilege level and helper resolution as the later init/install calls.
+# Verify the selected SPM can use host flock and resolve/run its host
+# durability helper before crossing the destructive boundary below. This uses
+# the same executable, privilege level and helper resolution as the later
+# init/install calls.
 if ! "$SPM_BIN" check-helper >/dev/null; then
-    die "Preflight: selected SPM ($SPM_BIN) cannot resolve or run its durability helper (spm-fsync); refusing to modify $TARGET"
+    die "Preflight: selected SPM ($SPM_BIN) cannot verify host flock or run its durability helper (spm-fsync); refusing to modify $TARGET"
 fi
 
 # Step 1: Partitioning target disk with GPT
@@ -697,6 +698,30 @@ rm -f "$PKG_ORDER_TMP"
 mkdir -p "$TARGET_ROOT/boot" "$TARGET_ROOT/proc" "$TARGET_ROOT/sys" "$TARGET_ROOT/dev" \
          "$TARGET_ROOT/run" "$TARGET_ROOT/tmp" "$TARGET_ROOT/root" "$TARGET_ROOT/home" "$TARGET_ROOT/etc"
 chmod 1777 "$TARGET_ROOT/tmp"
+
+# The installed system gets its BusyBox from the package set, not from this
+# host. Prove the target root provides a usable flock applet and /bin/flock
+# link on the guest PATH before continuing with configuration.
+if [ ! -x "$TARGET_ROOT/bin/busybox" ]; then
+    die "Installed root is missing executable /bin/busybox"
+fi
+if ! "$TARGET_ROOT/bin/busybox" --list 2>/dev/null | grep -qx flock; then
+    die "Installed root BusyBox lacks the flock applet required by spm"
+fi
+if ! "$TARGET_ROOT/bin/busybox" flock -n -x 9 \
+        9>"$TARGET_ROOT/tmp/.spm-flock-preflight" >/dev/null 2>&1; then
+    rm -f "$TARGET_ROOT/tmp/.spm-flock-preflight"
+    die "Installed root BusyBox flock is not usable; refusing to complete installation"
+fi
+rm -f "$TARGET_ROOT/tmp/.spm-flock-preflight"
+if [ -L "$TARGET_ROOT/bin/flock" ]; then
+    case "$(readlink "$TARGET_ROOT/bin/flock")" in
+        *busybox) ;;
+        *) die "Installed root /bin/flock is not a busybox applet link" ;;
+    esac
+elif [ ! -x "$TARGET_ROOT/bin/flock" ]; then
+    die "Installed root is missing executable /bin/flock required by spm"
+fi
 
 # Step 4: Configuring system files
 log "Step 4/6: Configuring system (/etc/fstab, /etc/init.conf, /etc/hostname)..."

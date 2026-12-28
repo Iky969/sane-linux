@@ -43,8 +43,8 @@ Subcommands:
   remove <pkg-name>        Safely remove a package and clean empty directories bottom-up
   recover                  Roll back interrupted transactions left by a crash
   validate-source <dir>    Read-only shared audit of a package source tree (x/ + .META)
-  check-helper             Host-only: verify the durability helper resolves and runs
-                            (takes no arguments; --root/--force are ignored)
+  check-helper             Host-only: verify the host flock and durability helper
+                            resolve and run (takes no arguments; --root/--force are ignored)
 
 Options:
   -f, --force              Force removal of packages marked base=true
@@ -131,7 +131,7 @@ flock_preflight() {
     rm -f "$probe" 2>/dev/null || true
 }
 
-if is_locking_subcommand "$SUBCOMMAND"; then
+if is_locking_subcommand "$SUBCOMMAND" || [ "$SUBCOMMAND" = "check-helper" ]; then
     flock_preflight
 fi
 
@@ -1286,11 +1286,14 @@ lock_acquire() {
         fi
     fi
 
-    # Append/open without truncating or replacing the persistent lock file.
-    exec 9>>"$LOCK_FILE"
+    # Shared readers only need to read the persistent lock file (so a readable
+    # but non-writable lock file still allows list/info/query); exclusive
+    # writers append/open it without truncating or replacing it.
     if [ "$mode" = shared ]; then
+        exec 9<"$LOCK_FILE"
         flock -n -s "$LOCK_FD" 2>/dev/null || rc=$?
     else
+        exec 9>>"$LOCK_FILE"
         flock -n -x "$LOCK_FD" 2>/dev/null || rc=$?
     fi
     if [ "$rc" -ne 0 ]; then
@@ -3695,9 +3698,10 @@ cmd_validate_source() {
 }
 
 # Subcommand: check-helper
-# Resolve the host durability helper using the exact selection and privilege
-# policy a transaction uses, then execute it with an empty path list. This lets
-# provisioning callers fail before destructive disk/image replacement.
+# Verify the host flock prerequisite (also run before dispatch) and resolve the
+# host durability helper using the exact selection and privilege policy a
+# transaction uses, then execute it. This lets provisioning callers fail before
+# destructive disk/image replacement.
 cmd_check_helper() {
     [ $# -eq 0 ] || die "check-helper takes no arguments"
     local helper="" out="" rc=0
@@ -3710,6 +3714,7 @@ cmd_check_helper() {
         fi
         die "durability helper failed to execute: $helper (exit $rc)"
     fi
+    log "Host flock available: $(command -v flock)"
     log "Durability helper available: $helper"
 }
 
