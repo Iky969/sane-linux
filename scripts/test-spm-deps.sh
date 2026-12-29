@@ -621,7 +621,7 @@ candidate${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/a1${tab}h1${tab}ok
 cdep${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}b
 "
 plan_out="$(printf '%s' "$cycle_plan_in" | "$RESOLVE" resolve 2>&1)" || true
-if printf '%s\n' "$plan_out" | head -n 1 | grep -q "^downgrade${tab}a${tab}"; then
+if printf '%s\n' "$plan_out" | grep -q "^downgrade${tab}a${tab}"; then
     ok "fallback plan loop reports downgrade action correctly"
 else
     bad "fallback plan loop reports downgrade action correctly" "got: $plan_out"
@@ -755,7 +755,7 @@ TMPDIR="$bdir/tmpdir" bash "$REPO_ROOT/scripts/build-package.sh" \
     --source "$bdir/src" --output "$bdir/out" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -eq 0 ] && [ -f "$bdir/out/btest-1.0-1-x86_64.spm.tar.xz" ] && \
    [ -z "$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
-    ok "builder cleans temporary resolver helper and legal staging on success"
+    ok "builder cleans legal staging on success"
 else
     bad "builder cleanup on success" "rc=$rc leftovers=$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)"
 fi
@@ -788,9 +788,214 @@ rc=0
 TMPDIR="$bdir/tmpdir" bash "$REPO_ROOT/scripts/build-package.sh" \
     --source "$bdir/src" --output "$bdir/out" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -ne 0 ] && [ -z "$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
-    ok "builder cleans temporary artifacts on early failure"
+    ok "builder leaves no temporary artifacts on early validation failure"
 else
     bad "builder cleanup on early failure" "rc=$rc leftovers=$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)"
+fi
+
+# -----------------------------------------------------------------------------
+# 6. Follow-up review regressions
+# -----------------------------------------------------------------------------
+# Candidate diagnostic formatting stays bounded for many candidates.
+python3 - > "$TEST_TMP/manycand.in" <<'PY'
+print("arch\tx86_64")
+print("policy\tinstall")
+print("request\tpkg=999.0-1")
+for i in range(1, 700):
+    print(f"candidate\tpkg\t0\t{i}.0\t1\tx86_64\tsrc/p{i}\th{i}\tok")
+PY
+rc=0
+"$RESOLVE" resolve < "$TEST_TMP/manycand.in" > "$TEST_TMP/manycand.out" 2> "$TEST_TMP/manycand.err" || rc=$?
+if [ "$rc" -eq 1 ] && grep -q "^candidates: " "$TEST_TMP/manycand.err"; then
+    ok "candidate list diagnostic is bounded for many candidates"
+else
+    bad "candidate list diagnostic is bounded for many candidates" "rc=$rc"
+fi
+
+# Pre-existing kept cycle: descendants of the cycle keep dependency-first order.
+kept_cycle_in="arch${tab}x86_64
+policy${tab}install
+request${tab}a
+installed${tab}y${tab}0${tab}1.0${tab}1${tab}x86_64
+idep${tab}y${tab}z
+installed${tab}z${tab}0${tab}1.0${tab}1${tab}x86_64
+idep${tab}z${tab}y
+candidate${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/a${tab}ha${tab}ok
+cdep${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}b
+candidate${tab}b${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/b${tab}hb${tab}ok
+cdep${tab}b${tab}0${tab}1.0${tab}1${tab}x86_64${tab}y
+"
+plan_out=""
+plan_rc=0
+plan_out="$(printf '%s' "$kept_cycle_in" | "$RESOLVE" resolve 2>&1)" || plan_rc=$?
+b_line="$(printf '%s\n' "$plan_out" | grep -n "^install${tab}b${tab}" | cut -d: -f1 | head -n 1)"
+a_line="$(printf '%s\n' "$plan_out" | grep -n "^install${tab}a${tab}" | cut -d: -f1 | head -n 1)"
+if [ "$plan_rc" -eq 0 ] && [ -n "$b_line" ] && [ -n "$a_line" ] && [ "$b_line" -lt "$a_line" ]; then
+    ok "plan emits descendants of a kept cycle in dependency-first order"
+else
+    bad "plan descendants of kept cycle" "rc=$plan_rc out=$plan_out"
+fi
+
+# Installed-package health reports self-dependencies.
+rm -rf "$TEST_TMP/selfdb"
+mkdir -p "$TEST_TMP/selfdb/selfy"
+printf 'name=selfy\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' > "$TEST_TMP/selfdb/selfy/package"
+printf 'selfy>=1.0-1\n' > "$TEST_TMP/selfdb/selfy/depends"
+self_out=""
+self_rc=0
+self_out="$("$RESOLVE" check-installed "$TEST_TMP/selfdb" selfy 2>&1)" || self_rc=$?
+if [ "$self_rc" -eq 1 ] && printf '%s\n' "$self_out" | grep -q "SELF_DEPENDENCY"; then
+    ok "installed health check reports SELF_DEPENDENCY"
+else
+    bad "installed health check reports SELF_DEPENDENCY" "rc=$self_rc out=$self_out"
+fi
+
+# Builder accepts and canonicalizes unsorted constrained source dependencies.
+udir="$TEST_TMP/unsorted"
+mkdir -p "$udir/src/x/usr/bin" "$udir/src/.META" "$udir/out" "$udir/tmpdir"
+printf 'payload\n' > "$udir/src/x/usr/bin/tool"
+printf 'name=unsorted\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' > "$udir/src/.META/package"
+printf 'z>=1.0-1\na>=1.0-1\n' > "$udir/src/.META/depends"
+rc=0
+TMPDIR="$udir/tmpdir" bash "$REPO_ROOT/scripts/build-package.sh" \
+    --source "$udir/src" --output "$udir/out" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$udir/out/unsorted-1.0-1-x86_64.spm.tar.xz" ] && \
+   [ "$(tar -xOf "$udir/out/unsorted-1.0-1-x86_64.spm.tar.xz" ./.META/depends)" = "$(printf 'a>=1.0-1\nz>=1.0-1')" ] && \
+   tar -xOf "$udir/out/unsorted-1.0-1-x86_64.spm.tar.xz" ./.META/package | grep -qx 'dependencies=a>=1.0-1,z>=1.0-1'; then
+    ok "builder canonicalizes unsorted constrained .META/depends"
+else
+    bad "builder canonicalizes unsorted constrained .META/depends" "rc=$rc"
+fi
+
+# Non-regular .META/depends entries are rejected in source and archive paths.
+nfdir="$TEST_TMP/nonfile"
+mkdir -p "$nfdir/src/x/usr/bin" "$nfdir/src/.META/depends"
+printf 'payload\n' > "$nfdir/src/x/usr/bin/tool"
+printf 'name=nf\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' > "$nfdir/src/.META/package"
+err=""
+err="$(sh "$SPM_BIN" validate-source "$nfdir/src" 2>&1)" || true
+if printf '%s\n' "$err" | grep -q "must be a regular file"; then
+    ok "validate-source rejects non-file .META/depends entry"
+else
+    bad "validate-source rejects non-file .META/depends entry" "err=$err"
+fi
+python3 - "$TEST_TMP/dir-depends.spm.tar.xz" <<'PY'
+import io, sys, tarfile, hashlib
+buf = io.BytesIO()
+pkg = "name=dirpkg\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n"
+files_txt = "usr/\nusr/bin/\nusr/bin/dirpkg\n"
+payload = b"x\n"
+sha = hashlib.sha256(payload).hexdigest() + "  usr/bin/dirpkg\n"
+with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+    for name, data in [("./.META/", None), ("./.META/package", pkg.encode()),
+                        ("./.META/depends/", None), ("./.META/files", files_txt.encode()),
+                        ("./.META/sha256", sha.encode()),
+                        ("./x/", None), ("./x/usr/", None), ("./x/usr/bin/", None)]:
+        ti = tarfile.TarInfo(name)
+        if data is None:
+            ti.type = tarfile.DIRTYPE
+            ti.mode = 0o755
+            tf.addfile(ti)
+        else:
+            ti.size = len(data)
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(data))
+    ti = tarfile.TarInfo("./x/usr/bin/dirpkg")
+    ti.size = len(payload)
+    ti.mode = 0o755
+    tf.addfile(ti, io.BytesIO(payload))
+open(sys.argv[1], "wb").write(buf.getvalue())
+PY
+nfroot="$TEST_TMP/nonfile/root"
+run_spm init --root "$nfroot" >/dev/null 2>&1 || bad "init nonfile root" "failed"
+err=""
+err="$(run_spm install "$TEST_TMP/dir-depends.spm.tar.xz" --root "$nfroot" 2>&1)" || true
+if printf '%s\n' "$err" | grep -q "Archive .META/depends must be a regular file"; then
+    ok "install rejects archive .META/depends directory entry"
+else
+    bad "install rejects archive .META/depends directory entry" "err=$err"
+fi
+
+# Install applies the private archive copy that was inspected, even if the
+# original archive path is replaced after verification.
+rdir="$TEST_TMP/race"
+mkdir -p "$rdir"
+mkpkg "$rdir/racepkg-1.0-1-x86_64.spm.tar.xz" racepkg 1.0 1 x86_64 false "race v1" ""
+mkpkg "$rdir/racepkg-2.0-1-x86_64.spm.tar.xz" racepkg 2.0 1 x86_64 false "race v2" ""
+cat > "$rdir/resolve-wrapper" <<EOF
+#!/bin/sh
+if [ "\$1" = "package-identity" ] && [ "\$2" = "1.0" ]; then
+    count=0
+    [ -f "$rdir/count" ] && count="\$(cat "$rdir/count")"
+    count=\$((count + 1))
+    printf '%s\n' "\$count" > "$rdir/count"
+    if [ "\$count" -eq 2 ]; then
+        cp -f "$rdir/racepkg-2.0-1-x86_64.spm.tar.xz" "$rdir/racepkg-1.0-1-x86_64.spm.tar.xz"
+    fi
+fi
+exec "$RESOLVE" "\$@"
+EOF
+chmod +x "$rdir/resolve-wrapper"
+raced_root="$rdir/root"
+run_spm init --root "$raced_root" >/dev/null 2>&1 || bad "init race root" "failed"
+rc=0
+SPM_RESOLVE_HELPER="$rdir/resolve-wrapper" run_spm install \
+    "$rdir/racepkg-1.0-1-x86_64.spm.tar.xz" --root "$raced_root" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && \
+   [ "$(cat "$raced_root/var/lib/spm/installed/racepkg/version" 2>/dev/null)" = "1.0-1" ] && \
+   [ "$(grep '^version=' "$raced_root/var/lib/spm/installed/racepkg/package" 2>/dev/null)" = "version=1.0" ] && \
+   [ "$(tar -xOf "$rdir/racepkg-1.0-1-x86_64.spm.tar.xz" ./.META/package | grep '^version=')" = "version=2.0" ]; then
+    ok "install uses the private archive copy that was inspected"
+else
+    bad "install uses the private archive copy" "rc=$rc version=$(cat "$raced_root/var/lib/spm/installed/racepkg/version" 2>/dev/null)"
+fi
+
+# Isolated unbuilt source tree: resolver fallback compilation succeeds, is
+# reused, prefers a static build, and its temporary directory is removed after
+# both success and early failure.
+auto="$TEST_TMP/autotree"
+mkdir -p "$auto/scripts" "$auto/packages/spm" "$auto/tmpdir" "$auto/root"
+cp "$SPM_BIN" "$auto/scripts/spm"
+cp "$REPO_ROOT/packages/spm/spm-resolve.c" "$auto/packages/spm/spm-resolve.c"
+real_cc="$(command -v "${CC:-cc}")"
+cat > "$auto/cc-log" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$auto/cc.log"
+exec "$real_cc" "\$@"
+EOF
+chmod +x "$auto/cc-log"
+rm -f "$auto/cc.log"
+rc=0
+SPM_RESOLVE_HELPER= SPM_RESOLVE= TMPDIR="$auto/tmpdir" CC="$auto/cc-log" \
+    SPM_FSYNC_HELPER="$TEST_TMP/spm-fsync" \
+    sh "$auto/scripts/spm" list --root "$auto/root" >/dev/null 2>&1 || rc=$?
+auto_helper="$(awk '{ for (i=1;i<=NF;i++) if ($i=="-o") { print $(i+1); exit } }' "$auto/cc.log" 2>/dev/null)"
+if [ "$rc" -eq 0 ] && [ -n "$auto_helper" ] && \
+   grep -q -- '-static' "$auto/cc.log" && \
+   [ ! -e "$auto_helper" ] && \
+   [ -z "$(find "$auto/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+    ok "source-tree auto-built resolver is cleaned after successful run"
+else
+    bad "source-tree auto-built resolver cleanup (success)" "rc=$rc helper=$auto_helper log=$(cat "$auto/cc.log" 2>/dev/null)"
+fi
+
+printf 'name=badauto\nversion=bad!!\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' \
+    > "$auto/bad.manifest"
+mkdir -p "$auto/badsrc/x/usr/bin" "$auto/badsrc/.META"
+printf 'payload\n' > "$auto/badsrc/x/usr/bin/tool"
+cp "$auto/bad.manifest" "$auto/badsrc/.META/package"
+: > "$auto/badsrc/.META/depends"
+rm -f "$auto/cc.log"
+rc=0
+SPM_RESOLVE_HELPER= SPM_RESOLVE= TMPDIR="$auto/tmpdir" CC="$auto/cc-log" \
+    sh "$auto/scripts/spm" validate-source "$auto/badsrc" >/dev/null 2>&1 || rc=$?
+auto_helper="$(awk '{ for (i=1;i<=NF;i++) if ($i=="-o") { print $(i+1); exit } }' "$auto/cc.log" 2>/dev/null)"
+if [ "$rc" -ne 0 ] && [ -n "$auto_helper" ] && \
+   [ ! -e "$auto_helper" ] && \
+   [ -z "$(find "$auto/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+    ok "source-tree auto-built resolver is cleaned after early failure"
+else
+    bad "source-tree auto-built resolver cleanup (early failure)" "rc=$rc helper=$auto_helper"
 fi
 
 printf '\nSPM dependency test summary: %d passed, %d failed\n' "$PASS" "$FAIL"

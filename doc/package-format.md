@@ -178,7 +178,11 @@ empty when the package has no dependencies.
   comments, whitespace and control characters. These are rejected rather than
   silently ignored.
 - Limits: at most 4096 lines, 512 bytes per line, 1 MiB total. Self-dependencies
-  are rejected.
+  are rejected. In a built archive, `.META/depends` (when present) must be a
+  regular file; a directory or other non-regular entry is rejected.
+- Source trees may carry a noncanonical `.META/depends` (for example
+  unsorted constrained lines); `build-package.sh` canonicalizes it before
+  packing, and the packed archive must be canonical.
 
 #### Example (`./.META/depends`):
 ```

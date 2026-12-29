@@ -336,8 +336,9 @@ spm install ./app-1.0-1-x86_64.spm.tar.xz ./lib-1.0-1-x86_64.spm.tar.xz --root <
 
 **Transaction Stages**:
 1. **Archive Security Audit**: Pre-inspects archive member names and symlink targets with `tar -tf` and `tar -tvf` before uncompressing payload. Rejects path traversal (`..`), leading slashes, and escaping symlinks.
-2. **Metadata & Dependency Audit**: Reads `.META/package` and `.META/depends` directly from archive and validates them with the shared strict parser (§4.9): canonical dependency constraints, version identity/epoch, name syntax, architecture (`x86_64` or `all`), base flag, and manifest/depends agreement.
-   The installed DB (including legacy name-only records) plus the local archives are then passed to `spm-resolve`. Missing dependencies, architecture mismatches, contradictory constraints, corrupt candidates, self-dependencies, new cycles and search-limit exhaustion are reported with actionable request-to-dependency chains and distinct categories. Immediately before each apply, the archive SHA-256 and manifest identity are re-verified so a stale plan cannot commit.
+2. **Metadata & Dependency Audit**: Each input archive is first copied into the private `0700` plan directory; that private copy is used for inspection, planning, verification and application, so replacing the original path cannot change the bytes being installed.
+   Reads `.META/package` and `.META/depends` directly from the private copy and validates them with the shared strict parser (§4.9): canonical dependency constraints, version identity/epoch, name syntax, architecture (`x86_64` or `all`), base flag, and manifest/depends agreement. `.META/package` and `.META/depends` must be regular files; a directory or other non-regular entry is rejected.
+   The installed DB (including legacy name-only records) plus the private archive copies are then passed to `spm-resolve`. Missing dependencies, architecture mismatches, contradictory constraints, corrupt candidates, self-dependencies, new cycles and search-limit exhaustion are reported with actionable request-to-dependency chains and distinct categories. Immediately before each apply, the private archive SHA-256 and manifest identity are re-verified so a stale plan cannot commit.
 3. **Collision Detection & Destination Symlink Guard**:
    - Inspects `.META/files` line-by-line: rejects empty entries, leading slashes, double slashes (`//`), path traversal (`..`), dot segments, invalid characters (`^[a-zA-Z0-9._/+-]+$`), and any payload path under the reserved package-manager namespace `var/lib/spm/`. Payload symlinks whose targets resolve into `var/lib/spm/` are rejected too.
    - Deep inspection of all destination directory path components under `TARGET_ROOT`: rejects any path component resolving outside `TARGET_ROOT` or into the reserved `var/lib/spm/` namespace via existing filesystem symlinks.
@@ -462,7 +463,10 @@ stdin):
   dependencies, then remaining installed packages; candidates descending by
   version, then arch/source/hash). It backtracks across candidates using an
   iterative heap-backed search stack, memoizes failed states, and has an
-  explicit deterministic search limit (`limit`, default 50000 states).
+  explicit deterministic search limit (`limit`, default 50000 states). Plan
+  emission keeps dependency-first order across tolerated pre-existing cycles
+  too: cycle members are emitted to unblock the graph, then topological order
+  continues for their descendants.
 - A blocked removal reports the dependent package(s) that still require the
   package, for example `cannot remove 'alib': it is still required by app`.
 - Legacy installed manifests without `release` keep their complete upstream
@@ -554,10 +558,14 @@ any-version; old `spm` fails closed on new constraint syntax.
 components), the same symlink policy as the archive walker (absolute targets
 only from the system allowlist; `/etc/hostname` and other unsupported
 absolute targets are rejected; valid internal relative links roundtrip),
-zero symlinks in `.META/`, and the shared snippet grammar above. It never
-takes a lock, creates a target root or DB, writes the source, or normalizes
-snippet modes. `build-package.sh` invokes it from its own script directory
-before any source mutation, so builder and installer enforce one policy.
+zero symlinks in `.META/`, `.META/depends` must be a regular file when present,
+and the shared snippet grammar above. Source `.META/depends` is validated and
+normalized with the legacy-capable parser so `build-package.sh` can canonicalize
+unsorted constrained entries before packing; built archives are still validated
+with the strict canonical parser at install time. It never takes a lock, creates
+a target root or DB, writes the source, or normalizes snippet modes.
+`build-package.sh` invokes it from its own script directory before any source
+mutation, so builder and installer enforce one policy.
 
 ### Forbidden Pattern Checks
 `spm` rejects any package containing a service snippet that contains:
@@ -726,8 +734,12 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
   directly, so a leading `-` is a path, not an option.
 - The resolver helper `spm-resolve` uses the same resolution policy
   (`SPM_RESOLVE_HELPER`/`SPM_RESOLVE` for non-root tests, then
-  `/usr/libexec/spm-resolve`, then the repo-tree built helper). It is invoked
-  read-only and never mutates the target root or database.
+  `/usr/libexec/spm-resolve`, then the repo-tree built helper). When running
+  directly from an unbuilt source tree, `spm` compiles it in the parent process
+  into a private temporary directory (static build first, then dynamic, each
+  verified by executing `package-identity 1.0 1`), reuses that helper for the
+  invocation, and removes the directory on exit. It is invoked read-only and
+  never mutates the target root or database.
 - At transaction start `spm` copies the resolved helper into a private
   host-side directory created with `mktemp -d` (`0700`, outside
   `TARGET_ROOT`) and uses that pinned copy for every later barrier. The temp

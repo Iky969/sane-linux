@@ -158,6 +158,8 @@ LOCK_FILE="${SPM_DB_DIR}/spm.lock"
 VALIDATE_SOURCE_TMP=""
 PLAN_TMP=""
 SPM_RESOLVE_TX_HELPER=""
+SPM_RESOLVE_AUTO_DIR=""
+SPM_RESOLVE_HELPER_RESOLVED=""
 
 # Locking management (issue 109): exactly one mechanism, Linux flock(2) via
 # flock(1) on the persistent lock file under the target database directory.
@@ -278,6 +280,7 @@ spm_resolve_helper() {
     # installed helper while a multi-package plan is still being applied.
     if [ -n "${SPM_RESOLVE_TX_HELPER:-}" ] && \
        [ -f "$SPM_RESOLVE_TX_HELPER" ] && [ -x "$SPM_RESOLVE_TX_HELPER" ]; then
+        SPM_RESOLVE_HELPER_RESOLVED="$SPM_RESOLVE_TX_HELPER"
         printf '%s\n' "$SPM_RESOLVE_TX_HELPER"
         return 0
     fi
@@ -308,20 +311,42 @@ spm_resolve_helper() {
         elif [ -n "$sdir" ] && [ -f "$sdir/../packages/spm/spm-resolve.c" ]; then
             # Running directly from an unbuilt source tree: compile the host
             # helper into a private temp directory (never into the target root).
+            # Reuse the parent-owned temporary directory when already compiled;
+            # prefer a static build (like build-package.sh) and verify it runs.
             local cc_bin="${CC:-cc}" auto_base="" auto_dir="" auto_bin=""
-            if command -v "$cc_bin" >/dev/null 2>&1; then
-                auto_base="$(host_pin_temp_base 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")"
-                auto_dir="$(mktemp -d "$auto_base/spm-resolve-auto.XXXXXX" 2>/dev/null || true)"
+            auto_dir="${SPM_RESOLVE_AUTO_DIR:-}"
+            auto_bin="${auto_dir:+$auto_dir/spm-resolve}"
+            if [ -z "$auto_bin" ] || [ ! -f "$auto_bin" ] || [ ! -x "$auto_bin" ]; then
                 if [ -n "$auto_dir" ]; then
-                    auto_bin="$auto_dir/spm-resolve"
-                    if "$cc_bin" -O2 -Wall -Wextra -Werror -std=c11 \
-                        "$sdir/../packages/spm/spm-resolve.c" -o "$auto_bin" >/dev/null 2>&1; then
-                        chmod 700 "$auto_bin" 2>/dev/null || true
-                        candidate="$auto_bin"
-                    else
-                        rm -rf "$auto_dir" 2>/dev/null || true
+                    rm -rf "$auto_dir" 2>/dev/null || true
+                fi
+                auto_dir=""
+                auto_bin=""
+                if command -v "$cc_bin" >/dev/null 2>&1; then
+                    auto_base="$(host_pin_temp_base 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")"
+                    auto_dir="$(mktemp -d "$auto_base/spm-resolve-auto.XXXXXX" 2>/dev/null || true)"
+                    if [ -n "$auto_dir" ]; then
+                        auto_bin="$auto_dir/spm-resolve"
+                        if "$cc_bin" -O2 -Wall -Wextra -Werror -std=c11 -static \
+                            "$sdir/../packages/spm/spm-resolve.c" -o "$auto_bin" >/dev/null 2>&1 && \
+                           chmod 700 "$auto_bin" 2>/dev/null && \
+                           "$auto_bin" package-identity 1.0 1 >/dev/null 2>&1; then
+                            SPM_RESOLVE_AUTO_DIR="$auto_dir"
+                        elif "$cc_bin" -O2 -Wall -Wextra -Werror -std=c11 \
+                            "$sdir/../packages/spm/spm-resolve.c" -o "$auto_bin" >/dev/null 2>&1 && \
+                             chmod 700 "$auto_bin" 2>/dev/null && \
+                             "$auto_bin" package-identity 1.0 1 >/dev/null 2>&1; then
+                            SPM_RESOLVE_AUTO_DIR="$auto_dir"
+                        else
+                            rm -rf "$auto_dir" 2>/dev/null || true
+                            auto_dir=""
+                            auto_bin=""
+                        fi
                     fi
                 fi
+            fi
+            if [ -n "$auto_bin" ] && [ -x "$auto_bin" ]; then
+                candidate="$auto_bin"
             fi
         fi
     fi
@@ -348,7 +373,20 @@ spm_resolve_helper() {
             ;;
     esac
     [ -f "$resolved" ] && [ -x "$resolved" ] || return 1
+    SPM_RESOLVE_HELPER_RESOLVED="$resolved"
     printf '%s\n' "$resolved"
+}
+
+# Resolve the resolver helper once in the parent process and export the result
+# so command-substitution children reuse it. When running from an unbuilt
+# source tree this also creates the temporary helper in the parent, letting
+# cleanup_all() remove the whole directory on exit.
+prepare_resolver_helper() {
+    SPM_RESOLVE_HELPER_RESOLVED=""
+    spm_resolve_helper >/dev/null || return 1
+    SPM_RESOLVE_BIN="$SPM_RESOLVE_HELPER_RESOLVED"
+    export SPM_RESOLVE_BIN
+    return 0
 }
 
 SPM_RESOLVE_BIN=""
@@ -1281,6 +1319,10 @@ cleanup_all() {
     if [ -n "${SPM_FSYNC_PIN_DIR:-}" ]; then
         rm -rf "$SPM_FSYNC_PIN_DIR" 2>/dev/null || true
         SPM_FSYNC_PIN_DIR=""
+    fi
+    if [ -n "${SPM_RESOLVE_AUTO_DIR:-}" ]; then
+        rm -rf "$SPM_RESOLVE_AUTO_DIR" 2>/dev/null || true
+        SPM_RESOLVE_AUTO_DIR=""
     fi
     SPM_FSYNC_TX_HELPER=""
     SPM_RESOLVE_TX_HELPER=""
@@ -2533,6 +2575,8 @@ cmd_init() {
 cmd_list() {
     acquire_shared_lock
     refuse_pending_transactions
+    prepare_resolver_helper || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
     if [ -d "$INSTALLED_DIR" ]; then
         for pdir in "$INSTALLED_DIR"/*; do
             [ -d "$pdir" ] || continue
@@ -2587,6 +2631,8 @@ cmd_info() {
     local pmanifest="$pdir/package"
 
     [ -d "$pdir" ] && [ -f "$pmanifest" ] || die "Package '$pkg_name' is not installed"
+    prepare_resolver_helper || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
 
     local name version release arch description base deps epoch
     name="$(get_val "$pmanifest" "name")"
@@ -2685,6 +2731,8 @@ cmd_query() {
 
     if [ -n "$owner_pkg" ]; then
         printf '%s is provided by %s\n' "$query_path" "$owner_pkg"
+        prepare_resolver_helper || \
+            die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
         local broken_lines="" broken_rc=0 owner_broken_line="" broken_names=""
         local state_out="" state_rc=0
         broken_lines="$(installed_broken_lines 2>/dev/null)" || broken_rc=$?
@@ -2727,6 +2775,14 @@ archive_preflight_check() {
         local dup_member
         dup_member="$(tar -tf "$archive_file" 2>/dev/null | sed -e 's|/\+$||' -e ':a;s|/\./|/|g;ta' | LC_ALL=C sort | uniq -d | head -n 1 || true)"
         die "Archive contains duplicate member path: $dup_member"
+    fi
+
+    # .META/depends is reserved metadata and may only be a regular file.
+    if tar -tf "$archive_file" 2>/dev/null | grep -qE '^\./\.META/depends($|/)'; then
+        if ! tar -tf "$archive_file" 2>/dev/null | grep -qxF './.META/depends' || \
+           tar -tvf "$archive_file" 2>/dev/null | grep -qE '^d.* \./\.META/depends/?$'; then
+            die "Archive .META/depends must be a regular file: $archive_file"
+        fi
     fi
 
     # Pre-extraction inspection: reject hardlinks (GNU 'h' and BusyBox '-... -> ...'),
@@ -2796,6 +2852,12 @@ inspect_archive_metadata() {
 
     tar -xOf "$archive_file" ./.META/package > "$workdir/package" 2>/dev/null || \
         die "Archive is missing mandatory .META/package"
+    if tar -tf "$archive_file" 2>/dev/null | grep -qE '^\./\.META/depends($|/)'; then
+        if ! tar -tf "$archive_file" 2>/dev/null | grep -qxF './.META/depends' || \
+           tar -tvf "$archive_file" 2>/dev/null | grep -qE '^d.* \./\.META/depends/?$'; then
+            die "Archive .META/depends must be a regular file: $archive_file"
+        fi
+    fi
     if tar -tf "$archive_file" 2>/dev/null | grep -qxF './.META/depends'; then
         tar -xOf "$archive_file" ./.META/depends > "$workdir/depends" 2>/dev/null || \
             die "Cannot read .META/depends from archive: $archive_file"
@@ -2981,8 +3043,9 @@ cmd_install() {
     PLAN_TMP="$(mktemp -d "$plan_base/spm-plan.XXXXXX")" || \
         die "Cannot create resolver plan directory"
     local pinned_resolve=""
-    pinned_resolve="$(spm_resolve_helper)" || \
+    prepare_resolver_helper || \
         die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
+    pinned_resolve="$SPM_RESOLVE_BIN"
     cp -p "$pinned_resolve" "$PLAN_TMP/spm-resolve" || \
         die "Cannot pin dependency resolver helper"
     if command -v chmod >/dev/null 2>&1; then
@@ -2991,15 +3054,21 @@ cmd_install() {
     fi
     SPM_RESOLVE_TX_HELPER="$PLAN_TMP/spm-resolve"
 
-    local idx=0 archive_file workdir=""
+    local idx=0 archive_file workdir="" private_archive=""
     for archive in "$@"; do
         archive_file="$(cd "$(dirname "$archive")" && pwd -P)/$(basename "$archive")"
         idx=$((idx + 1))
         workdir="$PLAN_TMP/pkg-$idx"
+        mkdir -p "$workdir" || die "Cannot create plan directory: $workdir"
+        # Use one private copy for planning, verification and application so a
+        # replacement of the original path cannot change the bytes applied.
+        private_archive="$workdir/archive.spm"
+        cp -p "$archive_file" "$private_archive" || \
+            die "Cannot copy package archive into private plan directory: $archive_file"
         log "Step 1/6: Verifying archive format and security invariants..."
-        archive_preflight_check "$archive_file"
+        archive_preflight_check "$private_archive"
         log "Step 2/6: Validating package metadata and dependencies..."
-        inspect_archive_metadata "$archive_file" "$workdir"
+        inspect_archive_metadata "$private_archive" "$workdir"
     done
 
     # Resolution happens only after the exclusive lock and journal recovery.
@@ -3778,6 +3847,8 @@ cmd_remove() {
     # Check reverse dependencies using the authoritative installed depends
     # constraints (same grammar parser as install/resolver). rdeps is only a
     # lookup index and may be stale.
+    prepare_resolver_helper || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
     local dependent_lines=""
     dependent_lines="$(resolve_exec dependents "$INSTALLED_DIR" "$pkg_name")" || {
         release_lock
@@ -4107,9 +4178,14 @@ cmd_validate_source() {
     [ ! -L "$source_dir/.META/package" ] || die "Source .META/package must not be a symlink"
     [ -f "$source_dir/.META/package" ] || die "Source missing mandatory .META/package"
     [ ! -L "$source_dir/.META/depends" ] || die "Source .META/depends must not be a symlink"
+    if [ -e "$source_dir/.META/depends" ] && [ ! -f "$source_dir/.META/depends" ]; then
+        die "Source .META/depends must be a regular file"
+    fi
 
     # Shared metadata grammar validation (read-only): manifest structure,
     # version identity, dependency constraints and canonical .META/depends.
+    prepare_resolver_helper || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
     resolve_exec validate-manifest "$source_dir/.META/package" || exit 1
     local sv_name sv_version sv_release sv_epoch sv_arch sv_base sv_desc
     sv_name="$(get_val "$source_dir/.META/package" "name")"
@@ -4130,7 +4206,9 @@ cmd_validate_source() {
     [ "$sv_base" = "true" ] || [ "$sv_base" = "false" ] || die "Invalid base flag '$sv_base' (must be 'true' or 'false')"
     resolve_exec package-identity "$sv_version" "$sv_release" "$sv_epoch" >/dev/null || exit 1
     if [ -f "$source_dir/.META/depends" ]; then
-        resolve_exec validate-install-depends "$source_dir/.META/depends" || exit 1
+        # Source .META/depends may be noncanonical (for example unsorted
+        # constrained lines); build-package.sh canonicalizes it before packing,
+        # and archives are validated strictly at install time.
         local sv_mdeps sv_fdeps
         sv_mdeps="$(resolve_exec manifest-dependencies "$source_dir/.META/package")" || exit 1
         sv_fdeps="$(resolve_exec normalize-dependencies "$source_dir/.META/depends")" || exit 1
@@ -4212,8 +4290,9 @@ cmd_check_helper() {
         fi
         die "durability helper failed to execute: $helper (exit $rc)"
     fi
-    rhelper="$(spm_resolve_helper)" || \
+    spm_resolve_helper >/dev/null || \
         die "dependency resolver helper 'spm-resolve' not found or not executable"
+    rhelper="$SPM_RESOLVE_HELPER_RESOLVED"
     rout="$("$rhelper" package-identity 1.0 1 2>&1)" || rrc=$?
     if [ "$rrc" -ne 0 ]; then
         if [ -n "$rout" ]; then

@@ -1739,21 +1739,27 @@ static void format_option_ident(const Resolver *r, const Package *p, const Optio
 static void format_candidate_list(const Resolver *r, const Package *p, char *buf, size_t n)
 {
     size_t i, off = 0;
+    if (n == 0)
+        return;
     if (p->nc == 0) {
         snprintf(buf, n, "(none)");
         return;
     }
     buf[0] = '\0';
-    for (i = 0; i < p->nc; i++) {
+    for (i = 0; i < p->nc && off + 1 < n; i++) {
         const Option *o = &p->cands[i];
         char id[512];
+        int written;
         format_option_ident(r, p, o, id, sizeof(id));
-        if (o->corrupt)
-            off += (size_t)snprintf(buf + off, off < n ? n - off : 0,
-                                    "%s%s [corrupt]", i ? ", " : "", id);
-        else
-            off += (size_t)snprintf(buf + off, off < n ? n - off : 0,
-                                    "%s%s", i ? ", " : "", id);
+        written = snprintf(buf + off, n - off, "%s%s%s",
+                            i ? ", " : "", id, o->corrupt ? " [corrupt]" : "");
+        if (written < 0)
+            break;
+        if ((size_t)written >= n - off) {
+            off = n - 1;
+            break;
+        }
+        off += (size_t)written;
     }
 }
 
@@ -2818,6 +2824,232 @@ static const char *plan_action(const Package *p, const Option *cur)
     return "upgrade";
 }
 
+static void print_plan_node(const Resolver *r, const int *assign, int pick)
+{
+    Package *p = &r->pkgs[pick];
+    int a = assign[pick];
+    const Option *cur;
+    const char *action;
+    if (a == -2) {
+        cur = &p->installed;
+        action = "keep";
+    } else {
+        cur = &p->cands[a];
+        action = plan_action(p, cur);
+    }
+    printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+           action, p->name, cur->ver.epoch, cur->ver.upstream,
+           cur->ver.release, cur->arch ? cur->arch : "-",
+           a == -2 ? "-" : (cur->source ? cur->source : "-"),
+           a == -2 ? "-" : (cur->hash ? cur->hash : "-"),
+           p->has_installed ? p->installed.ver.epoch : "-",
+           p->has_installed ? p->installed.ver.upstream : "-",
+           p->has_installed ? p->installed.ver.release : "-",
+           p->has_installed && p->installed.arch ? p->installed.arch : "-");
+}
+
+/*
+ * Emit every remaining selected node in dependency-first order, collapsing
+ * strongly connected components. Tolerated pre-existing cycles are emitted as
+ * one component once their external dependencies are done, and descendants of
+ * those cycles keep topological order.
+ */
+static void emit_remaining_components(const Resolver *r, const int *assign,
+                                       const unsigned char *selected,
+                                       unsigned char *done,
+                                       int **adj, const size_t *adjn)
+{
+    size_t n = r->npkgs;
+    size_t i, j, sp = 0, order_n = 0;
+    unsigned char *state = xcalloc(n ? n : 1, 1);
+    size_t *edge_idx = xcalloc(n ? n : 1, sizeof(size_t));
+    int *stack = xmalloc((n ? n : 1) * sizeof(int));
+    int *order = xmalloc((n ? n : 1) * sizeof(int));
+
+    /* First pass: finishing order over the remaining selected graph. */
+    for (i = 0; i < n; i++) {
+        if (!selected[i] || done[i] || state[i] != 0)
+            continue;
+        sp = 0;
+        stack[sp++] = (int)i;
+        state[i] = 1;
+        while (sp > 0) {
+            int u = stack[sp - 1];
+            int v = -1;
+            while (edge_idx[u] < adjn[u]) {
+                int cand = adj[u][edge_idx[u]++];
+                if (!selected[cand] || done[cand])
+                    continue;
+                v = cand;
+                break;
+            }
+            if (v < 0) {
+                state[u] = 2;
+                order[order_n++] = u;
+                sp--;
+            } else if (state[v] == 0) {
+                state[v] = 1;
+                stack[sp++] = v;
+            }
+        }
+    }
+
+    /* Reverse adjacency for the second pass. */
+    int **radj = xcalloc(n ? n : 1, sizeof(*radj));
+    size_t *radjn = xcalloc(n ? n : 1, sizeof(*radjn));
+    size_t *radjcap = xcalloc(n ? n : 1, sizeof(*radjcap));
+    for (i = 0; i < n; i++) {
+        if (!selected[i] || done[i])
+            continue;
+        for (j = 0; j < adjn[i]; j++) {
+            int v = adj[i][j];
+            if (!selected[v] || done[v])
+                continue;
+            if (radjn[v] == radjcap[v]) {
+                radjcap[v] = radjcap[v] ? radjcap[v] * 2 : 4;
+                radj[v] = xrealloc(radj[v], radjcap[v] * sizeof(*radj[v]));
+            }
+            radj[v][radjn[v]++] = (int)i;
+        }
+    }
+
+    int *comp = xmalloc((n ? n : 1) * sizeof(int));
+    for (i = 0; i < n; i++)
+        comp[i] = -1;
+    int ncomp = 0;
+    for (i = order_n; i > 0; i--) {
+        int start = order[i - 1];
+        if (comp[start] != -1)
+            continue;
+        int cid = ncomp++;
+        sp = 0;
+        stack[sp++] = start;
+        comp[start] = cid;
+        while (sp > 0) {
+            int u = stack[--sp];
+            for (j = 0; j < radjn[u]; j++) {
+                int v = radj[u][j];
+                if (comp[v] == -1) {
+                    comp[v] = cid;
+                    stack[sp++] = v;
+                }
+            }
+        }
+    }
+
+    /* Component membership lists in ascending package index order. */
+    int *comp_head = xmalloc((ncomp ? ncomp : 1) * sizeof(int));
+    int *comp_tail = xmalloc((ncomp ? ncomp : 1) * sizeof(int));
+    int *comp_next = xmalloc((n ? n : 1) * sizeof(int));
+    size_t *comp_size = xcalloc(ncomp ? ncomp : 1, sizeof(size_t));
+    for (i = 0; i < (size_t)ncomp; i++) {
+        comp_head[i] = -1;
+        comp_tail[i] = -1;
+    }
+    for (i = 0; i < n; i++) {
+        int c;
+        if (!selected[i] || done[i])
+            continue;
+        c = comp[i];
+        comp_next[i] = -1;
+        if (comp_head[c] < 0) {
+            comp_head[c] = (int)i;
+            comp_tail[c] = (int)i;
+        } else {
+            comp_next[comp_tail[c]] = (int)i;
+            comp_tail[c] = (int)i;
+        }
+        comp_size[c]++;
+    }
+
+    /* Condensed component graph. */
+    int *cindeg = xcalloc(ncomp ? ncomp : 1, sizeof(int));
+    int **cadj = xcalloc(ncomp ? ncomp : 1, sizeof(*cadj));
+    size_t *cadjn = xcalloc(ncomp ? ncomp : 1, sizeof(*cadjn));
+    size_t *cadjcap = xcalloc(ncomp ? ncomp : 1, sizeof(*cadjcap));
+    int *mark = xcalloc(ncomp ? ncomp : 1, sizeof(int));
+    for (i = 0; i < n; i++) {
+        int cu;
+        if (!selected[i] || done[i])
+            continue;
+        cu = comp[i];
+        for (j = 0; j < adjn[i]; j++) {
+            int v = adj[i][j];
+            int cv;
+            if (!selected[v] || done[v])
+                continue;
+            cv = comp[v];
+            if (cu == cv || mark[cv] == cu + 1)
+                continue;
+            mark[cv] = cu + 1;
+            if (cadjn[cu] == cadjcap[cu]) {
+                cadjcap[cu] = cadjcap[cu] ? cadjcap[cu] * 2 : 4;
+                cadj[cu] = xrealloc(cadj[cu], cadjcap[cu] * sizeof(*cadj[cu]));
+            }
+            cadj[cu][cadjn[cu]++] = cv;
+            cindeg[cv]++;
+        }
+    }
+
+    /* Kahn over components, deterministic by smallest member index. */
+    size_t emitted = 0;
+    while (emitted < order_n) {
+        int pick = -1;
+        int c;
+        for (c = 0; c < ncomp; c++) {
+            if (comp_size[c] == 0 || cindeg[c] != 0)
+                continue;
+            if (pick < 0 || comp_head[c] < comp_head[pick])
+                pick = c;
+        }
+        if (pick < 0)
+            break;
+        {
+            int node;
+            for (node = comp_head[pick]; node >= 0; node = comp_next[node]) {
+                done[node] = 1;
+                print_plan_node(r, assign, node);
+                emitted++;
+            }
+        }
+        comp_size[pick] = 0;
+        for (j = 0; j < cadjn[pick]; j++) {
+            int cv = cadj[pick][j];
+            if (cindeg[cv] > 0)
+                cindeg[cv]--;
+        }
+    }
+    /* Safety net: emit anything left deterministically. */
+    for (i = 0; i < n; i++) {
+        if (selected[i] && !done[i]) {
+            done[i] = 1;
+            print_plan_node(r, assign, (int)i);
+        }
+    }
+
+    for (i = 0; i < n; i++)
+        free(radj[i]);
+    for (i = 0; i < (size_t)ncomp; i++)
+        free(cadj[i]);
+    free(radj);
+    free(radjn);
+    free(radjcap);
+    free(cadj);
+    free(cadjn);
+    free(cadjcap);
+    free(cindeg);
+    free(mark);
+    free(comp);
+    free(comp_head);
+    free(comp_tail);
+    free(comp_next);
+    free(comp_size);
+    free(state);
+    free(edge_idx);
+    free(stack);
+    free(order);
+}
+
 static void emit_plan(Search *s)
 {
     Resolver *r = s->r;
@@ -2866,67 +3098,25 @@ static void emit_plan(Search *s)
                 break;
             }
         }
-        if (pick < 0)
+        if (pick < 0) {
+            /* No zero-indegree node remains: tolerated pre-existing cycles and
+             * their descendants. Collapse SCCs and emit them dependency-first. */
+            emit_remaining_components(r, s->assign, selected, done, adj, adjn);
             break;
+        }
         done[pick] = 1;
         for (j = 0; j < adjn[pick]; j++) {
             int v = adj[pick][j];
             if (indeg[v] > 0)
                 indeg[v]--;
         }
-        {
-            Package *p = &r->pkgs[pick];
-            int a = s->assign[pick];
-            const Option *cur;
-            const char *action;
-            if (a == -2) {
-                cur = &p->installed;
-                action = "keep";
-            } else {
-                cur = &p->cands[a];
-                action = plan_action(p, cur);
-            }
-            printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-                   action, p->name, cur->ver.epoch, cur->ver.upstream,
-                   cur->ver.release, cur->arch ? cur->arch : "-",
-                   a == -2 ? "-" : (cur->source ? cur->source : "-"),
-                   a == -2 ? "-" : (cur->hash ? cur->hash : "-"),
-                   p->has_installed ? p->installed.ver.epoch : "-",
-                   p->has_installed ? p->installed.ver.upstream : "-",
-                   p->has_installed ? p->installed.ver.release : "-",
-                   p->has_installed && p->installed.arch ? p->installed.arch : "-");
-        }
+        print_plan_node(r, s->assign, pick);
     }
-    /* Remaining nodes are existing all-kept cycles: deterministic name order. */
+    /* Safety net: any node left after cycle-breaking is emitted deterministically. */
     for (i = 0; i < r->npkgs; i++) {
-        Package *p;
-        int a;
-        const Option *cur;
-        if (!selected[i] || done[i])
-            continue;
-        p = &r->pkgs[i];
-        a = s->assign[i];
-        if (a == -2) {
-            cur = &p->installed;
-            printf("keep\t%s\t%s\t%s\t%s\t%s\t-\t-\t%s\t%s\t%s\t%s\n",
-                   p->name, cur->ver.epoch, cur->ver.upstream, cur->ver.release,
-                   cur->arch ? cur->arch : "-",
-                   p->has_installed ? p->installed.ver.epoch : "-",
-                   p->has_installed ? p->installed.ver.upstream : "-",
-                   p->has_installed ? p->installed.ver.release : "-",
-                   p->has_installed && p->installed.arch ? p->installed.arch : "-");
-        } else {
-            const char *action;
-            cur = &p->cands[a];
-            action = plan_action(p, cur);
-            printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-                   action, p->name, cur->ver.epoch, cur->ver.upstream,
-                   cur->ver.release, cur->arch ? cur->arch : "-",
-                   cur->source ? cur->source : "-", cur->hash ? cur->hash : "-",
-                   p->has_installed ? p->installed.ver.epoch : "-",
-                   p->has_installed ? p->installed.ver.upstream : "-",
-                   p->has_installed ? p->installed.ver.release : "-",
-                   p->has_installed && p->installed.arch ? p->installed.arch : "-");
+        if (selected[i] && !done[i]) {
+            done[i] = 1;
+            print_plan_node(r, s->assign, (int)i);
         }
     }
     /* Removed packages are emitted last (after any changed dependents). */
@@ -3699,6 +3889,13 @@ static int installed_record_health(const InstalledRecord *recs, size_t n,
         const Constraint *dep = &pkg->deps.v[d];
         const InstalledRecord *target = NULL;
         char depver[512];
+        if (strcmp(dep->name, pkg->name) == 0) {
+            snprintf(category, catcap, "SELF_DEPENDENCY");
+            snprintf(detail, detcap,
+                     "%s=%s declares a dependency on itself (%s)",
+                     pkg->name, pkgver, dep->raw);
+            return 0;
+        }
         for (i = 0; i < n; i++) {
             if (strcmp(recs[i].name, dep->name) == 0) {
                 target = &recs[i];
