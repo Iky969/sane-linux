@@ -7896,9 +7896,14 @@ test_lock_busybox_flock_audit() {
         test_fail "L12" "image/installer do not probe the installed BusyBox inside chroot"
         return
     fi
-    if ! grep -qF '$SUDO chroot "$MNT_DIR/root" /bin/sh' "$REPO_ROOT/scripts/make-image.sh" ||
-       ! grep -qF 'chroot "$TARGET_ROOT" /bin/sh' "$REPO_ROOT/scripts/sane-install.sh"; then
+    if ! grep -qF 'guest_chroot "$MNT_DIR/root" /bin/sh' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'guest_chroot "$TARGET_ROOT" /bin/sh' "$REPO_ROOT/scripts/sane-install.sh"; then
         test_fail "L12" "image/installer do not open the flock probe descriptor inside the chroot shell"
+        return
+    fi
+    if ! grep -qF 'busybox chroot "$@"' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'busybox chroot "$@"' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer lack the BusyBox chroot fallback for installed systems"
         return
     fi
     local l12_script

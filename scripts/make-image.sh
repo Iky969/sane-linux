@@ -546,6 +546,19 @@ fi
 $SUDO mkdir -p "$MNT_DIR/root"/{boot,proc,sys,dev,run,tmp,root,home,etc}
 $SUDO chmod 1777 "$MNT_DIR/root/tmp"
 
+# Run guest-namespace probes through chroot(8), falling back to BusyBox's
+# chroot applet on hosts (such as an installed S.A.N.E system) that do not
+# symlink util-linux chroot into PATH.
+guest_chroot() {
+    if $SUDO sh -c 'command -v chroot >/dev/null 2>&1'; then
+        $SUDO chroot "$@"
+    elif [ -x /bin/busybox ] && /bin/busybox --list 2>/dev/null | grep -qx chroot; then
+        $SUDO /bin/busybox chroot "$@"
+    else
+        die "chroot is required to validate the installed root"
+    fi
+}
+
 # The persistent root gets its BusyBox from the installed package set, which
 # can differ from the initramfs BusyBox checked above. Prove inside chroot that
 # the installed guest runtime provides the flock applet, a working /bin/flock,
@@ -554,13 +567,13 @@ $SUDO chmod 1777 "$MNT_DIR/root/tmp"
 # the guest namespace prevents guest-absolute symlinks from resolving against
 # the build host, and the probe file lives in a private mktemp directory rather
 # than at a predictable path in the world-writable guest /tmp.
-if ! $SUDO chroot "$MNT_DIR/root" /bin/busybox --list >/dev/null 2>&1; then
+if ! guest_chroot "$MNT_DIR/root" /bin/busybox --list >/dev/null 2>&1; then
     die "Installed root is missing executable /bin/busybox"
 fi
-if ! $SUDO chroot "$MNT_DIR/root" /bin/busybox --list 2>/dev/null | grep -qx flock; then
+if ! guest_chroot "$MNT_DIR/root" /bin/busybox --list 2>/dev/null | grep -qx flock; then
     die "Installed root BusyBox lacks the flock applet required by spm"
 fi
-if ! $SUDO chroot "$MNT_DIR/root" /bin/sh >/dev/null 2>&1 <<'GUEST_FLOCK_PROBE'
+if ! guest_chroot "$MNT_DIR/root" /bin/sh >/dev/null 2>&1 <<'GUEST_FLOCK_PROBE'
 set -e
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 probe_dir=$(mktemp -d /tmp/spm-flock-preflight.XXXXXX)

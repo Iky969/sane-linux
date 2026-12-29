@@ -699,6 +699,20 @@ mkdir -p "$TARGET_ROOT/boot" "$TARGET_ROOT/proc" "$TARGET_ROOT/sys" "$TARGET_ROO
          "$TARGET_ROOT/run" "$TARGET_ROOT/tmp" "$TARGET_ROOT/root" "$TARGET_ROOT/home" "$TARGET_ROOT/etc"
 chmod 1777 "$TARGET_ROOT/tmp"
 
+# Run guest-namespace probes through chroot(8), falling back to BusyBox's
+# chroot applet on an installed S.A.N.E system that does not symlink
+# util-linux chroot into PATH.
+GUEST_CHROOT_BIN=$(find_tool chroot /usr/sbin/chroot /sbin/chroot /usr/bin/chroot /bin/chroot || true)
+guest_chroot() {
+    if [ -n "$GUEST_CHROOT_BIN" ]; then
+        "$GUEST_CHROOT_BIN" "$@"
+    elif [ -x /bin/busybox ] && /bin/busybox --list 2>/dev/null | grep -qx chroot; then
+        /bin/busybox chroot "$@"
+    else
+        die "chroot is required to validate the installed root"
+    fi
+}
+
 # The installed system gets its BusyBox from the package set, not from this
 # host. Prove inside chroot that the target root provides the flock applet, a
 # working /bin/flock, and a working effective flock on the boot service PATH
@@ -706,13 +720,13 @@ chmod 1777 "$TARGET_ROOT/tmp"
 # prevents guest-absolute symlinks from resolving against the installer host,
 # and the probe file lives in a private mktemp directory rather than at a
 # predictable path in the world-writable target /tmp.
-if ! chroot "$TARGET_ROOT" /bin/busybox --list >/dev/null 2>&1; then
+if ! guest_chroot "$TARGET_ROOT" /bin/busybox --list >/dev/null 2>&1; then
     die "Installed root is missing executable /bin/busybox"
 fi
-if ! chroot "$TARGET_ROOT" /bin/busybox --list 2>/dev/null | grep -qx flock; then
+if ! guest_chroot "$TARGET_ROOT" /bin/busybox --list 2>/dev/null | grep -qx flock; then
     die "Installed root BusyBox lacks the flock applet required by spm"
 fi
-if ! chroot "$TARGET_ROOT" /bin/sh >/dev/null 2>&1 <<'GUEST_FLOCK_PROBE'
+if ! guest_chroot "$TARGET_ROOT" /bin/sh >/dev/null 2>&1 <<'GUEST_FLOCK_PROBE'
 set -e
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 probe_dir=$(mktemp -d /tmp/spm-flock-preflight.XXXXXX)
