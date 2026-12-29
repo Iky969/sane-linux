@@ -1,0 +1,542 @@
+#!/usr/bin/env bash
+# scripts/test-spm-deps.sh -- issue #123 tests for dependency grammar,
+# version identity/comparator, pure resolver, legacy compatibility and
+# multi-archive install/remove integration.
+set -u
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+SPM_BIN="$REPO_ROOT/scripts/spm"
+TEST_TMP="$(mktemp -d /tmp/sane-spm-deps-test-XXXXXX)"
+trap 'rm -rf "$TEST_TMP"' EXIT INT TERM
+
+PASS=0
+FAIL=0
+ok()   { PASS=$((PASS + 1)); printf '[PASS] %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf '[FAIL] %s: %s\n' "$1" "${2:-assertion failed}" >&2; }
+
+CC="${CC:-cc}"
+"$CC" -O2 -Wall -Wextra -Werror -std=c11 \
+    "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$TEST_TMP/spm-resolve" || exit 1
+"$CC" -O2 -Wall -Wextra -Werror -std=c11 \
+    "$REPO_ROOT/packages/spm/spm-fsync.c" -o "$TEST_TMP/spm-fsync" || exit 1
+export SPM_RESOLVE_HELPER="$TEST_TMP/spm-resolve"
+export SPM_FSYNC_HELPER="$TEST_TMP/spm-fsync"
+RESOLVE="$TEST_TMP/spm-resolve"
+
+cat > "$TEST_TMP/mkpkg.py" <<'PYEOF'
+import sys, os, io, tarfile, hashlib
+
+def make(out, name, version, release, arch, base, desc, deps_raw, payload=None):
+    if payload is None:
+        payload = {f"usr/bin/{name}": f"{name} {version}-{release}\n"}
+    dirs = set()
+    for p in payload:
+        parts = p.split('/')
+        for i in range(1, len(parts)):
+            dirs.add('/'.join(parts[:i]) + '/')
+    files_txt = "".join(p + "\n" for p in sorted(dirs | set(payload)))
+    if os.environ.get("BAD_SHA") == "1":
+        first = sorted(payload)[0]
+        sha_txt = f"{'0'*64}  {first}\n"
+    else:
+        sha_txt = "".join(
+            f"{hashlib.sha256(v.encode() if isinstance(v,str) else v).hexdigest()}  {p}\n"
+            for p, v in sorted(payload.items()))
+    deps = [d for d in deps_raw.splitlines() if d.strip() != ""]
+    pkg_txt = f"name={name}\nversion={version}\nrelease={release}\narch={arch}\ndescription={desc}\n"
+    mdeps = os.environ.get("MANIFEST_DEPS")
+    if mdeps is None:
+        if deps:
+            pkg_txt += "dependencies=" + ",".join(deps) + "\n"
+    elif mdeps != "-":
+        pkg_txt += "dependencies=" + mdeps + "\n"
+    pkg_txt += f"base={'true' if base == 'true' else 'false'}\n"
+    depends_txt = "".join(d + "\n" for d in deps)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+        for n, c in [("./.META/package", pkg_txt), ("./.META/files", files_txt),
+                      ("./.META/depends", depends_txt), ("./.META/sha256", sha_txt)]:
+            b = c.encode()
+            ti = tarfile.TarInfo(n); ti.size = len(b); ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(b))
+        for d in sorted(dirs):
+            ti = tarfile.TarInfo("./x/" + d); ti.type = tarfile.DIRTYPE; ti.mode = 0o755
+            tf.addfile(ti)
+        for p, v in sorted(payload.items()):
+            b = v.encode() if isinstance(v, str) else v
+            ti = tarfile.TarInfo("./x/" + p); ti.size = len(b); ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(b))
+    with open(out, "wb") as f:
+        f.write(buf.getvalue())
+
+out, name, version, release, arch, base, desc, deps_raw = sys.argv[1:9]
+make(out, name, version, release, arch, base, desc, deps_raw)
+PYEOF
+
+mkpkg() { python3 "$TEST_TMP/mkpkg.py" "$@"; }
+run_spm() { sh "$SPM_BIN" "$@"; }
+
+# -----------------------------------------------------------------------------
+# 1. Parser grammar
+# -----------------------------------------------------------------------------
+{
+    printf 'busybox\nmusl<1.3.0-1\nmusl>=1.2.5-1\npkg=1:2.0.0-3\n' > "$TEST_TMP/good.depends"
+    if "$RESOLVE" validate-depends "$TEST_TMP/good.depends" >/dev/null 2>&1 &&
+       "$RESOLVE" normalize-dependencies "$TEST_TMP/good.depends" > "$TEST_TMP/norm.depends" &&
+       cmp -s "$TEST_TMP/good.depends" "$TEST_TMP/norm.depends"; then
+        ok "canonical .META/depends accepted (sorted, range, epoch, bare legacy)"
+    else
+        bad "canonical .META/depends accepted" "validate/normalize failed"
+    fi
+}
+check_reject() {
+    local label="$1" content="$2" expect="${3:-}"
+    printf '%b' "$content" > "$TEST_TMP/bad.depends"
+    local err="" rc=0
+    err="$("$RESOLVE" validate-depends "$TEST_TMP/bad.depends" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] && { [ -z "$expect" ] || printf '%s\n' "$err" | grep -qF "$expect"; }; then
+        ok "parser rejects $label"
+    else
+        bad "parser rejects $label" "rc=$rc err=$err"
+    fi
+}
+check_reject "whitespace" 'musl >=1.2.5-1\n' "Whitespace"
+check_reject "unknown operator !=" 'musl!=1.2.5-1\n' "Unsupported dependency operator"
+check_reject "unknown operator ===" 'musl==1.2.5-1\n' "Unsupported dependency operator"
+check_reject "missing release" 'musl=1.2.5\n' "Invalid version"
+check_reject "invalid name" 'Musl>=1.2.5-1\n' "Invalid dependency name"
+check_reject "duplicate line" 'musl\nmusl\n' "Duplicate dependency"
+check_reject "contradictory duplicate" 'musl=1.2.5-1\nmusl=1.2.6-1\n' "Contradictory dependency constraints"
+check_reject "range contradiction" 'musl<1.0-1\nmusl>=2.0-1\n' "Contradictory dependency constraints"
+check_reject "unsorted lines" 'zlib\nbusybox\n' "not sorted"
+check_reject "OR operator" 'musl|glibc\n' "Unsupported dependency syntax"
+check_reject "comma" 'musl,busybox\n' "Unsupported dependency syntax"
+check_reject "parentheses" 'musl>=1.2.5-1)\n' "Unsupported dependency syntax"
+check_reject "comment" '#musl\n' "Unsupported dependency syntax"
+printf 'x%.0s' $(seq 1 700) > "$TEST_TMP/giant.depends"
+rc=0
+"$RESOLVE" validate-depends "$TEST_TMP/giant.depends" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && ok "parser rejects giant line" || bad "parser rejects giant line" "accepted"
+
+# Legacy unsorted bare names accepted only by install/legacy parser.
+printf 'zeta\nalpha\n' > "$TEST_TMP/legacy.depends"
+if "$RESOLVE" normalize-dependencies "$TEST_TMP/legacy.depends" 2>/dev/null | cmp -s - <(printf 'alpha\nzeta\n') &&
+   "$RESOLVE" validate-install-depends "$TEST_TMP/legacy.depends" >/dev/null 2>&1; then
+    ok "legacy name-only .META/depends accepted and normalized"
+else
+    bad "legacy name-only .META/depends accepted" "normalize/install failed"
+fi
+
+# Manifest parser strictness.
+printf 'name=ok\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' > "$TEST_TMP/good.manifest"
+if "$RESOLVE" validate-manifest "$TEST_TMP/good.manifest" >/dev/null 2>&1; then
+    ok "valid manifest accepted"
+else
+    bad "valid manifest accepted" "rejected"
+fi
+printf 'name=ok\nname=dup\nversion=1.0\n' > "$TEST_TMP/dup.manifest"
+rc2=0
+err="$("$RESOLVE" validate-manifest "$TEST_TMP/dup.manifest" 2>&1)" || rc2=$?
+if [ "$rc2" -ne 0 ] && printf '%s\n' "$err" | grep -q "duplicate key"; then
+    ok "manifest duplicate key rejected"
+else
+    bad "manifest duplicate key rejected" "rc=$rc2 err=$err"
+fi
+
+# -----------------------------------------------------------------------------
+# 2. Comparator corpus + properties
+# -----------------------------------------------------------------------------
+check_cmp() {
+    local a="$1" b="$2" want="$3" got=""
+    got="$("$RESOLVE" compare "$a" "$b" 2>/dev/null)" || { bad "compare $a $b" "helper failed"; return; }
+    if [ "$got" = "$want" ]; then ok "compare $a $b = $want"; else bad "compare $a $b" "want $want got $got"; fi
+}
+check_cmp "1.9-1" "1.10-1" "-1"
+check_cmp "2026.9.1-1" "2026.12.29-1" "-1"
+check_cmp "1.0alpha-1" "1.0beta-1" "-1"
+check_cmp "1.0beta-1" "1.0rc1-1" "-1"
+check_cmp "1.0rc1-1" "1.0-1" "-1"
+check_cmp "1.0-1" "1.0_p1-1" "-1"
+check_cmp "1.0-1" "1.0+git20261229-1" "-1"
+check_cmp "1.0-1" "1.0-2" "-1"
+check_cmp "1:1.0-1" "2.0-1" "1"
+check_cmp "1.0-1" "1.0-1" "0"
+check_cmp "1.0.0-1" "1.0-1" "1"
+rc=0
+"$RESOLVE" compare "1.0-1" "1.0" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && ok "compare rejects missing release" || bad "compare rejects missing release" "accepted"
+python3 - "$RESOLVE" <<'PY' && ok "comparator property tests (reflexive, antisymmetric, transitive, stable sort)" || bad "comparator property tests" "failed"
+import random, subprocess, sys
+H=sys.argv[1]
+random.seed(1234)
+tokens=['0','1','2','9','10','99','alpha','beta','pre','rc','p','patch','post','dev','git','x','~']
+seps=['.','_','+','-']
+base=['1.2.5','2026.12.29','2.43','1.0rc1','1.0_alpha','1.0_p1','1.0+git20261229','1.0~rc1','1.0.dev1','1.0.0','1.0','1.0-rc1','1.0beta2','1.0post1','1.0.1','2.0','10.0']
+vers=list(base)
+while len(vers)<90:
+    n=random.randint(1,5)
+    parts=[random.choice(tokens) for _ in range(n)]
+    if parts[0]=='~': parts[0]='1'
+    v=''.join(p+(random.choice(seps) if i<n-1 else '') for i,p in enumerate(parts))
+    if v[0].isalnum() and v[-1].isalnum():
+        vers.append(v)
+full=[f'{v}-{random.choice(["1","2","10"])}' for v in vers]
+def cmp(a,b):
+    p=subprocess.run([H,'compare',a,b],capture_output=True,text=True)
+    assert p.returncode==0,(a,b,p.stderr)
+    return int(p.stdout.strip())
+assert len(set(full))==len(full)
+for a in full:
+    assert cmp(a,a)==0
+for a in full:
+    for b in random.sample(full,5):
+        ab=cmp(a,b); ba=cmp(b,a)
+        assert ab==-ba,(a,b,ab,ba)
+        assert (ab==0)==(a==b),(a,b)
+for _ in range(800):
+    a,b,c=random.sample(full,3)
+    ab=cmp(a,b); bc=cmp(b,c); ac=cmp(a,c)
+    if ab<0 and bc<0: assert ac<0,(a,b,c)
+    if ab==0 and bc==0: assert ac==0
+# deterministic sort
+s1=sorted(full,key=lambda x: 0) # placeholder
+def key(a):
+    # insertion sort using comparator via sorted wrapper
+    return a
+from functools import cmp_to_key
+r1=sorted(full,key=cmp_to_key(cmp))
+r2=sorted(full,key=cmp_to_key(cmp))
+assert r1==r2
+assert all(cmp(r1[i],r1[i+1])<0 for i in range(len(r1)-1))
+PY
+
+# -----------------------------------------------------------------------------
+# 3. Pure resolver fixtures
+# -----------------------------------------------------------------------------
+tab="$(printf '\t')"
+resolve_case() {
+    local label="$1" expect_rc="$2" input="$3" grep_expect="$4"
+    local out="" rc=0
+    out="$(printf '%s' "$input" | "$RESOLVE" resolve 2>&1)" || rc=$?
+    if [ "$rc" = "$expect_rc" ] && { [ -z "$grep_expect" ] || printf '%s\n' "$out" | grep -qF "$grep_expect"; }; then
+        ok "$label"
+    else
+        bad "$label" "rc=$rc expected=$expect_rc out=$out"
+    fi
+}
+
+backtrack_in="arch${tab}x86_64
+policy${tab}install
+request${tab}app
+candidate${tab}app${tab}0${tab}2.0${tab}1${tab}x86_64${tab}repo/app2${tab}h2${tab}ok
+cdep${tab}app${tab}0${tab}2.0${tab}1${tab}x86_64${tab}ghost>=1.0-1
+candidate${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}repo/app1${tab}h1${tab}ok
+cdep${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}lib>=1.0-1
+candidate${tab}lib${tab}0${tab}1.0${tab}1${tab}x86_64${tab}repo/lib${tab}hl${tab}ok
+"
+resolve_case "resolver backtracks from highest failing candidate to valid older one" 0 "$backtrack_in" "install${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64"
+out="$(printf '%s' "$backtrack_in" | "$RESOLVE" resolve)" && \
+    [ "$(printf '%s\n' "$out" | head -n1 | cut -f1,2)" = "install${tab}lib" ] && \
+    ok "resolver emits dependencies before dependents" || bad "resolver emits dependencies before dependents" "out=$out"
+
+keep_in="arch${tab}x86_64
+policy${tab}install
+request${tab}app
+installed${tab}lib${tab}0${tab}1.0${tab}1${tab}x86_64
+candidate${tab}lib${tab}0${tab}2.0${tab}1${tab}x86_64${tab}repo/lib2${tab}h2${tab}ok
+candidate${tab}lib${tab}0${tab}1.0${tab}1${tab}x86_64${tab}repo/lib1${tab}h1${tab}ok
+candidate${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}repo/app${tab}ha${tab}ok
+cdep${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}lib>=1.0-1
+"
+resolve_case "install policy keeps satisfying installed version (does not needlessly upgrade)" 0 "$keep_in" "keep${tab}lib"
+up_in="$(printf '%s' "$keep_in" | sed 's/policy\tinstall/policy\tupgrade/')"
+resolve_case "upgrade policy picks highest allowed candidate" 0 "$up_in" "upgrade${tab}lib"
+miss_in="arch${tab}x86_64
+request${tab}app
+candidate${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/app${tab}ha${tab}ok
+cdep${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}lib>=1.0-1
+"
+resolve_case "distinct MISSING_DEPENDENCY with request chain" 1 "$miss_in" "MISSING_DEPENDENCY"
+arch_in="arch${tab}x86_64
+request${tab}app
+candidate${tab}app${tab}0${tab}1.0${tab}1${tab}arm64${tab}src/app${tab}ha${tab}ok
+"
+resolve_case "distinct ARCH_MISMATCH" 1 "$arch_in" "ARCH_MISMATCH"
+corrupt_in="arch${tab}x86_64
+request${tab}app
+candidate${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/app${tab}ha${tab}corrupt${tab}sha mismatch
+"
+resolve_case "distinct CORRUPT_CANDIDATE" 1 "$corrupt_in" "CORRUPT_CANDIDATE"
+contra_in="arch${tab}x86_64
+request${tab}lib=2.0-1
+installed${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64
+idep${tab}app${tab}lib<2.0-1
+installed${tab}lib${tab}0${tab}1.0${tab}1${tab}x86_64
+candidate${tab}lib${tab}0${tab}2.0${tab}1${tab}x86_64${tab}src/lib${tab}hl${tab}ok
+"
+resolve_case "distinct CONTRADICTORY_CONSTRAINTS for upgrade outside dependent constraint" 1 "$contra_in" "CONTRADICTORY_CONSTRAINTS"
+cyc_in="arch${tab}x86_64
+request${tab}a=1.0-1
+candidate${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/a${tab}ha${tab}ok
+cdep${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}b
+candidate${tab}b${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/b${tab}hb${tab}ok
+cdep${tab}b${tab}0${tab}1.0${tab}1${tab}x86_64${tab}a
+"
+resolve_case "new cycle rejected" 1 "$cyc_in" "CYCLE"
+self_in="arch${tab}x86_64
+request${tab}a
+candidate${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/a${tab}ha${tab}ok
+cdep${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}a
+"
+resolve_case "self-dependency rejected" 1 "$self_in" "SELF_DEPENDENCY"
+amb_in="arch${tab}x86_64
+request${tab}a
+candidate${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/a${tab}ha${tab}ok
+candidate${tab}a${tab}0${tab}1.0${tab}1${tab}all${tab}src/a2${tab}hb${tab}ok
+"
+resolve_case "ambiguous same identity arch rejected" 1 "$amb_in" "AMBIGUOUS_CANDIDATE"
+limit_in="arch${tab}x86_64
+limit${tab}1
+request${tab}a
+candidate${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/a${tab}ha${tab}ok
+"
+resolve_case "search limit produces SEARCH_LIMIT" 1 "$limit_in" "SEARCH_LIMIT"
+old_cycle_in="arch${tab}x86_64
+policy${tab}install
+installed${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64
+idep${tab}a${tab}b
+installed${tab}b${tab}0${tab}1.0${tab}1${tab}x86_64
+idep${tab}b${tab}a
+request${tab}c
+candidate${tab}c${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/c${tab}hc${tab}ok
+"
+resolve_case "existing satisfied installed cycle tolerated for unrelated install" 0 "$old_cycle_in" "install${tab}c"
+range_in="arch${tab}x86_64
+policy${tab}install
+request${tab}app
+candidate${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/app${tab}ha${tab}ok
+cdep${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}lib>=1.0-1
+cdep${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64${tab}lib<2.0-1
+candidate${tab}lib${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/lib10${tab}h10${tab}ok
+candidate${tab}lib${tab}0${tab}1.5${tab}1${tab}x86_64${tab}src/lib15${tab}h15${tab}ok
+candidate${tab}lib${tab}0${tab}2.0${tab}1${tab}x86_64${tab}src/lib20${tab}h20${tab}ok
+"
+resolve_case "range satisfied and highest satisfying candidate selected" 0 "$range_in" "install${tab}lib${tab}0${tab}1.5${tab}1${tab}x86_64"
+err1="$(printf '%s' "$miss_in" | "$RESOLVE" resolve 2>&1)" || true
+err2="$(printf '%s' "$miss_in" | "$RESOLVE" resolve 2>&1)" || true
+[ "$err1" = "$err2" ] && ok "conflict chain deterministic across runs" || bad "conflict chain deterministic across runs" "diff"
+
+# -----------------------------------------------------------------------------
+# 4. spm integration
+# -----------------------------------------------------------------------------
+root1="$TEST_TMP/root1"
+run_spm init --root "$root1" >/dev/null 2>&1 || { bad "spm init" "failed"; exit 1; }
+mkpkg "$TEST_TMP/lib-1.0-1-x86_64.spm.tar.xz" lib 1.0 1 x86_64 false "lib 1.0" ""
+mkpkg "$TEST_TMP/lib-2.0-1-x86_64.spm.tar.xz" lib 2.0 1 x86_64 false "lib 2.0" ""
+mkpkg "$TEST_TMP/lib-3.0-1-x86_64.spm.tar.xz" lib 3.0 1 x86_64 false "lib 3.0" ""
+mkpkg "$TEST_TMP/app-1.0-1-x86_64.spm.tar.xz" app 1.0 1 x86_64 false "app 1.0" "lib>=2.0-1"
+mkpkg "$TEST_TMP/app2-2.0-1-x86_64.spm.tar.xz" app2 2.0 1 x86_64 false "app2 2.0" "lib>=3.0-1"
+mkpkg "$TEST_TMP/app2-1.0-1-x86_64.spm.tar.xz" app2 1.0 1 x86_64 false "app2 1.0" "lib>=2.0-1"
+
+# Missing dependency fails with actionable resolver diagnostic.
+err="" rc=0
+err="$(run_spm install "$TEST_TMP/app-1.0-1-x86_64.spm.tar.xz" --root "$root1" 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$err" | grep -q "MISSING_DEPENDENCY" &&
+   printf '%s\n' "$err" | grep -q "app=1.0-1 requires lib>=2.0-1"; then
+    ok "spm install rejects missing dependency with request chain"
+else
+    bad "spm install rejects missing dependency" "rc=$rc err=$err"
+fi
+
+# Install lib 1.0 then app requiring >=2.0 fails with constraint diagnostic.
+run_spm install "$TEST_TMP/lib-1.0-1-x86_64.spm.tar.xz" --root "$root1" >/dev/null 2>&1 \
+    || bad "install lib 1.0" "failed"
+err="" rc=0
+err="$(run_spm install "$TEST_TMP/app-1.0-1-x86_64.spm.tar.xz" --root "$root1" 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$err" | grep -q "lib>=2.0-1"; then
+    ok "installed version outside constraint blocks install"
+else
+    bad "installed version outside constraint blocks install" "rc=$rc err=$err"
+fi
+
+# Multi-archive in one invocation: app first argument, lib second -> topological.
+root2="$TEST_TMP/root2"
+run_spm init --root "$root2" >/dev/null 2>&1 || bad "init root2" "failed"
+if run_spm install "$TEST_TMP/app-1.0-1-x86_64.spm.tar.xz" "$TEST_TMP/lib-2.0-1-x86_64.spm.tar.xz" --root "$root2" >"$TEST_TMP/multi.out" 2>&1 &&
+   [ -f "$root2/usr/bin/lib" ] && [ -f "$root2/usr/bin/app" ] &&
+   grep -qx 'lib>=2.0-1' "$root2/var/lib/spm/installed/app/depends" &&
+   grep -q 'app' "$root2/var/lib/spm/rdeps/lib"; then
+    lib_line="$(grep -n "SUCCESS: Installed package 'lib'" "$TEST_TMP/multi.out" | cut -d: -f1)"
+    app_line="$(grep -n "SUCCESS: Installed package 'app'" "$TEST_TMP/multi.out" | cut -d: -f1)"
+    if [ -n "$lib_line" ] && [ -n "$app_line" ] && [ "$lib_line" -lt "$app_line" ]; then
+        ok "multi-archive install resolves closure and applies topologically under one lock"
+    else
+        bad "multi-archive topological order" "lib=$lib_line app=$app_line out=$(cat "$TEST_TMP/multi.out")"
+    fi
+else
+    bad "multi-archive install resolves closure" "out=$(cat "$TEST_TMP/multi.out" 2>/dev/null)"
+fi
+
+# Remove guard (constraint-based, installed depends authoritative).
+rc=0
+err="$(run_spm remove lib --root "$root2" 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$err" | grep -q "required by dependent package(s): app"; then
+    ok "remove blocked by dependent constraint"
+else
+    bad "remove blocked by dependent constraint" "rc=$rc err=$err"
+fi
+
+# Force remove leaves detectable broken state.
+if run_spm remove --force lib --root "$root2" >/dev/null 2>&1 &&
+   [ ! -d "$root2/var/lib/spm/installed/lib" ] && [ -f "$root2/usr/bin/app" ]; then
+    info_out="$(run_spm info app --root "$root2" 2>&1)" && \
+    {
+        printf '%s\n' "$info_out" | grep -q "Status: broken" &&
+        printf '%s\n' "$info_out" | grep -q "MISSING_DEPENDENCY"
+    } && ok "force remove leaves broken state reported by info" || \
+        bad "force remove broken state reported by info" "info=$info_out"
+    q_err="" q_rc=0
+    q_out="$(run_spm query /usr/bin/app --root "$root2" 2>"$TEST_TMP/q.err")" || q_rc=$?
+    q_err="$(cat "$TEST_TMP/q.err")"
+    if [ "$q_rc" -eq 0 ] && printf '%s\n' "$q_out" | grep -q "is provided by app" &&
+       printf '%s\n' "$q_err" | grep -q "broken"; then
+        ok "query reports broken installed state without hiding provider"
+    else
+        bad "query reports broken installed state" "rc=$q_rc out=$q_out err=$q_err"
+    fi
+    rc=0
+    run_spm install "$TEST_TMP/lib-2.0-1-x86_64.spm.tar.xz" --root "$root2" >/dev/null 2>&1 &&
+        run_spm info app --root "$root2" 2>&1 | grep -q "Status: ok" &&
+        ok "reinstalling missing dependency repairs broken state" || \
+        bad "reinstalling missing dependency repairs broken state" "failed"
+else
+    bad "force remove leaves files of dependent and removes package" "failed"
+fi
+
+# Exact pin and explicit downgrade in one invocation.
+root3="$TEST_TMP/root3"
+run_spm init --root "$root3" >/dev/null 2>&1 || bad "init root3" "failed"
+mkpkg "$TEST_TMP/lib-1.2.5-3-x86_64.spm.tar.xz" lib 1.2.5 3 x86_64 false "lib 1.2.5-3" ""
+mkpkg "$TEST_TMP/lib-1.2.5-4-x86_64.spm.tar.xz" lib 1.2.5 4 x86_64 false "lib 1.2.5-4" ""
+mkpkg "$TEST_TMP/pinapp-1.0-1-x86_64.spm.tar.xz" pinapp 1.0 1 x86_64 false "pin app" "lib=1.2.5-3"
+run_spm install "$TEST_TMP/lib-1.2.5-4-x86_64.spm.tar.xz" --root "$root3" >/dev/null 2>&1 || bad "install lib 1.2.5-4" "failed"
+if run_spm install "$TEST_TMP/pinapp-1.0-1-x86_64.spm.tar.xz" --root "$root3" >/dev/null 2>&1; then
+    bad "exact pin mismatch blocked" "unexpected success"
+else
+    ok "exact pin rejects release mismatch (1.2.5-4 vs 1.2.5-3)"
+fi
+if run_spm install "$TEST_TMP/pinapp-1.0-1-x86_64.spm.tar.xz" "$TEST_TMP/lib-1.2.5-3-x86_64.spm.tar.xz" --root "$root3" >/dev/null 2>&1 &&
+   [ "$(cat "$root3/var/lib/spm/installed/lib/version" 2>/dev/null)" = "1.2.5-3" ]; then
+    ok "exact pin can downgrade when target archive is part of plan"
+else
+    bad "exact pin can downgrade" "version=$(cat "$root3/var/lib/spm/installed/lib/version" 2>/dev/null)"
+fi
+
+# san-base fixture with exact pin.
+root4="$TEST_TMP/root4"
+run_spm init --root "$root4" >/dev/null 2>&1 || bad "init root4" "failed"
+mkpkg "$TEST_TMP/musl-1.2.5-3-x86_64.spm.tar.xz" musl 1.2.5 3 x86_64 false "musl 1.2.5-3" ""
+mkpkg "$TEST_TMP/sane-base-1.0-1-x86_64.spm.tar.xz" sane-base 1.0 1 x86_64 true "sane base fixture" "musl=1.2.5-3"
+if run_spm install "$TEST_TMP/sane-base-1.0-1-x86_64.spm.tar.xz" "$TEST_TMP/musl-1.2.5-3-x86_64.spm.tar.xz" --root "$root4" >/dev/null 2>&1 &&
+   [ -f "$root4/usr/bin/sane-base" ] && [ -f "$root4/usr/bin/musl" ]; then
+    ok "small sane-base fixture installs with exact pin"
+else
+    bad "small sane-base fixture installs with exact pin" "failed"
+fi
+
+# Multi-archive mid-failure keeps prior commits and rerun converges.
+root5="$TEST_TMP/root5"
+run_spm init --root "$root5" >/dev/null 2>&1 || bad "init root5" "failed"
+BAD_SHA=1 mkpkg "$TEST_TMP/badapp-1.0-1-x86_64.spm.tar.xz" badapp 1.0 1 x86_64 false "bad app" "lib>=2.0-1"
+mkpkg "$TEST_TMP/badappgood-1.0-1-x86_64.spm.tar.xz" badapp 1.0 1 x86_64 false "good app" "lib>=2.0-1"
+rc=0
+run_spm install "$TEST_TMP/lib-2.0-1-x86_64.spm.tar.xz" "$TEST_TMP/badapp-1.0-1-x86_64.spm.tar.xz" --root "$root5" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] && [ -f "$root5/usr/bin/lib" ] && [ ! -d "$root5/var/lib/spm/installed/badapp" ]; then
+    ok "mid-failure keeps committed dependency and does not install failed target"
+else
+    bad "mid-failure keeps committed dependency" "rc=$rc"
+fi
+if run_spm install "$TEST_TMP/badappgood-1.0-1-x86_64.spm.tar.xz" --root "$root5" >/dev/null 2>&1 &&
+   [ -f "$root5/usr/bin/badapp" ] && [ -d "$root5/var/lib/spm/installed/badapp" ]; then
+    ok "rerun after mid-failure re-resolves and converges"
+else
+    bad "rerun after mid-failure converges" "failed"
+fi
+
+# Legacy name-only package (manifest without dependencies=, unsorted depends).
+root6="$TEST_TMP/root6"
+run_spm init --root "$root6" >/dev/null 2>&1 || bad "init root6" "failed"
+MANIFEST_DEPS=- mkpkg "$TEST_TMP/oldlib-1.0-1-x86_64.spm.tar.xz" oldlib 1.0 1 x86_64 false "old lib" ""
+MANIFEST_DEPS=- mkpkg "$TEST_TMP/oldapp-1.0-1-x86_64.spm.tar.xz" oldapp 1.0 1 x86_64 false "old app" "oldlib"
+legacy_err="$(run_spm install "$TEST_TMP/oldlib-1.0-1-x86_64.spm.tar.xz" "$TEST_TMP/oldapp-1.0-1-x86_64.spm.tar.xz" --root "$root6" 2>&1)" && legacy_rc=0 || legacy_rc=$?
+if [ "${legacy_rc:-1}" -eq 0 ] && [ -f "$root6/usr/bin/oldapp" ]; then
+    ok "legacy name-only package installs"
+else
+    bad "legacy name-only package installs" "rc=${legacy_rc:-?} err=$legacy_err"
+fi
+
+# Legacy installed DB record (no constraints, release absent) treated as any-version.
+root7="$TEST_TMP/root7"
+run_spm init --root "$root7" >/dev/null 2>&1 || bad "init root7" "failed"
+mkdir -p "$root7/var/lib/spm/installed/legacy-lib"
+printf 'name=legacy-lib\nversion=1.0.0\narch=x86_64\ndescription=legacy\nbase=false\n' > "$root7/var/lib/spm/installed/legacy-lib/package"
+: > "$root7/var/lib/spm/installed/legacy-lib/depends"
+printf '1.0.0-1\n' > "$root7/var/lib/spm/installed/legacy-lib/version"
+mkpkg "$TEST_TMP/newuser-1.0-1-x86_64.spm.tar.xz" newuser 1.0 1 x86_64 false "new app" "legacy-lib>=1.0-1"
+legacy2_err="$(run_spm install "$TEST_TMP/newuser-1.0-1-x86_64.spm.tar.xz" --root "$root7" 2>&1)" && legacy2_rc=0 || legacy2_rc=$?
+if [ "${legacy2_rc:-1}" -eq 0 ] && [ -f "$root7/usr/bin/newuser" ]; then
+    ok "legacy installed DB (any-version, release default) satisfies new constraint"
+else
+    bad "legacy installed DB satisfies new constraint" "rc=${legacy2_rc:-?} err=$legacy2_err"
+fi
+
+# Upgrade dependency outside dependent constraint is blocked; upgrading
+# dependent in the same plan succeeds.
+root8="$TEST_TMP/root8"
+run_spm init --root "$root8" >/dev/null 2>&1 || bad "init root8" "failed"
+mkpkg "$TEST_TMP/consumer-1.0-1-x86_64.spm.tar.xz" consumer 1.0 1 x86_64 false "consumer v1" "lib<3.0-1"
+run_spm install "$TEST_TMP/lib-2.0-1-x86_64.spm.tar.xz" "$TEST_TMP/consumer-1.0-1-x86_64.spm.tar.xz" --root "$root8" >/dev/null 2>&1 || bad "install consumer baseline" "failed"
+rc=0
+run_spm install "$TEST_TMP/lib-3.0-1-x86_64.spm.tar.xz" --root "$root8" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$root8/var/lib/spm/installed/lib/version")" = "2.0-1" ]; then
+    ok "dependency upgrade outside dependent constraint blocked"
+else
+    bad "dependency upgrade outside dependent constraint blocked" "rc=$rc"
+fi
+mkpkg "$TEST_TMP/consumer-2.0-1-x86_64.spm.tar.xz" consumer 2.0 1 x86_64 false "consumer v2" "lib>=3.0-1"
+if run_spm install "$TEST_TMP/consumer-2.0-1-x86_64.spm.tar.xz" "$TEST_TMP/lib-3.0-1-x86_64.spm.tar.xz" --root "$root8" >/dev/null 2>&1 &&
+   [ "$(cat "$root8/var/lib/spm/installed/lib/version")" = "3.0-1" ] &&
+   [ "$(cat "$root8/var/lib/spm/installed/consumer/version")" = "2.0-1" ]; then
+    ok "upgrading dependent and dependency together succeeds"
+else
+    bad "upgrading dependent and dependency together" "failed"
+fi
+
+# validate-source rejects invalid version grammar and malformed depends.
+vsrc="$TEST_TMP/vsrc"
+mkdir -p "$vsrc/x/usr/bin" "$vsrc/.META"
+printf 'payload\n' > "$vsrc/x/usr/bin/tool"
+printf 'name=vsrc\nversion=1.0.0\nrelease=1\narch=x86_64\ndescription=valid\nbase=false\n' > "$vsrc/.META/package"
+: > "$vsrc/.META/depends"
+if sh "$SPM_BIN" validate-source "$vsrc" >/dev/null 2>&1; then
+    ok "validate-source accepts valid metadata"
+else
+    bad "validate-source accepts valid metadata" "rejected"
+fi
+printf 'name=vsrc\nversion=1.0.0\nrelease=1\narch=x86_64\ndescription=valid\nbase=false\n' > "$vsrc/.META/package"
+printf 'x>=1.0\n' > "$vsrc/.META/depends"
+if sh "$SPM_BIN" validate-source "$vsrc" >/dev/null 2>&1; then
+    bad "validate-source rejects malformed depends" "accepted"
+else
+    ok "validate-source rejects malformed dependency constraint"
+fi
+printf 'name=vsrc\nversion=1.0\nrelease=1\narch=x86_64\ndescription=valid\nbase=false\n' > "$vsrc/.META/package"
+printf 'x\n' > "$vsrc/.META/depends"
+if sh "$SPM_BIN" validate-source "$vsrc" >/dev/null 2>&1; then
+    ok "validate-source accepts name-only legacy depends with bare-name-only manifest"
+else
+    bad "validate-source accepts legacy depends" "rejected"
+fi
+
+printf '\nSPM dependency test summary: %d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

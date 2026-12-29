@@ -50,6 +50,12 @@ ${CC:-cc} -O2 -Wall -Wextra -Werror -std=c11 \
     "$REPO_ROOT/packages/spm/spm-fsync.c" -o "$SPM_FSYNC_BIN"
 export SPM_FSYNC_HELPER="$SPM_FSYNC_BIN"
 
+# Build the dependency grammar/resolver helper once for the whole suite.
+SPM_RESOLVE_BIN="$TEST_TMP/spm-resolve"
+${CC:-cc} -O2 -Wall -Wextra -Werror -std=c11 \
+    "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$SPM_RESOLVE_BIN"
+export SPM_RESOLVE_HELPER="$SPM_RESOLVE_BIN"
+
 cleanup() {
     set +e
     # Terminate any background child processes started by this harness

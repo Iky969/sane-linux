@@ -39,7 +39,7 @@ Subcommands:
   list                     List installed packages (name, version, release, arch, base)
   info <pkg-name>          Show detailed package metadata and dependencies
   query <path>             Find which package provides a given file path
-  install <archive>        Install an .spm package atomically with checksum verification
+  install <archive>...     Install one or more .spm packages atomically with constraint resolution
   remove <pkg-name>        Safely remove a package and clean empty directories bottom-up
   recover                  Roll back interrupted transactions left by a crash
   validate-source <dir>    Read-only shared audit of a package source tree (x/ + .META)
@@ -47,7 +47,7 @@ Subcommands:
                             resolve and run (takes no arguments; --root/--force are ignored)
 
 Options:
-  -f, --force              Force removal of packages marked base=true
+  -f, --force              Force removal past base/doas/dependent guards (may leave broken state)
   -r, --root <path>        Target system root directory (default: /)
   -h, --help               Show this help message and exit
   -v, --version            Display spm version
@@ -88,7 +88,7 @@ while [ $nargs -gt 0 ]; do
             exit 0
             ;;
         -v|--version)
-            printf 'spm 1.2.0 (S.A.N.E Package Manager)\n'
+            printf 'spm 1.3.0 (S.A.N.E Package Manager)\n'
             exit 0
             ;;
         init|list|info|query|install|remove|recover|validate-source|check-helper)
@@ -155,6 +155,8 @@ WORLD_FILE="${SPM_DB_DIR}/world"
 STAGING_BASE="${SPM_DB_DIR}/staging"
 LOCK_FILE="${SPM_DB_DIR}/spm.lock"
 VALIDATE_SOURCE_TMP=""
+PLAN_TMP=""
+SPM_RESOLVE_TX_HELPER=""
 
 # Locking management (issue 109): exactly one mechanism, Linux flock(2) via
 # flock(1) on the persistent lock file under the target database directory.
@@ -264,6 +266,99 @@ spm_fsync_helper() {
     esac
     [ -f "$resolved" ] && [ -x "$resolved" ] || return 1
     printf '%s\n' "$resolved"
+}
+
+# Dependency grammar/version/resolver helper (issue 123). Same selection and
+# privilege policy as spm-fsync: a root-run spm ignores environment overrides.
+SPM_RESOLVE_DEFAULT="/usr/libexec/spm-resolve"
+spm_resolve_helper() {
+    local candidate="" sdir="" resolved="" rdir="" rbase=""
+    # A pinned transaction copy always wins: a self-upgrade may replace the
+    # installed helper while a multi-package plan is still being applied.
+    if [ -n "${SPM_RESOLVE_TX_HELPER:-}" ] && \
+       [ -f "$SPM_RESOLVE_TX_HELPER" ] && [ -x "$SPM_RESOLVE_TX_HELPER" ]; then
+        printf '%s\n' "$SPM_RESOLVE_TX_HELPER"
+        return 0
+    fi
+    if ! spm_is_root; then
+        if [ -n "${SPM_RESOLVE_HELPER:-}" ]; then
+            candidate="$SPM_RESOLVE_HELPER"
+        elif [ -n "${SPM_RESOLVE:-}" ]; then
+            candidate="$SPM_RESOLVE"
+        fi
+    fi
+    if [ -z "$candidate" ] && [ -f "$SPM_RESOLVE_DEFAULT" ] && [ -x "$SPM_RESOLVE_DEFAULT" ]; then
+        candidate="$SPM_RESOLVE_DEFAULT"
+    fi
+    if [ -z "$candidate" ]; then
+        if [ -n "${0:-}" ]; then
+            case "$0" in
+                */*)
+                    sdir="$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || sdir=""
+                    ;;
+            esac
+        fi
+        if [ -n "$sdir" ] && \
+           [ -f "$sdir/../packages/spm/x/usr/libexec/spm-resolve" ] && \
+           [ -x "$sdir/../packages/spm/x/usr/libexec/spm-resolve" ]; then
+            candidate="$sdir/../packages/spm/x/usr/libexec/spm-resolve"
+        elif [ -n "$sdir" ] && [ -f "$sdir/spm-resolve" ] && [ -x "$sdir/spm-resolve" ]; then
+            candidate="$sdir/spm-resolve"
+        elif [ -n "$sdir" ] && [ -f "$sdir/../packages/spm/spm-resolve.c" ]; then
+            # Running directly from an unbuilt source tree: compile the host
+            # helper into a private temp directory (never into the target root).
+            local cc_bin="${CC:-cc}" auto_base="" auto_dir="" auto_bin=""
+            if command -v "$cc_bin" >/dev/null 2>&1; then
+                auto_base="$(host_pin_temp_base 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")"
+                auto_dir="$(mktemp -d "$auto_base/spm-resolve-auto.XXXXXX" 2>/dev/null || true)"
+                if [ -n "$auto_dir" ]; then
+                    auto_bin="$auto_dir/spm-resolve"
+                    if "$cc_bin" -O2 -Wall -Wextra -Werror -std=c11 \
+                        "$sdir/../packages/spm/spm-resolve.c" -o "$auto_bin" >/dev/null 2>&1; then
+                        chmod 700 "$auto_bin" 2>/dev/null || true
+                        candidate="$auto_bin"
+                    else
+                        rm -rf "$auto_dir" 2>/dev/null || true
+                    fi
+                fi
+            fi
+        fi
+    fi
+    [ -n "$candidate" ] || return 1
+    case "$candidate" in
+        */*)
+            resolved="$candidate"
+            ;;
+        *)
+            resolved="$(command -v "$candidate" 2>/dev/null || true)"
+            case "$resolved" in
+                */*) ;;
+                *) return 1 ;;
+            esac
+            ;;
+    esac
+    case "$resolved" in
+        /*) ;;
+        *)
+            rdir="$(dirname -- "$resolved")" || return 1
+            rbase="${resolved##*/}"
+            rdir="$(CDPATH='' cd -- "$rdir" 2>/dev/null && pwd -P)" || return 1
+            resolved="$rdir/$rbase"
+            ;;
+    esac
+    [ -f "$resolved" ] && [ -x "$resolved" ] || return 1
+    printf '%s\n' "$resolved"
+}
+
+SPM_RESOLVE_BIN=""
+resolve_exec() {
+    local rhelper="${SPM_RESOLVE_BIN:-}"
+    if [ -z "$rhelper" ] || [ ! -f "$rhelper" ] || [ ! -x "$rhelper" ]; then
+        rhelper="$(spm_resolve_helper)" || \
+            die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
+        SPM_RESOLVE_BIN="$rhelper"
+    fi
+    "$rhelper" "$@"
 }
 
 fsync_list_init() {
@@ -1116,6 +1211,7 @@ cleanup_all() {
     trap '' INT TERM
 
     [ -z "$VALIDATE_SOURCE_TMP" ] || { rm -f "$VALIDATE_SOURCE_TMP"; VALIDATE_SOURCE_TMP=""; }
+    [ -z "$PLAN_TMP" ] || { rm -rf "$PLAN_TMP"; PLAN_TMP=""; }
     [ -z "${FSYNC_LIST:-}" ] || { rm -f "$FSYNC_LIST"; FSYNC_LIST=""; }
     rm -f "$SPM_DB_DIR"/.sorted_depth.$$ "$SPM_DB_DIR"/.sorted_depth.$$.sorted \
           "$SPM_DB_DIR"/.sorted_rem.$$ "$SPM_DB_DIR"/.dirs_rem.$$ 2>/dev/null || true
@@ -1186,6 +1282,7 @@ cleanup_all() {
         SPM_FSYNC_PIN_DIR=""
     fi
     SPM_FSYNC_TX_HELPER=""
+    SPM_RESOLVE_TX_HELPER=""
     release_lock
 }
 
@@ -1355,6 +1452,26 @@ get_val_from_str() {
 validate_pkg_name() {
     local pname="$1"
     printf '%s\n' "$pname" | grep -qE '^[a-z0-9][a-z0-9-]*$' || die "Invalid package name '$pname'"
+}
+
+# Check the installed dependency set with the same pure resolver used by
+# install/remove. Prints the resolver diagnostic and returns non-zero when the
+# installed state is broken (for example after a --force removal).
+installed_state_error() {
+    local tmp_in="" err_out="" rc=0 db_rc=0
+    tmp_in="$(mktemp "${TMPDIR:-/tmp}/spm-state.XXXXXX")" || return 2
+    resolve_exec db-input "$INSTALLED_DIR" > "$tmp_in" 2>/dev/null || db_rc=$?
+    if [ "$db_rc" -ne 0 ]; then
+        rm -f "$tmp_in"
+        printf 'ERROR: installed database could not be read\n'
+        return 2
+    fi
+    err_out="$(resolve_exec resolve < "$tmp_in" 2>&1 >/dev/null)" || rc=$?
+    rm -f "$tmp_in"
+    if [ -n "$err_out" ]; then
+        printf '%s\n' "$err_out"
+    fi
+    return "$rc"
 }
 
 # Recover leftover journals from interrupted power cuts or crashes
@@ -2398,16 +2515,32 @@ cmd_list() {
             local pmanifest="$pdir/package"
             [ -f "$pmanifest" ] || continue
 
-            local name version release arch base
+            local name version release arch base epoch
             name="$(get_val "$pmanifest" "name")"
             version="$(get_val "$pmanifest" "version")"
             release="$(get_val "$pmanifest" "release")"
+            epoch="$(get_val "$pmanifest" "epoch")"
             arch="$(get_val "$pmanifest" "arch")"
             base="$(get_val "$pmanifest" "base")"
             [ -n "$release" ] || release="1"
+            [ -n "$epoch" ] || epoch="0"
 
+            if [ "$epoch" != "0" ]; then
+                case "$version" in
+                    *:*) ;;
+                    *) version="$epoch:$version" ;;
+                esac
+            fi
             printf '%s %s-%s %s base=%s\n' "$name" "$version" "$release" "$arch" "$base"
         done
+    fi
+    local state_out="" state_rc=0
+    state_out="$(installed_state_error)" || state_rc=$?
+    if [ "$state_rc" -ne 0 ]; then
+        warn "installed dependency state is broken:"
+        if [ -n "$state_out" ]; then
+            printf '%s\n' "$state_out" >&2
+        fi
     fi
     release_lock
 }
@@ -2425,28 +2558,49 @@ cmd_info() {
 
     [ -d "$pdir" ] && [ -f "$pmanifest" ] || die "Package '$pkg_name' is not installed"
 
-    local name version release arch description base deps
+    local name version release arch description base deps epoch
     name="$(get_val "$pmanifest" "name")"
     version="$(get_val "$pmanifest" "version")"
     release="$(get_val "$pmanifest" "release")"
+    epoch="$(get_val "$pmanifest" "epoch")"
     arch="$(get_val "$pmanifest" "arch")"
     description="$(get_val "$pmanifest" "description")"
     base="$(get_val "$pmanifest" "base")"
     deps="$(get_val "$pmanifest" "dependencies")"
     [ -n "$release" ] || release="1"
+    [ -n "$epoch" ] || epoch="0"
+    case "$version" in
+        *:*)
+            epoch="${version%%:*}"
+            version="${version#*:}"
+            ;;
+    esac
 
-    if [ -z "$deps" ] && [ -f "$pdir/depends" ]; then
-        deps="$(tr '\n' ' ' < "$pdir/depends" | sed 's/[[:space:]]*$//')"
+    # The installed DB depends file is authoritative (canonical constraints).
+    if [ -f "$pdir/depends" ] && [ -s "$pdir/depends" ]; then
+        deps="$(tr '\n' ',' < "$pdir/depends" | sed 's/,$//')"
     fi
     [ -n "$deps" ] || deps="(none)"
 
     printf 'Name: %s\n' "$name"
+    printf 'Epoch: %s\n' "$epoch"
     printf 'Version: %s\n' "$version"
     printf 'Release: %s\n' "$release"
     printf 'Architecture: %s\n' "$arch"
     printf 'Base: %s\n' "$base"
     printf 'Description: %s\n' "$description"
     printf 'Dependencies: %s\n' "$deps"
+
+    local state_out="" state_rc=0
+    state_out="$(installed_state_error)" || state_rc=$?
+    if [ "$state_rc" -eq 0 ]; then
+        printf 'Status: ok\n'
+    else
+        printf 'Status: broken\n'
+        if [ -n "$state_out" ]; then
+            printf '%s\n' "$state_out" | sed 's/^/  /'
+        fi
+    fi
 
     release_lock
 }
@@ -2484,6 +2638,14 @@ cmd_query() {
 
     if [ -n "$owner_pkg" ]; then
         printf '%s is provided by %s\n' "$query_path" "$owner_pkg"
+        local state_out="" state_rc=0
+        state_out="$(installed_state_error)" || state_rc=$?
+        if [ "$state_rc" -ne 0 ]; then
+            warn "installed dependency state is broken (package '$owner_pkg' is not healthy):"
+            if [ -n "$state_out" ]; then
+                printf '%s\n' "$state_out" >&2
+            fi
+        fi
         release_lock
     else
         release_lock
@@ -2492,23 +2654,11 @@ cmd_query() {
 }
 
 # Subcommand: install
-cmd_install() {
-    [ $# -ge 1 ] || die "Missing package archive path for 'install' subcommand"
+# Validate archive format and security invariants before extraction (shared by
+# planning and apply). Read-only with respect to the target root and DB.
+archive_preflight_check() {
     local archive_file="$1"
 
-    [ -f "$archive_file" ] || die "Package archive not found: $archive_file"
-    archive_file="$(cd "$(dirname "$archive_file")" && pwd -P)/$(basename "$archive_file")"
-
-    acquire_lock
-
-    # Ensure DB directories exist and persist the bootstrap layout before any
-    # validation or transaction work.
-    mkdir -p "$INSTALLED_DIR" "$RDEPS_DIR" "$STAGING_BASE"
-    [ -f "$PROVIDERS_FILE" ] || touch "$PROVIDERS_FILE"
-    [ -f "$WORLD_FILE" ] || touch "$WORLD_FILE"
-    fsync_db_layout_require "install DB layout"
-
-    log "Step 1/6: Verifying archive format and security invariants..."
     # Pre-extraction inspection: reject duplicate archive members (normalize trailing / and /./)
     if tar -tf "$archive_file" 2>/dev/null | sed -e 's|/\+$||' -e ':a;s|/\./|/|g;ta' | LC_ALL=C sort | uniq -d | grep -q .; then
         local dup_member
@@ -2557,15 +2707,300 @@ cmd_install() {
 
     verify_archive_entries "$archive_file"
     verify_archive_symlinks "$archive_file"
+}
 
-    log "Step 2/6: Validating package metadata and dependencies..."
-    local manifest_content
-    manifest_content="$(tar -xOf "$archive_file" ./.META/package 2>/dev/null || die "Archive is missing mandatory .META/package")"
+# Inspect one archive's metadata into a private plan directory. Writes:
+#   package, depends, file-deps, manifest-deps, effective-deps,
+#   meta (name epoch upstream release arch full sha256), source
+inspect_archive_metadata() {
+    local archive_file="$1"
+    local workdir="$2"
+    local pkg_name pkg_epoch pkg_version pkg_release pkg_arch pkg_base pkg_desc
+    local raw_version pkg_full pkg_sha ident_tab
 
-    local pkg_name pkg_version pkg_release pkg_arch pkg_base pkg_desc pkg_deps
+    mkdir -p "$workdir" || die "Cannot create plan directory: $workdir"
+    local tab_char="$(printf '\t')"
+    local cr_char="$(printf '\r')"
+    local nl_char='
+'
+    case "$archive_file" in
+        *"$tab_char"*|*"$cr_char"*|*"$nl_char"*)
+            die "Package archive path contains forbidden control characters: $archive_file"
+            ;;
+    esac
+    printf '%s\n' "$archive_file" > "$workdir/source" || die "Cannot write plan source record"
+
+    tar -xOf "$archive_file" ./.META/package > "$workdir/package" 2>/dev/null || \
+        die "Archive is missing mandatory .META/package"
+    if tar -tf "$archive_file" 2>/dev/null | grep -qxF './.META/depends'; then
+        tar -xOf "$archive_file" ./.META/depends > "$workdir/depends" 2>/dev/null || \
+            die "Cannot read .META/depends from archive: $archive_file"
+    else
+        : > "$workdir/depends" || die "Cannot create plan depends record"
+    fi
+
+    resolve_exec validate-manifest "$workdir/package" || exit 1
+    resolve_exec validate-install-depends "$workdir/depends" || exit 1
+    resolve_exec normalize-dependencies "$workdir/depends" > "$workdir/file-deps" || exit 1
+    resolve_exec manifest-dependencies "$workdir/package" > "$workdir/manifest-deps" || exit 1
+
+    pkg_name="$(get_val "$workdir/package" "name")"
+    raw_version="$(get_val "$workdir/package" "version")"
+    pkg_release="$(get_val "$workdir/package" "release")"
+    pkg_epoch="$(get_val "$workdir/package" "epoch")"
+    pkg_arch="$(get_val "$workdir/package" "arch")"
+    pkg_base="$(get_val "$workdir/package" "base")"
+    pkg_desc="$(get_val "$workdir/package" "description")"
+
+    [ -n "$pkg_name" ] || die "Manifest missing 'name'"
+    [ -n "$raw_version" ] || die "Manifest missing 'version'"
+    [ -n "$pkg_arch" ] || die "Manifest missing 'arch'"
+    [ -n "$pkg_desc" ] || die "Manifest missing 'description'"
+    [ -n "$pkg_release" ] || pkg_release="1"
+    [ -n "$pkg_base" ] || pkg_base="false"
+
+    validate_pkg_name "$pkg_name"
+    [ "$pkg_arch" = "x86_64" ] || [ "$pkg_arch" = "all" ] || die "Architecture '$pkg_arch' is not supported (must be 'x86_64' or 'all')"
+    [ "$pkg_base" = "true" ] || [ "$pkg_base" = "false" ] || die "Invalid base flag '$pkg_base' (must be 'true' or 'false')"
+
+    resolve_exec package-identity "$raw_version" "$pkg_release" "$pkg_epoch" \
+        > "$workdir/identity" || exit 1
+    {
+        IFS="$(printf '\t')" read -r pkg_epoch pkg_version pkg_release pkg_full
+    } < "$workdir/identity"
+
+    if [ -s "$workdir/file-deps" ] && [ -s "$workdir/manifest-deps" ]; then
+        if ! cmp -s "$workdir/file-deps" "$workdir/manifest-deps"; then
+            die "Dependency mismatch between .META/package and .META/depends in '$pkg_name'"
+        fi
+        cp "$workdir/file-deps" "$workdir/effective-deps" || die "Cannot write effective dependency list"
+    elif [ -s "$workdir/file-deps" ]; then
+        cp "$workdir/file-deps" "$workdir/effective-deps" || die "Cannot write effective dependency list"
+    elif [ -s "$workdir/manifest-deps" ]; then
+        cp "$workdir/manifest-deps" "$workdir/effective-deps" || die "Cannot write effective dependency list"
+    else
+        : > "$workdir/effective-deps" || die "Cannot write effective dependency list"
+    fi
+
+    pkg_sha="$(sha256sum "$archive_file" | cut -d' ' -f1)"
+    case "$pkg_sha" in
+        *[!0-9a-f]*|"") die "Cannot compute SHA-256 of archive: $archive_file" ;;
+    esac
+    [ "${#pkg_sha}" -eq 64 ] || die "Cannot compute SHA-256 of archive: $archive_file"
+
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$pkg_name" "$pkg_epoch" "$pkg_version" "$pkg_release" \
+        "$pkg_arch" "$pkg_full" "$pkg_sha" > "$workdir/meta" || \
+        die "Cannot write plan metadata"
+}
+
+# Build the resolver input from installed DB + local archive candidates, run
+# the pure resolver, and write the deterministic plan to $PLAN_TMP/plan.txt.
+build_install_plan() {
+    local count="$1"
+    local input="$PLAN_TMP/resolver.in"
+    local plan="$PLAN_TMP/plan.txt"
+    local i=1 workdir m_name m_epoch m_up m_rel m_arch m_full m_sha source dep
+
+    : > "$input" || die "Cannot create resolver input"
+    printf 'arch\tx86_64\n' >> "$input"
+    printf 'policy\tinstall\n' >> "$input"
+    while [ "$i" -le "$count" ]; do
+        workdir="$PLAN_TMP/pkg-$i"
+        source="$(cat "$workdir/source")"
+        {
+            IFS="$(printf '\t')" read -r m_name m_epoch m_up m_rel m_arch m_full m_sha
+        } < "$workdir/meta"
+        printf 'candidate\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tok\n' \
+            "$m_name" "$m_epoch" "$m_up" "$m_rel" "$m_arch" "$source" "$m_sha" >> "$input"
+        printf 'request\t%s=%s\n' "$m_name" "$m_full" >> "$input"
+        while IFS= read -r dep || [ -n "$dep" ]; do
+            [ -n "$dep" ] || continue
+            printf 'cdep\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$m_name" "$m_epoch" "$m_up" "$m_rel" "$m_arch" "$dep" >> "$input"
+        done < "$workdir/effective-deps"
+        i=$((i + 1))
+    done
+    resolve_exec db-input "$INSTALLED_DIR" >> "$input" || exit 1
+    resolve_exec resolve < "$input" > "$plan" || exit 1
+    [ -s "$plan" ] || die "Dependency resolver produced an empty plan"
+}
+
+# Re-verify candidate identity and archive hash immediately before applying an
+# action, so raw DB/archive changes cannot leave a stale plan.
+verify_candidate_before_apply() {
+    local action="$1" p_name="$2" p_epoch="$3" p_up="$4" p_rel="$5"
+    local p_arch="$6" p_src="$7" p_hash="$8"
+    local old_epoch="$9" old_up="${10}" old_rel="${11}" old_arch="${12}"
+    local actual_sha="" vdir="" v_pkg="" v_epoch="" v_up="" v_rel="" v_full=""
+
+    [ -f "$p_src" ] || die "Candidate archive changed/disappeared after resolution: $p_src"
+    actual_sha="$(sha256sum "$p_src" | cut -d' ' -f1)"
+    if [ "$actual_sha" != "$p_hash" ]; then
+        die "Candidate archive hash changed after resolution for '$p_name': expected $p_hash, got $actual_sha"
+    fi
+
+    vdir="$(mktemp -d "${TMPDIR:-/tmp}/spm-verify.XXXXXX")"
+    tar -xOf "$p_src" ./.META/package > "$vdir/package" 2>/dev/null || {
+        rm -rf "$vdir"
+        die "Candidate manifest cannot be read after resolution: $p_src"
+    }
+    v_pkg="$(get_val "$vdir/package" "name")"
+    local v_raw_version v_release v_epoch_arg
+    v_raw_version="$(get_val "$vdir/package" "version")"
+    v_release="$(get_val "$vdir/package" "release")"
+    v_epoch_arg="$(get_val "$vdir/package" "epoch")"
+    v_arch="$(get_val "$vdir/package" "arch")"
+    [ -n "$v_release" ] || v_release="1"
+    resolve_exec package-identity "$v_raw_version" "$v_release" "$v_epoch_arg" \
+        > "$vdir/identity" || { rm -rf "$vdir"; exit 1; }
+    {
+        IFS="$(printf '\t')" read -r v_epoch v_up v_rel v_full
+    } < "$vdir/identity"
+    rm -rf "$vdir"
+
+    if [ "$v_pkg" != "$p_name" ] || [ "$v_epoch" != "$p_epoch" ] || \
+       [ "$v_up" != "$p_up" ] || [ "$v_rel" != "$p_rel" ] || \
+       [ "$v_arch" != "$p_arch" ]; then
+        die "Candidate identity changed after resolution for '$p_name': expected $p_name=$p_epoch:$p_up-$p_rel/$p_arch, got $v_pkg=$v_epoch:$v_up-$v_rel/$v_arch"
+    fi
+
+    case "$action" in
+        install)
+            [ ! -d "$INSTALLED_DIR/$p_name" ] || \
+                die "Installed state changed after resolution: '$p_name' appeared"
+            ;;
+        upgrade|downgrade)
+            [ -f "$INSTALLED_DIR/$p_name/package" ] || \
+                die "Installed state changed after resolution: '$p_name' disappeared"
+            local i_ver i_rel i_ep i_raw i_arch i_epoch i_up i_full
+            i_raw="$(get_val "$INSTALLED_DIR/$p_name/package" "version")"
+            i_rel="$(get_val "$INSTALLED_DIR/$p_name/package" "release")"
+            i_ep="$(get_val "$INSTALLED_DIR/$p_name/package" "epoch")"
+            i_arch="$(get_val "$INSTALLED_DIR/$p_name/package" "arch")"
+            [ -n "$i_rel" ] || i_rel="1"
+            local idir
+            idir="$(mktemp -d "${TMPDIR:-/tmp}/spm-verify.XXXXXX")"
+            resolve_exec package-identity "$i_raw" "$i_rel" "$i_ep" \
+                > "$idir/identity" || { rm -rf "$idir"; exit 1; }
+            {
+                IFS="$(printf '\t')" read -r i_epoch i_up i_rel i_full
+            } < "$idir/identity"
+            rm -rf "$idir"
+            if [ "$i_epoch" != "$old_epoch" ] || [ "$i_up" != "$old_up" ] || \
+               [ "$i_rel" != "$old_rel" ] || [ "$i_arch" != "$old_arch" ]; then
+                die "Installed state changed after resolution for '$p_name': expected $old_epoch:$old_up-$old_rel/$old_arch, got $i_epoch:$i_up-$i_rel/$i_arch"
+            fi
+            ;;
+    esac
+}
+
+cmd_install() {
+    [ $# -ge 1 ] || die "Missing package archive path for 'install' subcommand"
+    local archive=""
+    for archive in "$@"; do
+        [ -f "$archive" ] || die "Package archive not found: $archive"
+    done
+
+    acquire_lock
+
+    # Ensure DB directories exist and persist the bootstrap layout before any
+    # validation or transaction work.
+    mkdir -p "$INSTALLED_DIR" "$RDEPS_DIR" "$STAGING_BASE"
+    [ -f "$PROVIDERS_FILE" ] || touch "$PROVIDERS_FILE"
+    [ -f "$WORLD_FILE" ] || touch "$WORLD_FILE"
+    fsync_db_layout_require "install DB layout"
+
+    local plan_base=""
+    plan_base="$(host_pin_temp_base)" || \
+        die "No writable host temp directory outside target root for resolver plan"
+    PLAN_TMP="$(mktemp -d "$plan_base/spm-plan.XXXXXX")" || \
+        die "Cannot create resolver plan directory"
+    local pinned_resolve=""
+    pinned_resolve="$(spm_resolve_helper)" || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
+    cp -p "$pinned_resolve" "$PLAN_TMP/spm-resolve" || \
+        die "Cannot pin dependency resolver helper"
+    if command -v chmod >/dev/null 2>&1; then
+        chmod 700 "$PLAN_TMP/spm-resolve" 2>/dev/null || \
+            die "Cannot secure pinned dependency resolver helper"
+    fi
+    SPM_RESOLVE_TX_HELPER="$PLAN_TMP/spm-resolve"
+
+    local idx=0 archive_file workdir=""
+    for archive in "$@"; do
+        archive_file="$(cd "$(dirname "$archive")" && pwd -P)/$(basename "$archive")"
+        idx=$((idx + 1))
+        workdir="$PLAN_TMP/pkg-$idx"
+        log "Step 1/6: Verifying archive format and security invariants..."
+        archive_preflight_check "$archive_file"
+        log "Step 2/6: Validating package metadata and dependencies..."
+        inspect_archive_metadata "$archive_file" "$workdir"
+    done
+
+    # Resolution happens only after the exclusive lock and journal recovery.
+    build_install_plan "$idx"
+
+    local plan_file="$PLAN_TMP/plan.txt"
+    local action p_name p_epoch p_up p_rel p_arch p_src p_hash
+    local old_epoch old_up old_rel old_arch
+    local meta_file="" eff_file="" j=1 found=0 display_version=""
+
+    while IFS="$(printf '\t')" read -r action p_name p_epoch p_up p_rel p_arch p_src p_hash old_epoch old_up old_rel old_arch; do
+        [ -n "$action" ] || continue
+        case "$action" in
+            keep)
+                if [ "$p_epoch" = "0" ]; then
+                    display_version="$p_up-$p_rel"
+                else
+                    display_version="$p_epoch:$p_up-$p_rel"
+                fi
+                log "Package '$p_name' ($display_version) is already installed; keeping it"
+                ;;
+            install|upgrade|downgrade)
+                verify_candidate_before_apply "$action" "$p_name" "$p_epoch" "$p_up" \
+                    "$p_rel" "$p_arch" "$p_src" "$p_hash" \
+                    "$old_epoch" "$old_up" "$old_rel" "$old_arch"
+                found=0
+                meta_file=""
+                eff_file=""
+                j=1
+                while [ "$j" -le "$idx" ]; do
+                    if [ "$(cat "$PLAN_TMP/pkg-$j/source")" = "$p_src" ]; then
+                        meta_file="$PLAN_TMP/pkg-$j/package"
+                        eff_file="$PLAN_TMP/pkg-$j/effective-deps"
+                        found=1
+                        break
+                    fi
+                    j=$((j + 1))
+                done
+                [ "$found" -eq 1 ] || die "Resolver returned unknown candidate source: $p_src"
+                apply_package_archive "$p_src" "$meta_file" "$eff_file"
+                ;;
+            *)
+                die "Dependency resolver returned unsupported install action: $action"
+                ;;
+        esac
+    done < "$plan_file"
+
+    release_lock
+}
+
+# Apply one planned package archive under an already held exclusive lock.
+# Arguments: archive path, validated manifest file, canonical effective deps.
+apply_package_archive() {
+    local archive_file="$1"
+    local pkg_manifest_file="$2"
+    local tmp_effdeps="$3"
+
+    local manifest_content=""
+    manifest_content="$(cat "$pkg_manifest_file")" || die "Cannot read planned manifest"
+
+    local pkg_name pkg_version pkg_release pkg_arch pkg_base pkg_desc pkg_deps pkg_epoch pkg_full
     pkg_name="$(get_val_from_str "$manifest_content" "name")"
     pkg_version="$(get_val_from_str "$manifest_content" "version")"
     pkg_release="$(get_val_from_str "$manifest_content" "release")"
+    pkg_epoch="$(get_val_from_str "$manifest_content" "epoch")"
     pkg_arch="$(get_val_from_str "$manifest_content" "arch")"
     pkg_base="$(get_val_from_str "$manifest_content" "base")"
     pkg_desc="$(get_val_from_str "$manifest_content" "description")"
@@ -2579,73 +3014,21 @@ cmd_install() {
     [ -n "$pkg_base" ] || pkg_base="false"
 
     validate_pkg_name "$pkg_name"
-    printf '%s\n' "$pkg_version" | grep -qE '^[a-zA-Z0-9._-]+$' || die "Invalid package version '$pkg_version'"
-    printf '%s\n' "$pkg_release" | grep -qE '^[0-9]+$' || die "Invalid package release '$pkg_release'"
     [ "$pkg_arch" = "x86_64" ] || [ "$pkg_arch" = "all" ] || die "Architecture '$pkg_arch' is not supported (must be 'x86_64' or 'all')"
     [ "$pkg_base" = "true" ] || [ "$pkg_base" = "false" ] || die "Invalid base flag '$pkg_base' (must be 'true' or 'false')"
 
-    # Validate and reconcile dependencies from both manifest dependencies= and .META/depends
-    local tmp_mdeps tmp_fdeps tmp_effdeps
-    tmp_mdeps="$(mktemp "${TMPDIR:-/tmp}/spm-mdeps.XXXXXX")"
-    tmp_fdeps="$(mktemp "${TMPDIR:-/tmp}/spm-fdeps.XXXXXX")"
-    tmp_effdeps="$(mktemp "${TMPDIR:-/tmp}/spm-effdeps.XXXXXX")"
-
-    if [ -n "$pkg_deps" ]; then
-        printf '%s\n' "$pkg_deps" | tr ',' '\n' | while IFS= read -r dep || [ -n "$dep" ]; do
-            dep="$(printf '%s\n' "$dep" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            [ -n "$dep" ] || continue
-            if ! printf '%s\n' "$dep" | grep -qE '^[a-zA-Z0-9_-]+$'; then
-                rm -f "$tmp_mdeps" "$tmp_fdeps" "$tmp_effdeps"
-                die "Invalid dependency name '$dep'"
-            fi
-            printf '%s\n' "$dep" >> "$tmp_mdeps"
-        done || { rm -f "$tmp_mdeps" "$tmp_fdeps" "$tmp_effdeps"; exit 1; }
-    fi
-    LC_ALL=C sort -u "$tmp_mdeps" -o "$tmp_mdeps"
-
-    local deps_content
-    deps_content="$(tar -xOf "$archive_file" ./.META/depends 2>/dev/null || true)"
-    if [ -n "$deps_content" ]; then
-        printf '%s\n' "$deps_content" | while IFS= read -r line || [ -n "$line" ]; do
-            local dep
-            dep="$(printf '%s\n' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            [ -n "$dep" ] || continue
-            if ! printf '%s\n' "$dep" | grep -qE '^[a-zA-Z0-9_-]+$'; then
-                rm -f "$tmp_mdeps" "$tmp_fdeps" "$tmp_effdeps"
-                die "Invalid dependency name '$dep'"
-            fi
-            printf '%s\n' "$dep" >> "$tmp_fdeps"
-        done || { rm -f "$tmp_mdeps" "$tmp_fdeps" "$tmp_effdeps"; exit 1; }
-    fi
-    LC_ALL=C sort -u "$tmp_fdeps" -o "$tmp_fdeps"
-
-    if [ -s "$tmp_mdeps" ] && [ -s "$tmp_fdeps" ]; then
-        if ! cmp -s "$tmp_mdeps" "$tmp_fdeps"; then
-            rm -f "$tmp_mdeps" "$tmp_fdeps" "$tmp_effdeps"
-            die "Dependency mismatch between .META/package and .META/depends in '$pkg_name'"
-        fi
-        cp "$tmp_fdeps" "$tmp_effdeps"
-    elif [ -s "$tmp_fdeps" ]; then
-        cp "$tmp_fdeps" "$tmp_effdeps"
-    elif [ -s "$tmp_mdeps" ]; then
-        cp "$tmp_mdeps" "$tmp_effdeps"
-    fi
-    rm -f "$tmp_mdeps" "$tmp_fdeps"
-
-    if [ -s "$tmp_effdeps" ]; then
-        while IFS= read -r dep || [ -n "$dep" ]; do
-            [ -n "$dep" ] || continue
-            if [ ! -d "$INSTALLED_DIR/$dep" ]; then
-                rm -f "$tmp_effdeps"
-                die "Missing dependency: package '$dep' is required by '$pkg_name' but not installed"
-            fi
-        done < "$tmp_effdeps"
-    fi
+    local identity=""
+    identity="$(resolve_exec package-identity "$pkg_version" "$pkg_release" "$pkg_epoch")" || exit 1
+    {
+        IFS="$(printf '\t')" read -r pkg_epoch pkg_version pkg_release pkg_full
+    } <<EOF
+$identity
+EOF
 
     log "Step 3/6: Checking for file collisions against providers index..."
     local files_content
-    files_content="$(tar -xOf "$archive_file" ./.META/files 2>/dev/null || { rm -f "$tmp_effdeps"; die "Archive is missing mandatory .META/files"; })"
-    [ -n "$files_content" ] || { rm -f "$tmp_effdeps"; die "Archive metadata .META/files is empty"; }
+    files_content="$(tar -xOf "$archive_file" ./.META/files 2>/dev/null || { die "Archive is missing mandatory .META/files"; })"
+    [ -n "$files_content" ] || { die "Archive metadata .META/files is empty"; }
 
     local tmp_files
     tmp_files="$(mktemp "${TMPDIR:-/tmp}/spm-files.XXXXXX")"
@@ -2655,7 +3038,7 @@ cmd_install() {
     if LC_ALL=C sort "$tmp_files" | uniq -d | grep -q .; then
         local dup_entry
         dup_entry="$(LC_ALL=C sort "$tmp_files" | uniq -d | head -n 1)"
-        rm -f "$tmp_files" "$tmp_effdeps"
+        rm -f "$tmp_files"
         die "Archive metadata .META/files contains duplicate entry: $dup_entry"
     fi
 
@@ -2669,7 +3052,7 @@ cmd_install() {
             */)
                 local dir_disk_path="${TARGET_ROOT}/${fline%/}"
                 if [ -f "$dir_disk_path" ] || [ -L "$dir_disk_path" ]; then
-                    rm -f "$tmp_files" "$tmp_effdeps"
+                    rm -f "$tmp_files"
                     die "Conflict: directory '$fline' clashes with existing non-directory on disk: $dir_disk_path"
                 fi
                 continue
@@ -2681,7 +3064,7 @@ cmd_install() {
 
         # Reject existing directory or symlink-to-directory at non-dir leaf destination
         if [ -d "$disk_path" ]; then
-            rm -f "$tmp_files" "$tmp_effdeps"
+            rm -f "$tmp_files"
             if [ -L "$disk_path" ]; then
                 die "Conflict: non-directory '$fline' clashes with existing symlink-to-directory on disk: $disk_path"
             fi
@@ -2693,7 +3076,7 @@ cmd_install() {
         owner="$(awk -v p="$norm_path" -F'\t' '$1 == p { print $2; exit }' "$PROVIDERS_FILE" 2>/dev/null || true)"
         if [ -n "$owner" ]; then
             if [ "$owner" != "$pkg_name" ]; then
-                rm -f "$tmp_files" "$tmp_effdeps"
+                rm -f "$tmp_files"
                 die "File collision: path '$norm_path' is already owned by package '$owner'"
             fi
         else
@@ -2704,7 +3087,7 @@ cmd_install() {
                 elif [ "$pkg_base" = "true" ]; then
                     log "Base package '$pkg_name' claiming pre-existing unowned file: $norm_path"
                 else
-                    rm -f "$tmp_files" "$tmp_effdeps"
+                    rm -f "$tmp_files"
                     die "File collision: path '$norm_path' already exists on disk but is unowned"
                 fi
             fi
@@ -2721,7 +3104,7 @@ cmd_install() {
     # Persist the transaction directory entry and mode before staging payload.
     fsync_paths_require "tx directory creation" "$STAGING_BASE" "$STAGING_DIR"
     pin_fsync_helper "$STAGING_DIR" || discard_staging_and_abort "Cannot pin durability helper"
-    mv -fT "$tmp_effdeps" "$STAGING_DIR/.effective_deps"
+    cp "$tmp_effdeps" "$STAGING_DIR/.effective_deps" || discard_staging_and_abort "Cannot stage effective dependencies"
 
     tar -C "$STAGING_DIR" --no-same-owner -xf "$archive_file"
 
@@ -3046,17 +3429,25 @@ cmd_install() {
     if [ -f "$pkg_installed_dir/depends" ]; then
         local old_deps_file="$STAGING_DIR/.old_deps"
         local new_deps_file="$STAGING_DIR/.new_deps"
-        awk '{ for (i=1; i<=NF; i++) { gsub(/,/, "", $i); if (length($i)) print $i } }' "$pkg_installed_dir/depends" | LC_ALL=C sort -u > "$old_deps_file"
+        resolve_exec dependencies-names "$pkg_installed_dir/depends" > "$old_deps_file" || rollback_transaction
         if [ -s "$STAGING_DIR/.effective_deps" ]; then
-            LC_ALL=C sort -u "$STAGING_DIR/.effective_deps" > "$new_deps_file"
+            resolve_exec dependencies-names "$STAGING_DIR/.effective_deps" > "$new_deps_file" || rollback_transaction
         else
-            touch "$new_deps_file"
+            : > "$new_deps_file"
         fi
-        comm -23 "$old_deps_file" "$new_deps_file" > "$dropped_deps_file"
+        comm -23 "$old_deps_file" "$new_deps_file" > "$dropped_deps_file" || rollback_transaction
         rm -f "$old_deps_file" "$new_deps_file"
         if [ -s "$dropped_deps_file" ]; then
             cp -p "$dropped_deps_file" "$ROLLBACK_JOURNAL/dropped_rdeps" 2>/dev/null || true
         fi
+    fi
+
+    local dep_names_file="$STAGING_DIR/.effective_dep_names"
+    rm -f "$dep_names_file"
+    if [ -s "$STAGING_DIR/.effective_deps" ]; then
+        resolve_exec dependencies-names "$STAGING_DIR/.effective_deps" > "$dep_names_file" || rollback_transaction
+    else
+        : > "$dep_names_file" || rollback_transaction
     fi
 
     # Prepare every database temp file under staging, fsync all of them in one
@@ -3076,7 +3467,7 @@ cmd_install() {
     else
         : > "$db_depends_tmp" || rollback_transaction
     fi
-    printf '%s-%s\n' "$pkg_version" "$pkg_release" > "$db_version_tmp" || rollback_transaction
+    printf '%s\n' "$pkg_full" > "$db_version_tmp" || rollback_transaction
     awk '{ print "/" $0 }' "$STAGING_DIR/.META/files" > "$db_files_tmp" || rollback_transaction
     fsync_add_file_node "$db_package_tmp" || durability_abort "database preparation"
     fsync_add_file_node "$db_sha256_tmp" || durability_abort "database preparation"
@@ -3125,9 +3516,8 @@ cmd_install() {
     fi
 
     # Prepare reverse dependencies temp files for newly declared dependencies
-    if [ -s "$STAGING_DIR/.effective_deps" ]; then
+    if [ -s "$dep_names_file" ]; then
         while IFS= read -r dep || [ -n "$dep" ]; do
-            dep="$(printf '%s\n' "$dep" | tr -d '[:space:]')"
             [ -n "$dep" ] || continue
             mkdir -p "$RDEPS_DIR" || rollback_transaction
             if [ -e "$RDEPS_DIR/$dep" ] && [ ! -f "$RDEPS_DIR/$dep" ]; then
@@ -3144,7 +3534,7 @@ cmd_install() {
             LC_ALL=C sort -u "$tmp_rdep_add" -o "${tmp_rdep_add}.sorted" || rollback_transaction
             rm -f "$tmp_rdep_add"
             fsync_add_file_node "${tmp_rdep_add}.sorted" || durability_abort "database preparation"
-        done < "$STAGING_DIR/.effective_deps"
+        done < "$dep_names_file"
     fi
 
     # Prepare world manifest temp
@@ -3193,14 +3583,13 @@ cmd_install() {
         done < "$dropped_deps_file"
     fi
 
-    if [ -s "$STAGING_DIR/.effective_deps" ]; then
+    if [ -s "$dep_names_file" ]; then
         while IFS= read -r dep || [ -n "$dep" ]; do
-            dep="$(printf '%s\n' "$dep" | tr -d '[:space:]')"
             [ -n "$dep" ] || continue
             local tmp_rdep_add="${STAGING_DIR}/.rdep_add_${dep}.tmp.sorted"
             mv -fT "$tmp_rdep_add" "$RDEPS_DIR/$dep" || rollback_transaction
             fsync_list_add "$RDEPS_DIR" || durability_abort "database switch"
-        done < "$STAGING_DIR/.effective_deps"
+        done < "$dep_names_file"
     fi
 
     mv -fT "${tmp_world}.sorted" "$WORLD_FILE" || rollback_transaction
@@ -3261,8 +3650,7 @@ cmd_install() {
     CURRENT_PKG_NAME=""
     finish_committed_cleanup "$STAGING_DIR" "install $pkg_name"
 
-    log "SUCCESS: Installed package '$pkg_name' ($pkg_version-$pkg_release)"
-    release_lock
+    log "SUCCESS: Installed package '$pkg_name' ($pkg_full)"
 }
 
 install_package() {
@@ -3324,12 +3712,20 @@ cmd_remove() {
         die "Cannot remove package '$pkg_name' providing trusted privileged /usr/bin/doas without --force"
     fi
 
-    # Check reverse dependencies
-    if [ -f "$RDEPS_DIR/$pkg_name" ] && [ -s "$RDEPS_DIR/$pkg_name" ]; then
+    # Check reverse dependencies using the authoritative installed depends
+    # constraints (same grammar parser as install/resolver). rdeps is only a
+    # lookup index and may be stale.
+    local dependent_lines=""
+    dependent_lines="$(resolve_exec dependents "$INSTALLED_DIR" "$pkg_name")" || \
+        { release_lock; exit 1; }
+    if [ -n "$dependent_lines" ]; then
         local dependents
-        dependents="$(awk '{print $NF}' "$RDEPS_DIR/$pkg_name" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
-        release_lock
-        die "Cannot remove '$pkg_name': required by dependent package(s): $dependents"
+        dependents="$(printf '%s\n' "$dependent_lines" | awk -F '\t' '{ if (!seen[$1]++) names = (names ? names " " $1 : $1) } END { print names }')"
+        if [ "$force" != true ]; then
+            release_lock
+            die "Cannot remove '$pkg_name': required by dependent package(s): $dependents"
+        fi
+        warn "Removing '$pkg_name' with --force leaves dependent package(s) broken: $dependents"
     fi
 
     # Journaled removal: DB snapshot first, then detach the DB, then move the
@@ -3374,6 +3770,10 @@ cmd_remove() {
     fi
     if [ -f "$pkg_installed_dir/depends" ]; then
         cp -p "$pkg_installed_dir/depends" "$STAGING_DIR/.depends" || discard_staging_and_abort "Cannot snapshot dependency list"
+        resolve_exec dependencies-names "$STAGING_DIR/.depends" > "$STAGING_DIR/.dep_names" || \
+            discard_staging_and_abort "Cannot parse installed dependency list"
+    else
+        : > "$STAGING_DIR/.dep_names" || discard_staging_and_abort "Cannot create dependency name list"
     fi
 
     # Persist every journal backup and recovery helper file before .journal
@@ -3382,6 +3782,7 @@ cmd_remove() {
     fsync_tree_add "$ROLLBACK_PREP" || durability_abort "removal journal preparation"
     fsync_add_file_node "$STAGING_DIR/.files_list" || durability_abort "removal journal preparation"
     fsync_add_file_node "$STAGING_DIR/.depends" || durability_abort "removal journal preparation"
+    fsync_add_file_node "$STAGING_DIR/.dep_names" || durability_abort "removal journal preparation"
     fsync_list_flush_require "removal journal preparation"
 
     spm_test_crash remove-prep
@@ -3398,9 +3799,8 @@ cmd_remove() {
 
     log "Step 1/3: Detaching database records..."
     fsync_list_init || durability_abort "removal database detach"
-    if [ -f "$STAGING_DIR/.depends" ]; then
+    if [ -f "$STAGING_DIR/.dep_names" ]; then
         while IFS= read -r dep || [ -n "$dep" ]; do
-            dep="$(printf '%s\n' "$dep" | tr -d '[:space:]')"
             [ -n "$dep" ] || continue
             if [ -f "$RDEPS_DIR/$dep" ]; then
                 local tmp_rdep="${RDEPS_DIR}/.${dep}.tmp.$$"
@@ -3414,7 +3814,7 @@ cmd_remove() {
                 fi
                 fsync_list_add "$RDEPS_DIR" || durability_abort "removal database detach"
             fi
-        done < "$STAGING_DIR/.depends"
+        done < "$STAGING_DIR/.dep_names"
     fi
 
     if [ -f "$PROVIDERS_FILE" ]; then
@@ -3641,6 +4041,38 @@ cmd_validate_source() {
     [ -d "$source_dir/.META" ] || die "Source missing metadata directory: .META/"
     [ ! -L "$source_dir/.META/package" ] || die "Source .META/package must not be a symlink"
     [ -f "$source_dir/.META/package" ] || die "Source missing mandatory .META/package"
+    [ ! -L "$source_dir/.META/depends" ] || die "Source .META/depends must not be a symlink"
+
+    # Shared metadata grammar validation (read-only): manifest structure,
+    # version identity, dependency constraints and canonical .META/depends.
+    resolve_exec validate-manifest "$source_dir/.META/package" || exit 1
+    local sv_name sv_version sv_release sv_epoch sv_arch sv_base sv_desc
+    sv_name="$(get_val "$source_dir/.META/package" "name")"
+    sv_version="$(get_val "$source_dir/.META/package" "version")"
+    sv_release="$(get_val "$source_dir/.META/package" "release")"
+    sv_epoch="$(get_val "$source_dir/.META/package" "epoch")"
+    sv_arch="$(get_val "$source_dir/.META/package" "arch")"
+    sv_base="$(get_val "$source_dir/.META/package" "base")"
+    sv_desc="$(get_val "$source_dir/.META/package" "description")"
+    [ -n "$sv_name" ] || die "Manifest missing 'name'"
+    [ -n "$sv_version" ] || die "Manifest missing 'version'"
+    [ -n "$sv_arch" ] || die "Manifest missing 'arch'"
+    [ -n "$sv_desc" ] || die "Manifest missing 'description'"
+    [ -n "$sv_release" ] || sv_release="1"
+    [ -n "$sv_base" ] || sv_base="false"
+    validate_pkg_name "$sv_name"
+    [ "$sv_arch" = "x86_64" ] || [ "$sv_arch" = "all" ] || die "Architecture '$sv_arch' is not supported (must be 'x86_64' or 'all')"
+    [ "$sv_base" = "true" ] || [ "$sv_base" = "false" ] || die "Invalid base flag '$sv_base' (must be 'true' or 'false')"
+    resolve_exec package-identity "$sv_version" "$sv_release" "$sv_epoch" >/dev/null || exit 1
+    if [ -f "$source_dir/.META/depends" ]; then
+        resolve_exec validate-install-depends "$source_dir/.META/depends" || exit 1
+        local sv_mdeps sv_fdeps
+        sv_mdeps="$(resolve_exec manifest-dependencies "$source_dir/.META/package")" || exit 1
+        sv_fdeps="$(resolve_exec normalize-dependencies "$source_dir/.META/depends")" || exit 1
+        if [ -n "$sv_mdeps" ] && [ -n "$sv_fdeps" ] && [ "$sv_mdeps" != "$sv_fdeps" ]; then
+            die "Dependency mismatch between .META/package and .META/depends in '$sv_name'"
+        fi
+    fi
 
     VALIDATE_SOURCE_TMP="$(mktemp "${TMPDIR:-/tmp}/spm-src.XXXXXX")" || die "Cannot create temporary list"
 

@@ -49,7 +49,7 @@ Every `.spm` package consists of two top-level directories:
     ├── package                   # Package manifest (key=value)
     ├── files                     # Normalized file manifest (relative to payload root)
     ├── sha256                    # Cryptographic SHA-256 manifest
-    ├── depends                   # Line-separated dependency list (or empty)
+    ├── depends                   # Canonical sorted dependency constraints (or empty)
     ├── service                   # (Optional) Service configuration descriptor
     └── signature                 # (Reserved for future cryptographic signing)
 ```
@@ -73,13 +73,18 @@ The `package` manifest is formatted as POSIX-compliant key-value pairs (`<key>=<
 
 | Field | Required | Allowed Values / Format | Description |
 |---|---|---|---|
-| `name` | Yes | `^[a-z0-9][a-z0-9-]*$` | Package name. Lowercase alphanumeric and hyphens only. |
-| `version` | Yes | SemVer or upstream string (e.g. `1.36.1`, `0.1.0`) | Upstream package version. |
-| `release` | Yes | Integer (e.g. `1`, `2`) | Package build iteration. Defaults to `1`. |
+| `name` | Yes | `^[a-z0-9][a-z0-9-]*$` (1..64 bytes) | Package name. Lowercase alphanumeric and hyphens only. |
+| `version` | Yes | Upstream version, optionally prefixed with `epoch:` (e.g. `1.36.1`, `0.1.0`, `1:2.0.0`). Grammar in §3.5. | Upstream package version. |
+| `release` | Yes | Canonical unsigned decimal (`0` or `[1-9][0-9]*`) | Package build iteration. Defaults to `1`. |
+| `epoch` | No | Canonical unsigned decimal (e.g. `1`) | Optional epoch when not carried as a `version` prefix. Defaults to `0`. |
 | `arch` | Yes | `x86_64`, `all` | Target machine architecture. |
 | `description` | Yes | Single-line UTF-8 string | Human-readable synopsis of package functionality. |
-| `dependencies` | No | Comma- or space-separated list of package names | Declared package dependencies (mirrors `./.META/depends`). |
+| `dependencies` | No | Comma-separated canonical dependency constraints | Declared package dependencies (mirrors `./.META/depends`). |
 | `base` | Yes | `true` or `false` | Distinguishes core base packages from user packages. |
+
+The manifest is bounded (at most 64 lines, 1024 bytes per line, 64 KiB total),
+rejects control characters, duplicate keys and invalid key names, and is parsed
+without evaluation. Package metadata is untrusted input.
 
 #### Manifest Example (`./.META/package`)
 ```ini
@@ -147,13 +152,80 @@ b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c  usr/share/nini
 
 ### 3.4 Dependency List (`./.META/depends`)
 
-Contains one dependency package name per line. Empty or omitted if the package has no dependencies.
+Contains one dependency constraint per line, in canonical form. The file is
+empty when the package has no dependencies.
+
+#### Canonical Grammar
+- Sorted in byte order (`LC_ALL=C sort`), unique, one constraint per line,
+  with no leading/trailing whitespace and no blank lines.
+- Operators are only `=`, `>=`, `>`, `<=`, `<`. A bare package name is the
+  legacy any-version constraint.
+- A versioned constraint must spell a complete `version-release` identity;
+  `musl=1.2.5` is rejected because the release is ambiguous. Use
+  `musl=1.2.5-3`.
+- The epoch is supported from the start and defaults to `0`, written as
+  `name>=1:2.0.0-1`.
+- Multiple lines for the same name are ANDed into a range, e.g.
+  `musl>=1.2.5-1` plus `musl<1.3.0-1`. Contradictory constraints for the same
+  name are rejected.
+- Forbidden in canonical metadata: `!=`, OR (`|`), commas, parentheses,
+  comments, whitespace and control characters. These are rejected rather than
+  silently ignored.
+- Limits: at most 4096 lines, 512 bytes per line, 1 MiB total. Self-dependencies
+  are rejected.
 
 #### Example (`./.META/depends`):
 ```
 busybox
-ninit
+musl<1.3.0-1
+musl>=1.2.5-1
+ninit=1.2.0-2
 ```
+
+Legacy packages with one name per line remain installable and are normalized
+to the any-version constraint. The installed DB stores the canonical
+constraints of the installed package; old installed DB entries without
+constraints are treated as any-version. An older `spm` fails closed on the new
+constraint syntax because its dependency-name validator rejects the operator
+characters.
+
+---
+
+### 3.5 Version Identity and Comparator
+
+A version identity is the explicit tuple:
+
+```
+(epoch, upstream_version, release)
+```
+
+- `epoch`: canonical unsigned decimal, default `0`, compared first.
+- `upstream_version`: 1..128 bytes, starts and ends with ASCII alphanumeric,
+  interior characters from `[A-Za-z0-9.+_~-]`. Examples audited and accepted:
+  `1.2.5`, `2026.12.29`, `2.43`, `1.0rc1`, `1.0_alpha`, `1.0_p1`,
+  `1.0+git20261229`.
+- `release`: canonical unsigned decimal, required in a constraint, compared
+  last.
+- The external identity is `[epoch:]upstream_version-release` (epoch omitted
+  when `0`). An exact pin (`name=ID`) means exact identity equality.
+
+Comparator rules (implemented by `spm-resolve`, shared by builder, installer,
+remove and resolver):
+1. Compare epoch numerically; then upstream version; then release numerically.
+2. Split upstream into numeric and alphabetic runs; separators `.`, `_`, `+`,
+   `-` delimit runs (so `1.10 > 1.9`, `2026.12.29 > 2026.9.1`).
+3. Alphabetic suffixes have an explicit rank:
+   `~` < `dev` < `alpha`/`a` < `beta`/`b` < `pre`/`preview` < `rc` <
+   release end < unknown alphabetic < numeric run < `p`/`patch`/`pl` < `post`.
+   Thus `1.0rc1 < 1.0 < 1.0_p1 < 1.0+git20261229` and
+   `1.0alpha < 1.0beta`.
+4. Semantically equal token streams (for example `1.0rc1` and `1.0-rc1`) are
+   ordered deterministically by their raw textual spelling, so `compare(a,b)==0`
+   only when the identity tuple is byte-identical. This is a total order:
+   reflexive, antisymmetric and transitive, and sorting is stable across runs.
+
+Versions outside this grammar are rejected by `spm validate-source`,
+`build-package.sh` and `spm install`, never guessed by the resolver.
 
 ---
 

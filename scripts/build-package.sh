@@ -84,6 +84,31 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd -P)"
 
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+
+# Locate the dependency grammar/resolver helper (same binary spm uses).
+RESOLVE_HELPER=""
+RESOLVE_HELPER_TMP=""
+if [ -n "${SPM_RESOLVE_HELPER:-}" ] && [ -x "${SPM_RESOLVE_HELPER}" ]; then
+    RESOLVE_HELPER="${SPM_RESOLVE_HELPER}"
+elif [ -x "$REPO_ROOT/packages/spm/x/usr/libexec/spm-resolve" ]; then
+    RESOLVE_HELPER="$REPO_ROOT/packages/spm/x/usr/libexec/spm-resolve"
+elif [ -x "/usr/libexec/spm-resolve" ]; then
+    RESOLVE_HELPER="/usr/libexec/spm-resolve"
+elif command -v spm-resolve >/dev/null 2>&1; then
+    RESOLVE_HELPER="$(command -v spm-resolve)"
+elif [ -f "$REPO_ROOT/packages/spm/spm-resolve.c" ] && command -v "${CC:-cc}" >/dev/null 2>&1; then
+    # Clean checkout: the spm package has not been built yet.
+    RESOLVE_HELPER_TMP="$(mktemp "${TMPDIR:-/tmp}/spm-resolve-build.XXXXXX")" || \
+        die "Cannot create temporary resolver helper path"
+    "${CC:-cc}" -O2 -Wall -Wextra -Werror -std=c11 \
+        "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$RESOLVE_HELPER_TMP" || \
+        die "Failed to build temporary dependency resolver helper"
+    chmod 0755 "$RESOLVE_HELPER_TMP" 2>/dev/null || true
+    RESOLVE_HELPER="$RESOLVE_HELPER_TMP"
+fi
+[ -n "$RESOLVE_HELPER" ] || die "dependency resolver helper 'spm-resolve' not found or not executable (expected $REPO_ROOT/packages/spm/x/usr/libexec/spm-resolve or SPM_RESOLVE_HELPER)"
+# Shared with the spm validate-source child below.
+export SPM_RESOLVE_HELPER="$RESOLVE_HELPER"
 LEGAL_FILES=(LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md)
 for legal_rel in "${LEGAL_FILES[@]}"; do
     [ -f "$REPO_ROOT/$legal_rel" ] && [ ! -L "$REPO_ROOT/$legal_rel" ] || \
@@ -129,6 +154,7 @@ PKG_NAME="$(get_manifest_val "name")"
 PKG_VERSION="$(get_manifest_val "version")"
 PKG_ARCH="$(get_manifest_val "arch")"
 PKG_RELEASE="$(get_manifest_val "release")"
+PKG_EPOCH="$(get_manifest_val "epoch")"
 PKG_BASE="$(get_manifest_val "base")"
 PKG_DESC="$(get_manifest_val "description")"
 PKG_DEPS="$(get_manifest_val "dependencies")"
@@ -140,14 +166,21 @@ PKG_DEPS="$(get_manifest_val "dependencies")"
 
 # Validate field formats
 [[ "$PKG_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "Invalid package name '$PKG_NAME': must match ^[a-z0-9][a-z0-9-]*$ (lowercase alphanumeric and hyphens only, underscores rejected)"
-[[ "$PKG_VERSION" =~ ^[a-zA-Z0-9._-]+$ ]] || die "Invalid package version '$PKG_VERSION'"
 [ "$PKG_ARCH" = "x86_64" ] || [ "$PKG_ARCH" = "all" ] || die "Invalid package arch '$PKG_ARCH': must be strictly 'x86_64' or 'all'"
 
-# Handle release field
+# Handle release/epoch fields and validate the full version identity through
+# the same helper/grammar spm uses.
 if [ -z "$PKG_RELEASE" ]; then
     PKG_RELEASE="1"
 fi
-[[ "$PKG_RELEASE" =~ ^[0-9]+$ ]] || die "Invalid package release '$PKG_RELEASE': must be an integer"
+if ! IDENT_OUT="$("$RESOLVE_HELPER" package-identity "$PKG_VERSION" "$PKG_RELEASE" "$PKG_EPOCH")"; then
+    die "Invalid package version/release/epoch in $MANIFEST"
+fi
+IDENT_TAB="$(printf '\t')"
+OLD_IFS="$IFS"
+IFS="$IDENT_TAB"
+read -r PKG_EPOCH PKG_UPSTREAM PKG_RELEASE PKG_FULL_IDENTITY <<< "$IDENT_OUT"
+IFS="$OLD_IFS"
 
 # Handle base field
 if [ "$IS_BASE" = true ]; then
@@ -165,42 +198,37 @@ fi
 [ ! -L "$SOURCE_DIR/.META/files" ] || die "Files manifest must not be a symlink: $SOURCE_DIR/.META/files"
 [ ! -L "$SOURCE_DIR/.META/sha256" ] || die "Checksum manifest must not be a symlink: $SOURCE_DIR/.META/sha256"
 
-norm_deps_list() {
-    tr ', \t\r' '\n' | awk 'NF { print }' | LC_ALL=C sort -u
-}
-
-validate_dep_names() {
-    local d
-    while IFS= read -r d; do
-        [ -n "$d" ] || continue
-        [[ "$d" =~ ^[a-zA-Z0-9_-]+$ ]] || die "Invalid dependency name '$d'"
-    done
-}
-
+# The helper parses, validates and canonicalizes constraints from both
+# sources. The canonical .META/depends is sorted, unique, one per line.
 deps_from_manifest=""
 if [ -n "$PKG_DEPS" ]; then
-    deps_from_manifest="$(printf '%s\n' "$PKG_DEPS" | norm_deps_list)"
-    validate_dep_names <<< "$deps_from_manifest"
+    deps_from_manifest="$("$RESOLVE_HELPER" normalize-dep-string "$PKG_DEPS")"
 fi
 
 deps_from_file=""
 if [ -f "$SOURCE_DIR/.META/depends" ]; then
-    deps_from_file="$(norm_deps_list < "$SOURCE_DIR/.META/depends")"
-    if [ -n "$deps_from_file" ]; then
-        validate_dep_names <<< "$deps_from_file"
-    fi
+    deps_from_file="$("$RESOLVE_HELPER" normalize-dependencies "$SOURCE_DIR/.META/depends")"
 fi
 
 if [ -n "$deps_from_manifest" ] && [ -n "$deps_from_file" ]; then
     if [ "$deps_from_manifest" != "$deps_from_file" ]; then
         die "Dependency mismatch between .META/package dependencies= and .META/depends"
     fi
-elif [ -n "$deps_from_manifest" ] && [ -z "$deps_from_file" ]; then
-    printf '%s\n' "$PKG_DEPS" | tr ', \t\r' '\n' | awk 'NF && !seen[$0]++ { print }' > "$SOURCE_DIR/.META/depends"
-elif [ -z "$deps_from_manifest" ] && [ -n "$deps_from_file" ]; then
-    PKG_DEPS="$(awk 'NF && !seen[$0]++ { out = (out ? out "," $0 : $0) } END { print out }' "$SOURCE_DIR/.META/depends")"
+    canonical_deps="$deps_from_manifest"
+elif [ -n "$deps_from_manifest" ]; then
+    canonical_deps="$deps_from_manifest"
+elif [ -n "$deps_from_file" ]; then
+    canonical_deps="$deps_from_file"
 else
-    [ -f "$SOURCE_DIR/.META/depends" ] || touch "$SOURCE_DIR/.META/depends"
+    canonical_deps=""
+fi
+
+if [ -n "$canonical_deps" ]; then
+    printf '%s\n' "$canonical_deps" > "$SOURCE_DIR/.META/depends"
+    PKG_DEPS="$(printf '%s\n' "$canonical_deps" | awk 'NF { out = (out ? out "," $0 : $0) } END { print out }')"
+else
+    : > "$SOURCE_DIR/.META/depends"
+    PKG_DEPS=""
 fi
 
 # Update/sync .META/package
@@ -211,6 +239,14 @@ release=$PKG_RELEASE
 arch=$PKG_ARCH
 description=$PKG_DESC
 EOF
+case "$PKG_VERSION" in
+    *:*) ;; # epoch already carried as a version prefix
+    *)
+        if [ -n "$PKG_EPOCH" ] && [ "$PKG_EPOCH" != "0" ]; then
+            printf 'epoch=%s\n' "$PKG_EPOCH" >> "$MANIFEST.tmp"
+        fi
+        ;;
+esac
 if [ -n "$PKG_DEPS" ]; then
     printf 'dependencies=%s\n' "$PKG_DEPS" >> "$MANIFEST.tmp"
 fi
@@ -381,6 +417,9 @@ log "Packing deterministic archive for $PKG_NAME ($PKG_EXT)..."
 # Ensure clean temp file cleanup on exit
 cleanup() {
     rm -f "$TMP_PKG" 2>/dev/null || true
+    if [ -n "${RESOLVE_HELPER_TMP:-}" ]; then
+        rm -f "$RESOLVE_HELPER_TMP" 2>/dev/null || true
+    fi
     if [ -n "${LEGAL_STAGE_DIR:-}" ]; then
         rm -rf "$LEGAL_STAGE_DIR" 2>/dev/null || true
     fi

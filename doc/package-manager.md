@@ -175,9 +175,11 @@ followed by `die` are harmless no-ops in the trap.
   same path is excluded. Package payloads cannot touch `var/lib/spm/`, and the
   lock file is not owned by any package, so self-upgrade and forced
   self-removal preserve it.
-- A multi-package upgrade must hold one exclusive lock across all packages; it
-  must not release between packages. (`spm` has no upgrade command yet; any
-  future one must preserve this contract.)
+- A multi-package operation (such as `spm install <archive>...` resolving a
+  closure of several local archives) holds one exclusive lock across every
+  package in the plan; it does not release between packages. A partial failure
+  keeps already-committed packages consistent and the next run re-resolves and
+  converges.
 
 ### 3.5 Readers and pending journals
 
@@ -273,13 +275,18 @@ spm info sane-hello [--root <path>]
 **Example Output**:
 ```text
 Name: sane-hello
+Epoch: 0
 Version: 0.1.0
 Release: 1
 Architecture: x86_64
 Base: false
 Description: Minimal test package for S.A.N.E Linux
 Dependencies: busybox
+Status: ok
 ```
+`Status` is computed with the same resolver as install/remove: `ok` when the
+installed dependency state is satisfiable, or `broken` followed by the
+resolver diagnostic (for example after a `--force` removal).
 
 ---
 
@@ -306,16 +313,23 @@ ERROR: No package provides /usr/bin/unknown
 
 ---
 
-### 4.5 `spm install <archive.spm.tar.xz>`
-Installs a package archive into the target filesystem using a 6-stage atomic transaction.
+### 4.5 `spm install <archive.spm.tar.xz> [<archive>...]`
+Installs one or more local package archives into the target filesystem.
+The exclusive lock is acquired and interrupted journals recovered **before**
+metadata inspection and dependency resolution. All archives are validated,
+then the pure resolver computes one deterministic closure and topological plan
+for the whole invocation; packages are applied dependency-first while the
+single exclusive lock remains held.
 
 ```bash
 spm install /distro/packages/sane-hello-0.1.0-1-x86_64.spm.tar.xz [--root <path>]
+spm install ./app-1.0-1-x86_64.spm.tar.xz ./lib-1.0-1-x86_64.spm.tar.xz --root <root>
 ```
 
 **Transaction Stages**:
 1. **Archive Security Audit**: Pre-inspects archive member names and symlink targets with `tar -tf` and `tar -tvf` before uncompressing payload. Rejects path traversal (`..`), leading slashes, and escaping symlinks.
-2. **Metadata & Dependency Audit**: Reads `.META/package` and `.META/depends` directly from archive. Validates name syntax, architecture compatibility (`x86_64` or `all`), and verifies all required dependency packages are already present in `/var/lib/spm/installed/`.
+2. **Metadata & Dependency Audit**: Reads `.META/package` and `.META/depends` directly from archive and validates them with the shared strict parser (§4.9): canonical dependency constraints, version identity/epoch, name syntax, architecture (`x86_64` or `all`), base flag, and manifest/depends agreement.
+   The installed DB (including legacy name-only records) plus the local archives are then passed to `spm-resolve`. Missing dependencies, architecture mismatches, contradictory constraints, corrupt candidates, self-dependencies, new cycles and search-limit exhaustion are reported with actionable request-to-dependency chains and distinct categories. Immediately before each apply, the archive SHA-256 and manifest identity are re-verified so a stale plan cannot commit.
 3. **Collision Detection & Destination Symlink Guard**:
    - Inspects `.META/files` line-by-line: rejects empty entries, leading slashes, double slashes (`//`), path traversal (`..`), dot segments, invalid characters (`^[a-zA-Z0-9._/+-]+$`), and any payload path under the reserved package-manager namespace `var/lib/spm/`. Payload symlinks whose targets resolve into `var/lib/spm/` are rejected too.
    - Deep inspection of all destination directory path components under `TARGET_ROOT`: rejects any path component resolving outside `TARGET_ROOT` or into the reserved `var/lib/spm/` namespace via existing filesystem symlinks.
@@ -353,10 +367,11 @@ spm remove sane-hello [--root <path>]
 ```
 
 **Removal Stages** (journaled, crash-safe):
-1. **Reverse Dependency Check**: Checks `/var/lib/spm/rdeps/<pkg-name>`. If any installed package still depends on this package, uninstallation is blocked:
+1. **Reverse Dependency Check**: Reads every installed package's `depends` file (the authoritative constraints; `rdeps/` is only a lookup index) through the same dependency parser. If any installed package still declares a constraint on this package, uninstallation is blocked:
    ```text
    ERROR: Cannot remove 'busybox': required by dependent package(s): sane-hello
    ```
+   `--force` is allowed to leave dependents broken; the resulting state is detected and reported by the resolver and by `spm info` (`Status: broken`) and `spm query` (warning), never treated as healthy.
 2. **Journal**: a snapshot of the package records, `providers`, `world` and `rdeps` is written to a transaction journal and atomically activated.
 3. **Database Detach**: package records are removed from `providers`, `rdeps/` of its dependencies and `world`, and `installed/<pkg-name>/` is deleted - the database never claims files that are about to disappear.
 4. **Trash**: payload files and symlinks are moved (`rename`) into the transaction trash instead of being unlinked.
@@ -396,6 +411,86 @@ spm check-helper
 - Runs the same `flock_preflight` check as locking commands: `flock(1)` must exist in `PATH` and be able to lock a private probe file.
 - Provisioning callers (`scripts/make-image.sh`, `scripts/sane-install.sh`) run this before destructive disk or output-image replacement so a missing/unrunnable host `flock` or `spm-fsync` cannot be discovered only after the target was replaced.
 - Exits `0` and prints the resolved `flock` and helper paths when they are usable and run successfully; exits `1` otherwise, including the helper exit code and captured helper stderr when execution fails.
+
+---
+
+### 4.9 Dependency Constraints, Version Identity and Resolver
+
+`spm` uses one helper, `spm-resolve` (statically linked, installed at
+`/usr/libexec/spm-resolve`, built from `packages/spm/spm-resolve.c`), for all
+dependency parsing, validation, version comparison and resolution. The shell
+`spm` remains the lock/verification/transaction orchestrator.
+
+**Grammar** (see `doc/package-format.md` §3.4): canonical `.META/depends` is
+sorted, unique, one constraint per line, without whitespace. Operators are
+`=`, `>=`, `>`, `<=`, `<`; constraints require a complete `version-release`,
+support epochs (`name>=1:2.0.0-1`, default epoch `0`), and a bare name is a
+legacy any-version constraint. Multiple constraints on one name are ANDed.
+`!=`, OR (`|`), commas, parentheses and comments are rejected. The parser is
+bounded and rejects control characters, blank lines, duplicates and oversized
+lines without evaluation.
+
+**Version identity**: `(epoch, upstream_version, release)`. The comparator is a
+deterministic total order (epoch, then tokenized upstream version with numeric
+segments compared numerically and explicit suffix ranks, then release).
+Exact pins require exact identity including epoch and release. The full rules
+are in `doc/package-format.md` §3.5.
+
+**Resolver policies and candidate order** (`spm-resolve resolve`, pure: no
+filesystem mutation; input is a tab-separated state + candidate catalog on
+stdin):
+- *install*: keep an installed version that satisfies all active constraints;
+  otherwise choose the highest satisfying candidate. Lower versions are only
+  used for an exact target pin.
+- *upgrade*: choose the highest candidate allowed by dependent constraints and
+  exact pins before falling back to keeping the installed version.
+- *downgrade*: explicit policy only; otherwise downgrade happens only for an
+  exact target pin.
+- Candidate selection is deterministic (requested packages first, then required
+  dependencies, then remaining installed packages; candidates descending by
+  version, then arch/source/hash). It backtracks across candidates, memoizes
+  failed states, and has an explicit deterministic search limit
+  (`limit`, default 50000 states).
+- Arch `all` is compatible with any target arch; two candidates with the same
+  `(epoch, upstream_version, release)` identity (for example `x86_64` and
+  `all`) are rejected as `AMBIGUOUS_CANDIDATE` instead of depending on input
+  order.
+- New cycles are rejected (`CYCLE`) because each `spm` transaction is
+  per-package; an existing satisfied all-installed cycle is tolerated as
+  existing state but never justifies a new cycle. Self-dependencies are
+  rejected (`SELF_DEPENDENCY`).
+
+**Distinct conflict categories** on stderr with request → dependency chain,
+installed identity, candidate list and rejected reason:
+`MISSING_DEPENDENCY`, `ARCH_MISMATCH`, `CONTRADICTORY_CONSTRAINTS`,
+`CORRUPT_CANDIDATE`, `CONSTRAINT_MISMATCH`, `SELF_DEPENDENCY`, `CYCLE`,
+`REMOVE_BLOCKED`, `SEARCH_LIMIT`, `AMBIGUOUS_CANDIDATE`.
+
+**Helper CLI** (used by tests and tooling):
+```
+spm-resolve compare <version-a> <version-b>     # -1 | 0 | 1
+spm-resolve parse-version <version>             # epoch<TAB>upstream<TAB>release<TAB>full
+spm-resolve validate-version <version>
+spm-resolve validate-upstream <version> [epoch]
+spm-resolve package-identity <version> <release> [epoch]
+spm-resolve validate-constraint <constraint>
+spm-resolve normalize-dep-string <dependencies>
+spm-resolve validate-depends <file>
+spm-resolve validate-install-depends <file>
+spm-resolve normalize-dependencies <file>
+spm-resolve dependencies-names <file>
+spm-resolve validate-manifest <file>
+spm-resolve manifest-dependencies <file>
+spm-resolve db-input <installed-dir>
+spm-resolve dependents <installed-dir> <pkg>
+spm-resolve resolve < protocol
+```
+
+The installed DB is authoritative for dependency constraints: `rdeps/`
+remains a name-only lookup index for diagnostics and compatibility, while
+remove/upgrade decisions parse `installed/<pkg>/depends`. Legacy name-only
+packages and old installed records without constraints are treated as
+any-version; old `spm` fails closed on new constraint syntax.
 
 ---
 
@@ -534,7 +629,7 @@ flowchart TD
 | Trust anchor | minisign signature over one index + per-package SHA-256 | OpenPGP keyring over Release files | PGP keyring over package signatures | RSA keys over the index |
 | Shell hooks | forbidden (declarative ninit snippets only) | maintainer scripts | install scripts | install scripts |
 | Transaction | staged install + unified rollback journal | dpkg unpack/configure, no apt rollback | none | none |
-| Dependency solver | name-based closure (no SAT solver) | complex | complex | simple |
+| Dependency solver | deterministic constrained resolver with bounded backtracking (`spm-resolve`) | complex | complex | simple |
 | Offline install | first-class, no network needed | needs a local cache/mirror | needs a local cache | needs a local cache |
 
 Why this shape:
@@ -565,7 +660,7 @@ Versions in the examples are the ones published when this document was written; 
 
 `spm remove` refuses to remove a package that another installed package still depends on, and refuses to remove `base=true` packages without `--force`.
 
-`--force` bypasses only package-protection guards - the `base=true` guard and the guard for a package providing a trusted setuid `/usr/bin/doas` (the privileged escalation binary). It never bypasses authentication: spm already runs with the privileges you authenticated for (root or via doas), and `--force` only affects what the package manager is willing to uninstall. Reverse dependencies always block, even with `--force`: removing a package that others need is a different decision and must be made explicitly (remove the dependents first). Note that removing a base package such as `ninit` with `--force` leaves a system that cannot boot - the rescue shell is part of ninit; a fallback boot entry is planned separately.
+`--force` bypasses package-protection guards - the `base=true` guard, the guard for a package providing a trusted setuid `/usr/bin/doas` (the privileged escalation binary), and the dependent-constraint guard. It never bypasses authentication: spm already runs with the privileges you authenticated for (root or via doas). Forcing removal of a package that other packages require leaves a deliberately **broken** state (detected by `spm info`, `spm query` and the resolver; fix by reinstalling the dependency or removing/upgrading dependents). Removing a base package such as `ninit` with `--force` leaves a system that cannot boot - the rescue shell is part of ninit; a fallback boot entry is planned separately.
 
 Package metadata format is canonical `key=value` lines, one per line, no trailing whitespace: the parser takes the first matching line and strips only CR/LF, so `base=true ` (trailing space) is NOT recognized as `true`.
 
@@ -610,6 +705,10 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
   closes the descriptor, and exits non-zero after reporting **every** path
   that failed. An empty path list is a successful no-op. Paths are passed
   directly, so a leading `-` is a path, not an option.
+- The resolver helper `spm-resolve` uses the same resolution policy
+  (`SPM_RESOLVE_HELPER`/`SPM_RESOLVE` for non-root tests, then
+  `/usr/libexec/spm-resolve`, then the repo-tree built helper). It is invoked
+  read-only and never mutates the target root or database.
 - At transaction start `spm` copies the resolved helper into a private
   host-side directory created with `mktemp -d` (`0700`, outside
   `TARGET_ROOT`) and uses that pinned copy for every later barrier. The temp
