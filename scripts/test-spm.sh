@@ -7891,33 +7891,45 @@ test_lock_busybox_flock_audit() {
         test_fail "L12" "image/installer do not validate the installed root BusyBox flock applet"
         return
     fi
-    if ! grep -qF 'chroot "$MNT_DIR/root" /bin/busybox --list' "$REPO_ROOT/scripts/make-image.sh" ||
-       ! grep -qF 'chroot "$TARGET_ROOT" /bin/busybox --list' "$REPO_ROOT/scripts/sane-install.sh"; then
-        test_fail "L12" "image/installer do not probe the installed BusyBox inside chroot"
+    if ! grep -qF 'Installed root is missing executable /bin/sh' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'Installed root is missing executable /bin/sh' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer do not distinguish a missing guest /bin/sh"
         return
     fi
-    if ! grep -qF 'guest_chroot "$MNT_DIR/root" /bin/sh' "$REPO_ROOT/scripts/make-image.sh" ||
-       ! grep -qF 'guest_chroot "$TARGET_ROOT" /bin/sh' "$REPO_ROOT/scripts/sane-install.sh"; then
-        test_fail "L12" "image/installer do not open the flock probe descriptor inside the chroot shell"
+    if ! grep -qF 'guest_chroot() {' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'guest_chroot() {' "$REPO_ROOT/scripts/sane-install.sh" ||
+       ! grep -qF 'verify_installed_root_flock() {' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'verify_installed_root_flock() {' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer lack guest-namespace flock verification functions"
         return
     fi
-    if ! grep -qF 'busybox chroot "$@"' "$REPO_ROOT/scripts/make-image.sh" ||
-       ! grep -qF 'busybox chroot "$@"' "$REPO_ROOT/scripts/sane-install.sh"; then
+    if ! grep -qF 'verify_installed_root_flock "$MNT_DIR/root" "refusing to complete the image"' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'verify_installed_root_flock "$TARGET_ROOT" "refusing to complete installation"' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer do not call verify_installed_root_flock with fail-closed refusal"
+        return
+    fi
+    if ! grep -qF 'busybox chroot --help' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'busybox chroot --help' "$REPO_ROOT/scripts/sane-install.sh"; then
         test_fail "L12" "image/installer lack the BusyBox chroot fallback for installed systems"
         return
     fi
     local l12_script
     for l12_script in "$REPO_ROOT/scripts/make-image.sh" "$REPO_ROOT/scripts/sane-install.sh"; do
         if ! grep -qF 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' "$l12_script" ||
-           ! grep -qF 'probe_dir=$(mktemp -d /tmp/spm-flock-preflight.XXXXXX)' "$l12_script" ||
-           ! grep -qF '/bin/flock -n -x 9 9>"$probe"' "$l12_script" ||
-           ! grep -qF 'flock -n -x 8 8>"$probe"' "$l12_script"; then
-            test_fail "L12" "$(basename "$l12_script") does not probe /bin/flock and the boot PATH flock on a private probe file"
+           ! grep -qF 'mktemp -d "$root/tmp/spm-flock-preflight.XXXXXX"' "$l12_script" ||
+           ! grep -qF '/bin/flock -n -x 9 9>"$1"' "$l12_script" ||
+           ! grep -qF 'flock -n -x 8 8>"$1"' "$l12_script"; then
+            test_fail "L12" "$(basename "$l12_script") does not probe /bin/flock and the boot PATH flock on a host-created private probe file"
+            return
+        fi
+        if grep -qE -- '--list.*grep[[:space:]]+-q' "$l12_script"; then
+            test_fail "L12" "$(basename "$l12_script") pipes busybox --list into grep -q (unsafe under pipefail)"
             return
         fi
         if grep -qF 'tmp/.spm-flock-preflight' "$l12_script" ||
-           grep -qF 'is not a busybox applet link' "$l12_script"; then
-            test_fail "L12" "$(basename "$l12_script") still uses the predictable probe path or matches flock link text"
+           grep -qF 'is not a busybox applet link' "$l12_script" ||
+           grep -qF 'GUEST_FLOCK_PROBE' "$l12_script"; then
+            test_fail "L12" "$(basename "$l12_script") still uses the predictable probe path, matches flock link text or needs guest mktemp"
             return
         fi
     done
@@ -7966,6 +7978,174 @@ test_lock_shared_readonly_lockfile() {
         return
     fi
     test_pass "L13: shared readers open spm.lock read-only and work with a 0444 lock file"
+}
+
+# -----------------------------------------------------------------------------
+# L14: execute the actual guest flock preflight from make-image.sh and
+# sane-install.sh against chroot fixtures (working, broken /bin/flock, broken
+# PATH flock, missing BusyBox applet, guest without mktemp).
+# -----------------------------------------------------------------------------
+test_guest_flock_preflight_fixtures() {
+    local tdir="$TEST_TMP/guest_flock_fixtures"
+    local run_as=""
+    mkdir -p "$tdir"
+    if [ "$(id -u)" -ne 0 ]; then
+        if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            run_as="sudo"
+        elif command -v unshare >/dev/null 2>&1 && unshare -Ur true 2>/dev/null; then
+            run_as="unshare -Ur"
+        else
+            test_fail "L14" "root, sudo or unprivileged user namespaces are required for chroot fixtures"
+            return
+        fi
+    fi
+
+    cat > "$tdir/fake-busybox.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--list") == 0) {
+        fputs("flock\nsh\n", stdout);
+        return 0;
+    }
+    return 1;
+}
+C
+    ${CC:-cc} -static -O2 -o "$tdir/fake-busybox" "$tdir/fake-busybox.c" || {
+        test_fail "L14" "could not compile static fake busybox for chroot fixtures"
+        return
+    }
+
+    l14_make_fixture() {
+        local froot="$1"
+        local lib=""
+        rm -rf "$froot"
+        mkdir -p "$froot/bin" "$froot/usr/bin" "$froot/tmp"
+        cp -L /bin/sh "$froot/bin/sh"
+        for lib in $(ldd /bin/sh 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i }'); do
+            mkdir -p "$froot$(dirname "$lib")"
+            cp -L "$lib" "$froot$lib"
+        done
+        cp "$tdir/fake-busybox" "$froot/bin/busybox"
+        chmod 755 "$froot/bin/busybox"
+        printf '#!/bin/sh\nexit 0\n' > "$froot/bin/flock"
+        chmod 755 "$froot/bin/flock"
+        chmod 1777 "$froot/tmp"
+    }
+
+    l14_run_preflight() {
+        local script="$1"
+        local froot="$2"
+        local out="$3"
+        local name=""
+        local lib=""
+        local driver=""
+        local driver_shell="sh"
+        local driver_set="set -eu"
+        local rc=0
+        name="$(basename "$script")"
+        lib="$tdir/lib-$name.sh"
+        driver="$tdir/driver-$name.sh"
+        if [ "$name" = "make-image.sh" ]; then
+            driver_shell="bash"
+            driver_set="set -euo pipefail"
+        fi
+        sed -n '/^guest_chroot() {/,/^}/p; /^verify_installed_root_flock() {/,/^}/p' \
+            "$script" > "$lib"
+        if ! grep -qF 'guest_chroot() {' "$lib" ||
+           ! grep -qF 'verify_installed_root_flock() {' "$lib"; then
+            printf 'extract-failed\n' > "$out"
+            return 99
+        fi
+        cat > "$driver" <<EOF
+#!/bin/sh
+$driver_set
+PATH="/usr/sbin:/sbin:\$PATH"
+SUDO=""
+die() { printf 'ERROR: %s\\n' "\$*" >&2; exit 1; }
+FLOCK_PROBE_DIR=""
+. "$lib"
+verify_installed_root_flock "$froot" "refusing to complete test provisioning"
+printf 'PREFLIGHT-OK\\n'
+EOF
+        chmod 755 "$driver"
+        $run_as "$driver_shell" "$driver" >"$out" 2>&1 || rc=$?
+        return "$rc"
+    }
+
+    local script root out rc
+    for script in "$REPO_ROOT/scripts/make-image.sh" "$REPO_ROOT/scripts/sane-install.sh"; do
+        root="$tdir/good-$(basename "$script")"
+        out="$tdir/good.out"
+        l14_make_fixture "$root"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -ne 0 ] || ! grep -qF 'PREFLIGHT-OK' "$out"; then
+            test_fail "L14" "$(basename "$script") good fixture failed (rc=$rc out=$(cat "$out"))"
+            return
+        fi
+        if [ -n "$(find "$root/tmp" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+            test_fail "L14" "$(basename "$script") left probe files in guest /tmp"
+            return
+        fi
+
+        root="$tdir/broken-bin-flock-$(basename "$script")"
+        out="$tdir/broken-bin-flock.out"
+        l14_make_fixture "$root"
+        printf '#!/bin/sh\nexit 1\n' > "$root/bin/flock"
+        printf '#!/bin/sh\nexit 0\n' > "$root/usr/bin/flock"
+        chmod 755 "$root/usr/bin/flock"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -eq 0 ] || grep -qF 'PREFLIGHT-OK' "$out"; then
+            test_fail "L14" "$(basename "$script") accepted a broken /bin/flock even when PATH flock works"
+            return
+        fi
+
+        root="$tdir/broken-path-flock-$(basename "$script")"
+        out="$tdir/broken-path-flock.out"
+        l14_make_fixture "$root"
+        printf '#!/bin/sh\nexit 1\n' > "$root/usr/bin/flock"
+        chmod 755 "$root/usr/bin/flock"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -eq 0 ] || grep -qF 'PREFLIGHT-OK' "$out"; then
+            test_fail "L14" "$(basename "$script") accepted a broken PATH-resolved flock"
+            return
+        fi
+
+        root="$tdir/missing-sh-$(basename "$script")"
+        out="$tdir/missing-sh.out"
+        l14_make_fixture "$root"
+        rm -f "$root/bin/sh"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -eq 0 ] ||
+           ! grep -qF 'Installed root is missing executable /bin/sh' "$out"; then
+            test_fail "L14" "$(basename "$script") did not report a missing guest /bin/sh distinctly (rc=$rc out=$(cat "$out"))"
+            return
+        fi
+
+        root="$tdir/no-applet-$(basename "$script")"
+        out="$tdir/no-applet.out"
+        l14_make_fixture "$root"
+        cat > "$root/bin/busybox" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--list" ]; then
+    printf 'sh\n'
+fi
+exit 0
+SH
+        chmod 755 "$root/bin/busybox"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -eq 0 ] ||
+           ! grep -qF 'Installed root BusyBox lacks the flock applet required by spm' "$out"; then
+            test_fail "L14" "$(basename "$script") did not reject BusyBox without flock (rc=$rc out=$(cat "$out"))"
+            return
+        fi
+    done
+    test_pass "L14: guest flock preflight fixtures cover working (no guest mktemp), broken /bin/flock, broken PATH flock, missing /bin/sh and missing applet"
 }
 
 # -----------------------------------------------------------------------------
@@ -8074,6 +8254,7 @@ main() {
     test_lock_reentrant_same_process
     test_lock_busybox_flock_audit
     test_lock_shared_readonly_lockfile
+    test_guest_flock_preflight_fixtures
 
     printf '\n==================================================\n'
     printf 'SPM Test Suite Summary: %d passed, %d failed\n' "$PASSED_COUNT" "$FAILED_COUNT"

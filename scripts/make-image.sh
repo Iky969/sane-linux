@@ -246,7 +246,10 @@ fi
 
 # spm requires the flock applet for every locking command. Refuse to assemble an
 # image whose BusyBox lacks it; run scripts/build-rootfs.sh in source mode first.
-if ! "$BUSYBOX_BIN" --list 2>/dev/null | grep -qx flock; then
+# Capture the full list before grepping: under `set -o pipefail`,
+# an early-exiting grep can cause busybox to die on SIGPIPE.
+initramfs_bb_applets="$("$BUSYBOX_BIN" --list 2>/dev/null || true)"
+if ! printf '%s\n' "$initramfs_bb_applets" | grep -qx flock; then
     die "Selected BusyBox '$BUSYBOX_BIN' lacks the flock applet required by spm (build the rootfs from source first)"
 fi
 
@@ -326,10 +329,15 @@ info "Packages dir : $PACKAGES_DIR"
 LOOP_DEV=""
 MNT_DIR=""
 INITRAMFS_STAGING=""
+FLOCK_PROBE_DIR=""
 
 cleanup() {
     local rc=$?
     set +e
+    if [ -n "$FLOCK_PROBE_DIR" ] && [ -d "$FLOCK_PROBE_DIR" ]; then
+        $SUDO rm -rf "$FLOCK_PROBE_DIR" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+    fi
     if [ -n "$MNT_DIR" ] && [ -d "$MNT_DIR" ]; then
         if mountpoint -q "$MNT_DIR/boot" 2>/dev/null; then
             $SUDO umount "$MNT_DIR/boot" 2>/dev/null || true
@@ -552,7 +560,7 @@ $SUDO chmod 1777 "$MNT_DIR/root/tmp"
 guest_chroot() {
     if $SUDO sh -c 'command -v chroot >/dev/null 2>&1'; then
         $SUDO chroot "$@"
-    elif [ -x /bin/busybox ] && /bin/busybox --list 2>/dev/null | grep -qx chroot; then
+    elif [ -x /bin/busybox ] && $SUDO /bin/busybox chroot --help >/dev/null 2>&1; then
         $SUDO /bin/busybox chroot "$@"
     else
         die "chroot is required to validate the installed root"
@@ -565,26 +573,57 @@ guest_chroot() {
 # and a working effective flock on the boot service PATH before completing the
 # image; otherwise every guest spm command would fail closed. Running probes in
 # the guest namespace prevents guest-absolute symlinks from resolving against
-# the build host, and the probe file lives in a private mktemp directory rather
-# than at a predictable path in the world-writable guest /tmp.
-if ! guest_chroot "$MNT_DIR/root" /bin/busybox --list >/dev/null 2>&1; then
-    die "Installed root is missing executable /bin/busybox"
-fi
-if ! guest_chroot "$MNT_DIR/root" /bin/busybox --list 2>/dev/null | grep -qx flock; then
-    die "Installed root BusyBox lacks the flock applet required by spm"
-fi
-if ! guest_chroot "$MNT_DIR/root" /bin/sh >/dev/null 2>&1 <<'GUEST_FLOCK_PROBE'
-set -e
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
-probe_dir=$(mktemp -d /tmp/spm-flock-preflight.XXXXXX)
-trap 'rm -rf "$probe_dir"' EXIT
-probe=$(mktemp "$probe_dir/probe.XXXXXX")
-/bin/flock -n -x 9 9>"$probe"
-flock -n -x 8 8>"$probe"
-GUEST_FLOCK_PROBE
-then
-    die "Installed root flock is not usable; refusing to complete the image"
-fi
+# the build host, and the probe directory/file are created privately by the
+# host so no guest mktemp or predictable /tmp path is required.
+verify_installed_root_flock() {
+    local root="$1"
+    local refusal="$2"
+    local applets=""
+    local probe_dir=""
+    local probe_file=""
+    local guest_probe=""
+
+    if ! guest_chroot "$root" /bin/busybox --list >/dev/null 2>&1; then
+        die "Installed root is missing executable /bin/busybox"
+    fi
+    # Capture the full applet list before grepping: under `set -o pipefail`,
+    # an early-exiting grep can cause busybox to die on SIGPIPE.
+    applets="$(guest_chroot "$root" /bin/busybox --list 2>/dev/null || true)"
+    if ! printf '%s\n' "$applets" | grep -qx flock; then
+        die "Installed root BusyBox lacks the flock applet required by spm"
+    fi
+    if ! guest_chroot "$root" /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+        die "Installed root is missing executable /bin/sh"
+    fi
+
+    probe_dir="$($SUDO mktemp -d "$root/tmp/spm-flock-preflight.XXXXXX")" || \
+        die "Cannot create guest flock probe directory in $root/tmp"
+    FLOCK_PROBE_DIR="$probe_dir"
+    probe_file="$($SUDO mktemp "$probe_dir/probe.XXXXXX")" || {
+        $SUDO rm -rf "$probe_dir" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+        die "Cannot create guest flock probe file in $probe_dir"
+    }
+    guest_probe="/tmp/${probe_dir##*/}/${probe_file##*/}"
+
+    # Open the descriptor inside the privileged chroot shell (so sudo's
+    # closefrom policy cannot close it), then execute both the guest's
+    # /bin/flock and the effective flock on ninit's fixed service PATH.
+    if ! guest_chroot "$root" /bin/sh -c '
+        set -e
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        /bin/flock -n -x 9 9>"$1"
+        flock -n -x 8 8>"$1"
+    ' sh "$guest_probe" >/dev/null 2>&1; then
+        $SUDO rm -rf "$probe_dir" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+        die "Installed root flock is not usable; $refusal"
+    fi
+    $SUDO rm -rf "$probe_dir" 2>/dev/null || true
+    FLOCK_PROBE_DIR=""
+}
+
+verify_installed_root_flock "$MNT_DIR/root" "refusing to complete the image"
 
 # Configure /etc/fstab
 log "Configuring /etc/fstab and /etc/init.conf..."
