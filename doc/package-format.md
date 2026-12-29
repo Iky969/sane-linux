@@ -84,7 +84,12 @@ The `package` manifest is formatted as POSIX-compliant key-value pairs (`<key>=<
 
 The manifest is bounded (at most 64 lines, 1024 bytes per line, 64 KiB total),
 rejects control characters, duplicate keys and invalid key names, and is parsed
-without evaluation. Package metadata is untrusted input.
+without evaluation. Blank (empty) lines are ignored, consistently with
+installed-DB reads. Package metadata is untrusted input. The builder validates
+the rewritten manifest after canonicalizing `dependencies=`, so a generated
+manifest that would exceed these limits (for example a `dependencies=` line
+longer than 1024 bytes) is rejected instead of publishing an uninstallable
+archive.
 
 #### Manifest Example (`./.META/package`)
 ```ini
@@ -167,7 +172,8 @@ empty when the package has no dependencies.
   `name>=1:2.0.0-1`.
 - Multiple lines for the same name are ANDed into a range, e.g.
   `musl>=1.2.5-1` plus `musl<1.3.0-1`. Contradictory constraints for the same
-  name are rejected.
+  name are rejected, including strict bounds that leave no possible release
+  between consecutive releases (`lib>1.0-1` with `lib<1.0-2`).
 - Forbidden in canonical metadata: `!=`, OR (`|`), commas, parentheses,
   comments, whitespace and control characters. These are rejected rather than
   silently ignored.
@@ -217,7 +223,7 @@ remove and resolver):
 3. Alphabetic suffixes have an explicit rank:
    `~` < `dev` < `alpha`/`a` < `beta`/`b` < `pre`/`preview` < `rc` <
    release end < unknown alphabetic < numeric run < `p`/`patch`/`pl` < `post`.
-   Thus `1.0rc1 < 1.0 < 1.0_p1 < 1.0+git20261229` and
+   Thus `1.0rc1 < 1.0 < 1.0+git20261229 < 1.0_p1` and
    `1.0alpha < 1.0beta`.
 4. Semantically equal token streams (for example `1.0rc1` and `1.0-rc1`) are
    ordered deterministically by their raw textual spelling, so `compare(a,b)==0`

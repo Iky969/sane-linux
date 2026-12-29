@@ -284,9 +284,12 @@ Description: Minimal test package for S.A.N.E Linux
 Dependencies: busybox
 Status: ok
 ```
-`Status` is computed with the same resolver as install/remove: `ok` when the
-installed dependency state is satisfiable, or `broken` followed by the
-resolver diagnostic (for example after a `--force` removal).
+`Status` is computed with the same resolver constraint grammar as
+install/remove and reflects the queried package's own dependency constraints:
+`ok` when they are satisfied by the installed set, or `broken` followed by the
+specific problem (for example after a `--force` removal of a dependency). If
+another installed package is broken while the queried package is healthy, the
+status stays `ok` and a separate warning names the actually broken package(s).
 
 ---
 
@@ -305,6 +308,11 @@ spm query usr/bin/sane-hello --root /mnt/target
 ```text
 /usr/bin/sane-hello is provided by sane-hello
 ```
+
+If the installed dependency state is broken, `spm query` still reports the
+provider and exits `0`, but prints a warning to stderr. The warning reports a
+database-wide broken state (naming the broken package(s)) unless the queried
+package itself is unhealthy, in which case it names that package.
 
 If no package provides the path, `spm` exits with code `1`:
 ```text
@@ -401,7 +409,7 @@ spm recover [--root <path>]
 ---
 
 ### 4.8 `spm check-helper`
-Verifies that this `spm` executable can use host `flock(1)` and resolve and execute the host durability helper using the same resolution and root/non-root override policy as a transaction, without touching any target root or database.
+Verifies that this `spm` executable can use host `flock(1)` and resolve and execute the host durability helper (`spm-fsync`) and dependency resolver helper (`spm-resolve`) using the same resolution and root/non-root override policy as a transaction, without touching any target root or database.
 
 ```bash
 spm check-helper
@@ -409,7 +417,8 @@ spm check-helper
 
 - Host-only and takes no arguments. Global `--root`/`--force` options are accepted by the parser but ignored; no target root or database is created.
 - Runs the same `flock_preflight` check as locking commands: `flock(1)` must exist in `PATH` and be able to lock a private probe file.
-- Provisioning callers (`scripts/make-image.sh`, `scripts/sane-install.sh`) run this before destructive disk or output-image replacement so a missing/unrunnable host `flock` or `spm-fsync` cannot be discovered only after the target was replaced.
+- Resolves both `spm-fsync` and `spm-resolve` with the transaction selection/privilege policy, executes the durability helper, and runs a resolver smoke check (`package-identity 1.0 1`, verifying the expected output) without mutating any target.
+- Provisioning callers (`scripts/make-image.sh`, `scripts/sane-install.sh`) run this before destructive disk or output-image replacement so a missing/unrunnable host `flock`, `spm-fsync` or `spm-resolve` cannot be discovered only after the target was replaced.
 - Exits `0` and prints the resolved `flock` and helper paths when they are usable and run successfully; exits `1` otherwise, including the helper exit code and captured helper stderr when execution fails.
 
 ---
@@ -427,8 +436,11 @@ sorted, unique, one constraint per line, without whitespace. Operators are
 support epochs (`name>=1:2.0.0-1`, default epoch `0`), and a bare name is a
 legacy any-version constraint. Multiple constraints on one name are ANDed.
 `!=`, OR (`|`), commas, parentheses and comments are rejected. The parser is
-bounded and rejects control characters, blank lines, duplicates and oversized
-lines without evaluation.
+bounded and rejects control characters, blank lines in canonical `.META/depends`,
+duplicates and oversized lines without evaluation. Package manifests are
+validated with the same manifest grammar used for installed-DB records; blank
+lines in a manifest are ignored consistently in both paths (the canonical
+`.META/depends` file still rejects blank lines).
 
 **Version identity**: `(epoch, upstream_version, release)`. The comparator is a
 deterministic total order (epoch, then tokenized upstream version with numeric
@@ -448,9 +460,14 @@ stdin):
   exact target pin.
 - Candidate selection is deterministic (requested packages first, then required
   dependencies, then remaining installed packages; candidates descending by
-  version, then arch/source/hash). It backtracks across candidates, memoizes
-  failed states, and has an explicit deterministic search limit
-  (`limit`, default 50000 states).
+  version, then arch/source/hash). It backtracks across candidates using an
+  iterative heap-backed search stack, memoizes failed states, and has an
+  explicit deterministic search limit (`limit`, default 50000 states).
+- A blocked removal reports the dependent package(s) that still require the
+  package, for example `cannot remove 'alib': it is still required by app`.
+- Legacy installed manifests without `release` keep their complete upstream
+  version (including dashes) and default to release `1`, matching
+  `package-identity` and the pre-resolution re-verification.
 - Arch `all` is compatible with any target arch; two candidates with the same
   `(epoch, upstream_version, release)` identity (for example `x86_64` and
   `all`) are rejected as `AMBIGUOUS_CANDIDATE` instead of depending on input
@@ -483,6 +500,8 @@ spm-resolve validate-manifest <file>
 spm-resolve manifest-dependencies <file>
 spm-resolve db-input <installed-dir>
 spm-resolve dependents <installed-dir> <pkg>
+spm-resolve broken-packages <installed-dir>   # <pkg><TAB><category><TAB><detail> per broken package
+spm-resolve check-installed <installed-dir> <pkg>  # exit 0 healthy, 1 broken, 2 error
 spm-resolve resolve < protocol
 ```
 
@@ -736,10 +755,10 @@ PATH...`, shipped in the `spm` package at `/usr/libexec/spm-fsync`.
   when `spm` runs as root: an environment-controlled executable path is not
   a safe surface for a privileged process. The helper is linked statically
   in the package, so a libc upgrade cannot change it mid-transaction.
-- `spm check-helper` verifies host `flock(1)` and resolves and executes this
-  helper through the same policy (including ignoring the overrides for a
-  root-run `spm`) so provisioning callers can prove the host prerequisites work
-  before they destroy a disk or image.
+- `spm check-helper` verifies host `flock(1)` and resolves and executes both
+  this helper and `spm-resolve` through the same policy (including ignoring the
+  overrides for a root-run `spm`) so provisioning callers can prove the host
+  prerequisites work before they destroy a disk or image.
 - There is **no `sync` fallback**. A missing helper or a failed `fsync` is
   fail-closed: the transaction stops before the next step and the journal is
   left for `spm recover`.

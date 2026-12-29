@@ -103,7 +103,8 @@ check_reject() {
 check_reject "whitespace" 'musl >=1.2.5-1\n' "Whitespace"
 check_reject "unknown operator !=" 'musl!=1.2.5-1\n' "Unsupported dependency operator"
 check_reject "unknown operator ===" 'musl==1.2.5-1\n' "Unsupported dependency operator"
-check_reject "missing release" 'musl=1.2.5\n' "Invalid version"
+check_reject "missing release" 'musl=1.2.5\n' \
+    "Invalid version in dependency constraint 'musl=1.2.5': Invalid version '1.2.5': missing complete version-release"
 check_reject "invalid name" 'Musl>=1.2.5-1\n' "Invalid dependency name"
 check_reject "duplicate line" 'musl\nmusl\n' "Duplicate dependency"
 check_reject "contradictory duplicate" 'musl=1.2.5-1\nmusl=1.2.6-1\n' "Contradictory dependency constraints"
@@ -199,10 +200,6 @@ for _ in range(800):
     if ab<0 and bc<0: assert ac<0,(a,b,c)
     if ab==0 and bc==0: assert ac==0
 # deterministic sort
-s1=sorted(full,key=lambda x: 0) # placeholder
-def key(a):
-    # insertion sort using comparator via sorted wrapper
-    return a
 from functools import cmp_to_key
 r1=sorted(full,key=cmp_to_key(cmp))
 r2=sorted(full,key=cmp_to_key(cmp))
@@ -536,6 +533,264 @@ if sh "$SPM_BIN" validate-source "$vsrc" >/dev/null 2>&1; then
     ok "validate-source accepts name-only legacy depends with bare-name-only manifest"
 else
     bad "validate-source accepts legacy depends" "rejected"
+fi
+
+# -----------------------------------------------------------------------------
+# 5. Review regression tests
+# -----------------------------------------------------------------------------
+# Error formatting must not overlap the message buffer.
+err=""
+err="$("$RESOLVE" validate-constraint 'lib=1.0' 2>&1)" || true
+if [ "$err" = "ERROR: Invalid version in dependency constraint 'lib=1.0': Invalid version '1.0': missing complete version-release" ]; then
+    ok "invalid constraint error message is complete and not corrupted"
+else
+    bad "invalid constraint error message is complete" "got: $err"
+fi
+
+# Empty interval between consecutive releases is rejected; inclusive lower
+# bound remains valid.
+printf 'lib<1.0-2\nlib>1.0-1\n' > "$TEST_TMP/empty-interval.depends"
+rc=0
+"$RESOLVE" validate-depends "$TEST_TMP/empty-interval.depends" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && ok "empty interval between consecutive releases rejected" || \
+    bad "empty interval between consecutive releases rejected" "accepted"
+printf 'lib<1.0-2\nlib>=1.0-1\n' > "$TEST_TMP/inclusive-interval.depends"
+if "$RESOLVE" validate-depends "$TEST_TMP/inclusive-interval.depends" >/dev/null 2>&1; then
+    ok "inclusive lower bound interval remains valid"
+else
+    bad "inclusive lower bound interval remains valid" "rejected"
+fi
+
+# Manifests with blank lines are handled consistently by strict validation and
+# installed-DB reading.
+printf 'name=pkgx\n\nversion=1.0.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n\n' > "$TEST_TMP/blank.manifest"
+rm -rf "$TEST_TMP/blankdb"
+mkdir -p "$TEST_TMP/blankdb/pkgx"
+cp "$TEST_TMP/blank.manifest" "$TEST_TMP/blankdb/pkgx/package"
+: > "$TEST_TMP/blankdb/pkgx/depends"
+if "$RESOLVE" validate-manifest "$TEST_TMP/blank.manifest" >/dev/null 2>&1 && \
+   [ "$("$RESOLVE" db-input "$TEST_TMP/blankdb" 2>/dev/null)" = "installed${tab}pkgx${tab}0${tab}1.0.0${tab}1${tab}x86_64" ]; then
+    ok "manifest blank lines accepted consistently by validate-manifest and db-input"
+else
+    bad "manifest blank lines accepted consistently" "validate-manifest/db-input disagree"
+fi
+printf '\n' > "$TEST_TMP/onlyblank.manifest"
+rc=0
+"$RESOLVE" validate-manifest "$TEST_TMP/onlyblank.manifest" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && ok "blank-only manifest rejected" || bad "blank-only manifest rejected" "accepted"
+
+# Legacy manifest without release preserves the full upstream version and
+# defaults release to 1.
+rm -rf "$TEST_TMP/legacydb"
+mkdir -p "$TEST_TMP/legacydb/oldpkg"
+printf 'name=oldpkg\nversion=1.0-2\narch=x86_64\ndescription=d\nbase=false\n' > "$TEST_TMP/legacydb/oldpkg/package"
+: > "$TEST_TMP/legacydb/oldpkg/depends"
+if [ "$("$RESOLVE" db-input "$TEST_TMP/legacydb" 2>/dev/null)" = "installed${tab}oldpkg${tab}0${tab}1.0-2${tab}1${tab}x86_64" ]; then
+    ok "legacy manifest without release keeps full upstream and default release 1"
+else
+    bad "legacy manifest without release" "got: $("$RESOLVE" db-input "$TEST_TMP/legacydb" 2>&1)"
+fi
+
+# REMOVE_BLOCKED names the dependent package, not the constraint text.
+remove_block_in="arch${tab}x86_64
+policy${tab}install
+remove${tab}alib
+installed${tab}app${tab}0${tab}1.0${tab}1${tab}x86_64
+idep${tab}app${tab}alib
+installed${tab}alib${tab}0${tab}1.0${tab}1${tab}x86_64
+"
+err="$(printf '%s' "$remove_block_in" | "$RESOLVE" resolve 2>&1)" || true
+if printf '%s\n' "$err" | grep -qF "cannot remove 'alib': it is still required by app"; then
+    ok "REMOVE_BLOCKED names the dependent package"
+else
+    bad "REMOVE_BLOCKED names the dependent package" "got: $err"
+fi
+
+# Fallback plan loop (nodes left behind by a pre-existing kept cycle) must use
+# version_cmp for install/upgrade/downgrade actions.
+cycle_plan_in="arch${tab}x86_64
+policy${tab}install
+request${tab}a=1.0-1
+installed${tab}a${tab}0${tab}2.0${tab}1${tab}x86_64
+idep${tab}a${tab}b
+installed${tab}b${tab}0${tab}1.0${tab}1${tab}x86_64
+idep${tab}b${tab}c
+installed${tab}c${tab}0${tab}1.0${tab}1${tab}x86_64
+idep${tab}c${tab}b
+candidate${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}src/a1${tab}h1${tab}ok
+cdep${tab}a${tab}0${tab}1.0${tab}1${tab}x86_64${tab}b
+"
+plan_out="$(printf '%s' "$cycle_plan_in" | "$RESOLVE" resolve 2>&1)" || true
+if printf '%s\n' "$plan_out" | head -n 1 | grep -q "^downgrade${tab}a${tab}"; then
+    ok "fallback plan loop reports downgrade action correctly"
+else
+    bad "fallback plan loop reports downgrade action correctly" "got: $plan_out"
+fi
+
+# Large installed databases must resolve without exhausting the native stack.
+bigdb="$TEST_TMP/bigdb"
+mkdir -p "$bigdb"
+i=0
+while [ "$i" -lt 600 ]; do
+    pname="p$(printf '%05d' "$i")"
+    mkdir -p "$bigdb/$pname"
+    printf 'name=%s\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' "$pname" > "$bigdb/$pname/package"
+    : > "$bigdb/$pname/depends"
+    i=$((i + 1))
+done
+{
+    printf 'arch\tx86_64\npolicy\tinstall\nrequest\tnewpkg=1.0-1\n'
+    printf 'candidate\tnewpkg\t0\t1.0\t1\tx86_64\tsrc/newpkg\thnew\tok\n'
+    "$RESOLVE" db-input "$bigdb"
+} > "$TEST_TMP/bigdb.in"
+rc=0
+"$RESOLVE" resolve < "$TEST_TMP/bigdb.in" > "$TEST_TMP/bigdb.out" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(wc -l < "$TEST_TMP/bigdb.out")" -eq 601 ]; then
+    ok "600 installed records resolve without stack exhaustion"
+else
+    bad "600 installed records resolve" "rc=$rc lines=$(wc -l < "$TEST_TMP/bigdb.out")"
+fi
+
+# Per-package broken-state reporting: healthy package is not blamed for an
+# unrelated broken package.
+root9="$TEST_TMP/root9"
+run_spm init --root "$root9" >/dev/null 2>&1 || bad "init root9" "failed"
+mkpkg "$TEST_TMP/a-1.0-1-x86_64.spm.tar.xz" a 1.0 1 x86_64 false "a" ""
+mkpkg "$TEST_TMP/b-1.0-1-x86_64.spm.tar.xz" b 1.0 1 x86_64 false "b" "lib>=1.0-1"
+run_spm install "$TEST_TMP/a-1.0-1-x86_64.spm.tar.xz" "$TEST_TMP/b-1.0-1-x86_64.spm.tar.xz" \
+    "$TEST_TMP/lib-1.0-1-x86_64.spm.tar.xz" --root "$root9" >/dev/null 2>&1 || bad "install root9" "failed"
+run_spm remove --force lib --root "$root9" >/dev/null 2>&1 || bad "force remove lib root9" "failed"
+q_out="" q_err=""
+q_out="$(run_spm query /usr/bin/a --root "$root9" 2>"$TEST_TMP/q9.err")" || true
+q_err="$(cat "$TEST_TMP/q9.err")"
+if printf '%s\n' "$q_out" | grep -q "is provided by a" && \
+   printf '%s\n' "$q_err" | grep -q "broken package(s): b" && \
+   ! printf '%s\n' "$q_err" | grep -q "package 'a' is not healthy"; then
+    ok "query reports unrelated broken package without blaming healthy owner"
+else
+    bad "query reports unrelated broken package" "out=$q_out err=$q_err"
+fi
+info_a="$(run_spm info a --root "$root9" 2>/dev/null)"
+info_b="$(run_spm info b --root "$root9" 2>/dev/null)"
+if printf '%s\n' "$info_a" | grep -q "^Status: ok$" && \
+   printf '%s\n' "$info_b" | grep -q "^Status: broken$"; then
+    ok "info reports per-package status (healthy owner ok, broken dependent broken)"
+else
+    bad "info reports per-package status" "a=$info_a b=$info_b"
+fi
+list_err="$(run_spm list --root "$root9" 2>&1 >/dev/null)"
+if printf '%s\n' "$list_err" | grep -q "broken package(s): b"; then
+    ok "list names the broken package"
+else
+    bad "list names the broken package" "err=$list_err"
+fi
+
+# Unreadable/corrupt installed DB surfaces the real helper error, and remove
+# reports its own context when dependent detection fails.
+root10="$TEST_TMP/root10"
+run_spm init --root "$root10" >/dev/null 2>&1 || bad "init root10" "failed"
+mkdir -p "$root10/var/lib/spm/installed/badpkg"
+printf 'name=badpkg\nversion=bad!!ver\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' \
+    > "$root10/var/lib/spm/installed/badpkg/package"
+: > "$root10/var/lib/spm/installed/badpkg/depends"
+list_err="$(run_spm list --root "$root10" 2>&1 >/dev/null)"
+if printf '%s\n' "$list_err" | grep -q "Invalid package version 'bad!!ver'"; then
+    ok "installed_state_error surfaces the original db-input stderr"
+else
+    bad "installed_state_error surfaces db-input stderr" "err=$list_err"
+fi
+rem_err="" rem_rc=0
+rem_err="$(run_spm remove badpkg --root "$root10" 2>&1)" || rem_rc=$?
+if [ "$rem_rc" -ne 0 ] && printf '%s\n' "$rem_err" | grep -q "Failed to determine dependents of 'badpkg'" && \
+   printf '%s\n' "$rem_err" | grep -q "Invalid package version 'bad!!ver'"; then
+    ok "remove reports context when dependent lookup fails"
+else
+    bad "remove reports context when dependent lookup fails" "rc=$rem_rc err=$rem_err"
+fi
+
+# validate-source enforces the shared 64-byte package-name limit.
+vsrc_bad="$TEST_TMP/vsrc_len"
+mkdir -p "$vsrc_bad/x/usr/bin" "$vsrc_bad/.META"
+printf 'payload\n' > "$vsrc_bad/x/usr/bin/tool"
+: > "$vsrc_bad/.META/depends"
+long64="$(printf 'a%.0s' $(seq 1 64))"
+long65="$(printf 'a%.0s' $(seq 1 65))"
+printf 'name=%s\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' "$long64" > "$vsrc_bad/.META/package"
+if sh "$SPM_BIN" validate-source "$vsrc_bad" >/dev/null 2>&1; then
+    ok "validate-source accepts 64-byte package name"
+else
+    bad "validate-source accepts 64-byte package name" "rejected"
+fi
+printf 'name=%s\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' "$long65" > "$vsrc_bad/.META/package"
+rc=0
+sh "$SPM_BIN" validate-source "$vsrc_bad" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && ok "validate-source rejects 65-byte package name" || \
+    bad "validate-source rejects 65-byte package name" "accepted"
+
+# check-helper verifies the resolver helper prerequisite too.
+ch_out=""
+ch_out="$(SPM_RESOLVE_HELPER="$RESOLVE" SPM_FSYNC_HELPER="$TEST_TMP/spm-fsync" sh "$SPM_BIN" check-helper 2>&1)" && ch_rc=0 || ch_rc=$?
+if [ "${ch_rc:-1}" -eq 0 ] && printf '%s\n' "$ch_out" | grep -q "Dependency resolver helper available:"; then
+    ok "check-helper reports the resolver helper"
+else
+    bad "check-helper reports the resolver helper" "rc=${ch_rc:-?} out=$ch_out"
+fi
+rc=0
+ch_out="$(SPM_RESOLVE_HELPER=/nonexistent/spm-resolve SPM_FSYNC_HELPER="$TEST_TMP/spm-fsync" sh "$SPM_BIN" check-helper 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$ch_out" | grep -q "dependency resolver helper 'spm-resolve' not found"; then
+    ok "check-helper fails closed when resolver helper is unavailable"
+else
+    bad "check-helper fails closed when resolver helper is unavailable" "rc=$rc out=$ch_out"
+fi
+
+# Builder regressions: generated manifests stay within reader limits, epoch
+# changes never silently overwrite, and temporary helpers/legal dirs clean up.
+bdir="$TEST_TMP/builder"
+mkdir -p "$bdir/src/x/usr/bin" "$bdir/src/.META" "$bdir/out" "$bdir/tmpdir"
+printf 'payload\n' > "$bdir/src/x/usr/bin/hello"
+printf 'name=btest\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' > "$bdir/src/.META/package"
+: > "$bdir/src/.META/depends"
+rc=0
+TMPDIR="$bdir/tmpdir" bash "$REPO_ROOT/scripts/build-package.sh" \
+    --source "$bdir/src" --output "$bdir/out" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$bdir/out/btest-1.0-1-x86_64.spm.tar.xz" ] && \
+   [ -z "$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+    ok "builder cleans temporary resolver helper and legal staging on success"
+else
+    bad "builder cleanup on success" "rc=$rc leftovers=$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)"
+fi
+old_sha="$(sha256sum "$bdir/out/btest-1.0-1-x86_64.spm.tar.xz" | cut -d' ' -f1)"
+printf 'name=btest\nversion=1.0\nrelease=1\nepoch=1\narch=x86_64\ndescription=d\nbase=false\n' > "$bdir/src/.META/package"
+rc=0
+TMPDIR="$bdir/tmpdir" bash "$REPO_ROOT/scripts/build-package.sh" \
+    --source "$bdir/src" --output "$bdir/out" >/dev/null 2>&1 || rc=$?
+new_sha="$(sha256sum "$bdir/out/btest-1.0-1-x86_64.spm.tar.xz" | cut -d' ' -f1)"
+if [ "$rc" -ne 0 ] && [ "$old_sha" = "$new_sha" ] && \
+   [ -z "$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+    ok "builder refuses to overwrite an existing archive with a different epoch identity"
+else
+    bad "builder epoch overwrite guard" "rc=$rc old=$old_sha new=$new_sha"
+fi
+mkdir -p "$bdir/over/src/x/usr/bin" "$bdir/over/src/.META" "$bdir/over/out"
+printf 'payload\n' > "$bdir/over/src/x/usr/bin/hello"
+for i in $(seq -w 0 149); do printf 'dep%s\n' "$i"; done > "$bdir/over/src/.META/depends"
+printf 'name=overdep\nversion=1.0\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' > "$bdir/over/src/.META/package"
+rc=0
+TMPDIR="$bdir/tmpdir" bash "$REPO_ROOT/scripts/build-package.sh" \
+    --source "$bdir/over/src" --output "$bdir/over/out" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$(ls -A "$bdir/over/out" 2>/dev/null)" ]; then
+    ok "builder rejects a generated manifest that exceeds the 1024-byte line limit"
+else
+    bad "builder rejects oversized generated manifest" "rc=$rc out=$(ls -A "$bdir/over/out" 2>/dev/null)"
+fi
+printf 'name=btest\nversion=bad!!\nrelease=1\narch=x86_64\ndescription=d\nbase=false\n' > "$bdir/src/.META/package"
+rc=0
+TMPDIR="$bdir/tmpdir" bash "$REPO_ROOT/scripts/build-package.sh" \
+    --source "$bdir/src" --output "$bdir/out" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+    ok "builder cleans temporary artifacts on early failure"
+else
+    bad "builder cleanup on early failure" "rc=$rc leftovers=$(find "$bdir/tmpdir" -mindepth 1 -maxdepth 1 2>/dev/null)"
 fi
 
 printf '\nSPM dependency test summary: %d passed, %d failed\n' "$PASS" "$FAIL"

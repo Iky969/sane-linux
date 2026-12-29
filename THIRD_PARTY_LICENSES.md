@@ -28,13 +28,14 @@ license.
 | `packages/disk-tools/x/usr/sbin/sgdisk` | `b7975ae54a2e0df97f9ca9e9310bf35618bb77e5535d968afe9072c76201ecb1` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/limine-static/x/usr/bin/limine` | `78ad54118be605774bec9c7f7332e5f903f78d840ffe5faa1869d30a531e02ce` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/spm/x/usr/libexec/spm-fsync` | built from this repository by `packages/spm/build.sh`; no fixed digest | build-host GCC | build-host static glibc (written offer covers exact source); recorded baseline glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
+| `packages/spm/x/usr/libexec/spm-resolve` | built from this repository by `packages/spm/build.sh`; no fixed digest | build-host GCC | build-host static glibc (written offer covers exact source); recorded baseline glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 
 The prebuilt binaries are stripped and do not expose a full glibc patchlevel
 string. The recorded version above is identified from the embedded compiler
 strings, the Ubuntu Resolute (26.04) build provenance, and glibc marker
 strings (`GLIBC_PRIVATE`, `GLIBC_TUNABLES`; `mke2fs` also contains `2.43`).
 Source-built variants (the `BUSYBOX_MODE=source` BusyBox 1.36.1 build, a
-host rebuild of `ninit` or `limine`, or `spm-fsync` built by
+host rebuild of `ninit` or `limine`, or `spm-fsync`/`spm-resolve` built by
 `packages/spm/build.sh`) link the build host's glibc instead; the written offer
 covers the exact matching build-host glibc source as well. See
 [`SOURCE-OFFER.md`](SOURCE-OFFER.md) for version identification details.

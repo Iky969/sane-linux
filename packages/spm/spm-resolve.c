@@ -54,9 +54,14 @@ static char g_err[4096];
 static void set_error(const char *fmt, ...)
 {
     va_list ap;
+    char buf[sizeof(g_err)];
+    /* Format into a separate buffer: callers may pass g_err itself as a %s
+     * argument, and formatting directly into g_err would overlap source and
+     * destination. */
     va_start(ap, fmt);
-    vsnprintf(g_err, sizeof(g_err), fmt, ap);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    memcpy(g_err, buf, strlen(buf) + 1);
 }
 
 static void *xmalloc(size_t n)
@@ -640,6 +645,34 @@ static int constraint_matches(const Constraint *c, const Version *v)
     }
 }
 
+/* Return 1 when 'upper' is exactly 'lower' + 1 in canonical decimal form. */
+static int release_is_successor(const char *lower, const char *upper)
+{
+    size_t n = strlen(lower), i;
+    char *next = xmalloc(n + 2);
+    int carry = 1;
+    int res;
+
+    memcpy(next, lower, n + 1);
+    for (i = n; i > 0 && carry; i--) {
+        int d = next[i - 1] - '0' + carry;
+        if (d >= 10) {
+            next[i - 1] = (char)('0' + (d - 10));
+            carry = 1;
+        } else {
+            next[i - 1] = (char)('0' + d);
+            carry = 0;
+        }
+    }
+    if (carry) {
+        memmove(next + 1, next, n + 1);
+        next[0] = '1';
+    }
+    res = strcmp(next, upper) == 0;
+    free(next);
+    return res;
+}
+
 /* Check satisfiability of a same-name constraint set (order independent). */
 static int constraints_satisfiable(const Constraint **arr, size_t n,
                                    char *reason, size_t rsz)
@@ -692,6 +725,18 @@ static int constraints_satisfiable(const Constraint **arr, size_t n,
         if (cmp > 0 || (cmp == 0 && (lo->op == OP_GT || hi->op == OP_LT))) {
             if (reason)
                 snprintf(reason, rsz, "lower bound '%s' exceeds upper bound '%s'", lo->raw, hi->raw);
+            return 0;
+        }
+        /* Strict bounds between consecutive releases of the same
+         * epoch/upstream cannot match any identity. */
+        if (cmp < 0 && lo->op == OP_GT && hi->op == OP_LT &&
+            strcmp(lo->ver.epoch, hi->ver.epoch) == 0 &&
+            strcmp(lo->ver.upstream, hi->ver.upstream) == 0 &&
+            release_is_successor(lo->ver.release, hi->ver.release)) {
+            if (reason)
+                snprintf(reason, rsz,
+                         "lower bound '%s' and upper bound '%s' leave no possible release",
+                         lo->raw, hi->raw);
             return 0;
         }
     }
@@ -1864,7 +1909,9 @@ static int path_dfs(const Resolver *r, const int *assign, int u, int target,
                 return 1;
         }
     }
-    visited[u] = 0;
+    /* Keep visited[u] set for the whole diagnostic traversal: a failed
+     * reachability result is reused through every incoming path instead of
+     * re-exploring the shared subtree. */
     return 0;
 }
 
@@ -2164,8 +2211,17 @@ typedef struct {
     Memo memo;
     size_t nodes;
     int limit_hit;
+    char *cycle_buf;
     FailInfo fail;
 } Search;
+
+typedef struct {
+    int chosen;
+    Choice *choices;
+    size_t nch;
+    size_t next_k;
+    int entered;
+} SearchFrame;
 
 static int exact_pin_matches(const ActiveReq *reqs, size_t n, const Version *v)
 {
@@ -2175,6 +2231,45 @@ static int exact_pin_matches(const ActiveReq *reqs, size_t n, const Version *v)
             return 1;
     }
     return 0;
+}
+
+/* Describe the packages/requests that still need a package being removed. */
+static void format_remove_blockers(const Resolver *r, const ActiveReq *reqs,
+                                    size_t nreqs, char *buf, size_t cap)
+{
+    size_t i, j, off = 0;
+    if (cap == 0)
+        return;
+    buf[0] = '\0';
+    for (i = 0; i < nreqs; i++) {
+        const char *who;
+        char rootbuf[256];
+        int dup = 0;
+        for (j = 0; j < i; j++) {
+            if (reqs[j].from_root != reqs[i].from_root ||
+                reqs[j].from_idx != reqs[i].from_idx)
+                continue;
+            if (!reqs[i].from_root ||
+                strcmp(reqs[j].c->raw, reqs[i].c->raw) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        if (reqs[i].from_idx >= 0 && (size_t)reqs[i].from_idx < r->npkgs) {
+            who = r->pkgs[reqs[i].from_idx].name;
+        } else {
+            snprintf(rootbuf, sizeof(rootbuf), "request %s", reqs[i].c->raw);
+            who = rootbuf;
+        }
+        if (off + (off ? 2 : 0) + strlen(who) >= cap - 1)
+            break;
+        off += (size_t)snprintf(buf + off, cap - off, "%s%s",
+                                 off ? ", " : "", who);
+    }
+    if (buf[0] == '\0')
+        snprintf(buf, cap, "a dependent package");
 }
 
 static void record_failure_fmt(Search *s, size_t idx, const ActiveReq *reqs, size_t nreqs,
@@ -2234,8 +2329,10 @@ static int build_choices(Search *s, size_t idx, Choice **choices_out, size_t *n_
     }
     if (p->removed) {
         if (nr > 0) {
+            char blockers[1024];
+            format_remove_blockers(r, reqs, nr, blockers, sizeof(blockers));
             record_failure_fmt(s, idx, reqs, nr, "REMOVE_BLOCKED",
-                "cannot remove '%s': it is still required by %s", p->name, reqs[0].c->raw);
+                "cannot remove '%s': it is still required by %s", p->name, blockers);
             free(reqs);
             return 0;
         }
@@ -2280,6 +2377,10 @@ static int build_choices(Search *s, size_t idx, Choice **choices_out, size_t *n_
             if (cmp == 0)
                 continue;
             if (cmp < 0) {
+                /* Issue #123: a downgrade is allowed when the target is an
+                 * exact pin or the policy explicitly requests it; the
+                 * resolver never silently downgrades merely to find a
+                 * solution. */
                 if (r->policy == POL_DOWNGRADE ||
                     exact_pin_matches(reqs, nr, &c->ver)) {
                     choice_add(&low, &nl, &cl_cap, (int)i);
@@ -2469,11 +2570,20 @@ static int detect_new_cycle(const Resolver *r, const int *assign,
     return 0;
 }
 
-static int search_dfs(Search *s)
+/*
+ * Evaluate the current assignment once: account for the search node, check
+ * the failure memo, validate every assignment, pick the next variable and
+ * build its deterministic choice list.
+ * Returns 1 when a complete valid assignment is found, 0 on failure and 2
+ * when choices are ready in f.
+ */
+static int search_enter(Search *s, SearchFrame *f)
 {
     Resolver *r = s->r;
     size_t i;
     int chosen = -1;
+    Choice *choices = NULL;
+    size_t nch = 0;
     char *key;
 
     s->nodes++;
@@ -2501,9 +2611,11 @@ static int search_dfs(Search *s)
         collect_active_constraints(r, s->assign, i, &reqs, &nr);
         if (a == -3) {
             if (nr > 0) {
+                char blockers[1024];
+                format_remove_blockers(r, reqs, nr, blockers, sizeof(blockers));
                 record_failure_fmt(s, i, reqs, nr, "REMOVE_BLOCKED",
                     "cannot remove '%s': it is still required by %s",
-                    r->pkgs[i].name, reqs[0].c->raw);
+                    r->pkgs[i].name, blockers);
                 free(reqs);
                 return 0;
             }
@@ -2576,40 +2688,16 @@ static int search_dfs(Search *s)
     }
 
     if (chosen < 0) {
-        char cycle[8192];
-        cycle[0] = '\0';
-        if (detect_new_cycle(r, s->assign, cycle, sizeof(cycle))) {
-            fail_record_custom(&s->fail, "CYCLE", cycle,
+        s->cycle_buf[0] = '\0';
+        if (detect_new_cycle(r, s->assign, s->cycle_buf, 8192)) {
+            fail_record_custom(&s->fail, "CYCLE", s->cycle_buf,
                                "dependency cycle would be introduced by a new or changed package");
             return 0;
         }
         return 1;
     }
 
-    {
-        Choice *choices = NULL;
-        size_t nch = 0, k;
-        if (!build_choices(s, (size_t)chosen, &choices, &nch)) {
-            if (!s->limit_hit) {
-                char *k2 = build_state_key(r, s->assign);
-                memo_insert(&s->memo, k2);
-                free(k2);
-            }
-            return 0;
-        }
-        for (k = 0; k < nch; k++) {
-            s->assign[chosen] = choices[k].val;
-            if (search_dfs(s)) {
-                free(choices);
-                return 1;
-            }
-            s->assign[chosen] = -1;
-            if (s->limit_hit || r->early) {
-                free(choices);
-                return 0;
-            }
-        }
-        free(choices);
+    if (!build_choices(s, (size_t)chosen, &choices, &nch)) {
         if (!s->limit_hit) {
             char *k2 = build_state_key(r, s->assign);
             memo_insert(&s->memo, k2);
@@ -2617,6 +2705,117 @@ static int search_dfs(Search *s)
         }
         return 0;
     }
+    f->chosen = chosen;
+    f->choices = choices;
+    f->nch = nch;
+    f->next_k = 0;
+    return 2;
+}
+
+static void search_frame_release(SearchFrame *f)
+{
+    free(f->choices);
+    f->choices = NULL;
+    f->nch = 0;
+    f->next_k = 0;
+    f->chosen = -1;
+    f->entered = 0;
+}
+
+/*
+ * Iterative depth-first search over an explicit heap-backed stack. Keeping
+ * the search stack off the native stack allows large installed databases to
+ * resolve without exhausting the process stack.
+ */
+static int search_run(Search *s)
+{
+    SearchFrame *stack = NULL;
+    size_t sp = 0, cap = 64;
+    int result = 0;
+
+    stack = xcalloc(cap, sizeof(*stack));
+    stack[0].chosen = -1;
+    sp = 1;
+
+    while (sp > 0) {
+        SearchFrame *f = &stack[sp - 1];
+
+        if (!f->entered) {
+            int st;
+            f->entered = 1;
+            st = search_enter(s, f);
+            if (st == 1) {
+                result = 1;
+                break;
+            }
+            if (st == 0) {
+                search_frame_release(f);
+                sp--;
+                if (sp == 0) {
+                    result = 0;
+                    break;
+                }
+                s->assign[stack[sp - 1].chosen] = -1;
+                if (s->limit_hit || s->r->early) {
+                    result = 0;
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if (f->next_k < f->nch) {
+            size_t k = f->next_k++;
+            s->assign[f->chosen] = f->choices[k].val;
+            if (sp == cap) {
+                cap *= 2;
+                stack = xrealloc(stack, cap * sizeof(*stack));
+            }
+            memset(&stack[sp], 0, sizeof(stack[sp]));
+            stack[sp].chosen = -1;
+            sp++;
+            continue;
+        }
+
+        /* Exhausted every choice for this state: memoize the failure and
+         * backtrack to the parent's next choice. */
+        if (!s->limit_hit && !s->r->early) {
+            char *k2 = build_state_key(s->r, s->assign);
+            memo_insert(&s->memo, k2);
+            free(k2);
+        }
+        search_frame_release(f);
+        sp--;
+        if (sp == 0) {
+            result = 0;
+            break;
+        }
+        s->assign[stack[sp - 1].chosen] = -1;
+        if (s->limit_hit || s->r->early) {
+            result = 0;
+            break;
+        }
+    }
+
+    while (sp > 0) {
+        sp--;
+        search_frame_release(&stack[sp]);
+    }
+    free(stack);
+    return result;
+}
+
+static const char *plan_action(const Package *p, const Option *cur)
+{
+    int cmp;
+    if (!p->has_installed)
+        return "install";
+    cmp = version_cmp(&cur->ver, &p->installed.ver);
+    if (cmp > 0)
+        return "upgrade";
+    if (cmp < 0)
+        return "downgrade";
+    return "upgrade";
 }
 
 static void emit_plan(Search *s)
@@ -2680,23 +2879,12 @@ static void emit_plan(Search *s)
             int a = s->assign[pick];
             const Option *cur;
             const char *action;
-            char actbuf[32];
             if (a == -2) {
                 cur = &p->installed;
                 action = "keep";
             } else {
                 cur = &p->cands[a];
-                if (!p->has_installed)
-                    action = "install";
-                else {
-                    int cmp = version_cmp(&cur->ver, &p->installed.ver);
-                    if (cmp > 0) action = "upgrade";
-                    else if (cmp < 0) action = "downgrade";
-                    else {
-                        snprintf(actbuf, sizeof(actbuf), "upgrade");
-                        action = actbuf;
-                    }
-                }
+                action = plan_action(p, cur);
             }
             printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
                    action, p->name, cur->ver.epoch, cur->ver.upstream,
@@ -2728,8 +2916,9 @@ static void emit_plan(Search *s)
                    p->has_installed ? p->installed.ver.release : "-",
                    p->has_installed && p->installed.arch ? p->installed.arch : "-");
         } else {
-            const char *action = p->has_installed ? "upgrade" : "install";
+            const char *action;
             cur = &p->cands[a];
+            action = plan_action(p, cur);
             printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
                    action, p->name, cur->ver.epoch, cur->ver.upstream,
                    cur->ver.release, cur->arch ? cur->arch : "-",
@@ -2789,8 +2978,9 @@ static int cmd_resolve(void)
     for (size_t i = 0; i < r.npkgs; i++)
         s.assign[i] = -1;
     memo_init(&s.memo);
+    s.cycle_buf = xmalloc(8192);
     fail_init(&s.fail);
-    ok = search_dfs(&s);
+    ok = search_run(&s);
     if (!ok) {
         if (r.early)
             print_early_conflict(&r);
@@ -2798,12 +2988,14 @@ static int cmd_resolve(void)
             fail_print(&s.fail);
         else
             fprintf(stderr, "ERROR: dependency resolution failed [UNKNOWN]\n");
+        free(s.cycle_buf);
         free(s.assign);
         memo_free(&s.memo);
         resolver_free(&r);
         return 1;
     }
     emit_plan(&s);
+    free(s.cycle_buf);
     free(s.assign);
     memo_free(&s.memo);
     resolver_free(&r);
@@ -2851,6 +3043,7 @@ static int read_manifest_dependencies(const char *path, int *has_deps,
     size_t nkeys = 0;
     int found = 0;
     char *val = NULL;
+    size_t nonempty = 0;
 
     *has_deps = 0;
     *deps_value = NULL;
@@ -2878,9 +3071,11 @@ static int read_manifest_dependencies(const char *path, int *has_deps,
             goto fail;
         }
         if (llen == 0) {
-            set_error("Invalid package manifest: blank line");
-            goto fail;
+            /* Blank lines are ignored consistently with installed-DB reads. */
+            pos += nl ? (size_t)(nl - start) + 1 : len - pos;
+            continue;
         }
+        nonempty++;
         for (k = 0; k < llen; k++) {
             unsigned char ch = (unsigned char)start[k];
             if (ch < 0x20 || ch == 0x7f) {
@@ -2925,6 +3120,10 @@ static int read_manifest_dependencies(const char *path, int *has_deps,
             val = xstrndup(start + eqpos + 1, llen - eqpos - 1);
         }
         pos += llen + (nl ? 1 : 0);
+    }
+    if (nonempty == 0) {
+        set_error("Invalid package manifest: empty file");
+        goto fail;
     }
     for (i = 0; i < nkeys; i++)
         free(keys[i]);
@@ -3328,7 +3527,6 @@ static int load_installed_record(const char *installed_dir, const char *pkgname,
 {
     char path[4096];
     ManifestFields mf;
-    char upstream[512], full[512];
     const char *rel;
     size_t n;
     memset(rec, 0, sizeof(*rec));
@@ -3356,27 +3554,12 @@ static int load_installed_record(const char *installed_dir, const char *pkgname,
         goto fail;
     }
     rel = (mf.release && *mf.release) ? mf.release : "1";
-    {
-        char *verraw = xstrdup(mf.version);
-        char *relbuf = NULL;
-        /* Legacy fallback: version file or manifest may store version-release. */
-        if (!mf.release || !*mf.release) {
-            char *dash = strrchr(verraw, '-');
-            if (dash && dash != verraw && dash[1] != '\0' && canonical_uint(dash + 1)) {
-                *dash = '\0';
-                relbuf = xstrdup(dash + 1);
-            }
-        }
-        if (relbuf) {
-            rel = relbuf;
-        }
-        if (parse_package_identity(verraw, rel, mf.epoch, &rec->ver,
-                                    upstream, sizeof(upstream), full, sizeof(full)) != 0) {
-            free(verraw); free(relbuf);
-            goto fail;
-        }
-        free(verraw); free(relbuf);
-    }
+    /* A legacy manifest without release keeps its complete upstream version
+     * (including any dashes) and uses the established default release 1,
+     * matching package-identity and verify_candidate_before_apply. */
+    if (parse_package_identity(mf.version, rel, mf.epoch, &rec->ver,
+                                NULL, 0, NULL, 0) != 0)
+        goto fail;
     if (!mf.arch || !valid_arch(mf.arch)) {
         set_error("Installed package '%s' has invalid or missing arch", pkgname);
         goto fail;
@@ -3492,6 +3675,119 @@ static int load_all_installed(const char *installed_dir, InstalledRecord **out, 
     return 0;
 }
 
+/*
+ * Check one installed record's own dependency constraints and arch against the
+ * installed set.  On failure fills category/detail and returns 0.
+ */
+static int installed_record_health(const InstalledRecord *recs, size_t n,
+                                    const InstalledRecord *pkg,
+                                    char *category, size_t catcap,
+                                    char *detail, size_t detcap)
+{
+    char pkgver[512];
+    size_t i, d;
+
+    format_version(&pkg->ver, pkgver, sizeof(pkgver));
+    if (!arch_compatible(pkg->arch, "x86_64")) {
+        snprintf(category, catcap, "ARCH_MISMATCH");
+        snprintf(detail, detcap,
+                 "%s=%s has arch '%s' incompatible with target arch 'x86_64'",
+                 pkg->name, pkgver, pkg->arch);
+        return 0;
+    }
+    for (d = 0; d < pkg->deps.n; d++) {
+        const Constraint *dep = &pkg->deps.v[d];
+        const InstalledRecord *target = NULL;
+        char depver[512];
+        for (i = 0; i < n; i++) {
+            if (strcmp(recs[i].name, dep->name) == 0) {
+                target = &recs[i];
+                break;
+            }
+        }
+        if (!target) {
+            snprintf(category, catcap, "MISSING_DEPENDENCY");
+            snprintf(detail, detcap,
+                     "%s=%s requires %s; package '%s' is not installed",
+                     pkg->name, pkgver, dep->raw, dep->name);
+            return 0;
+        }
+        format_version(&target->ver, depver, sizeof(depver));
+        if (!arch_compatible(target->arch, "x86_64")) {
+            snprintf(category, catcap, "ARCH_MISMATCH");
+            snprintf(detail, detcap,
+                     "%s=%s requires %s; package '%s' has arch '%s' incompatible with target arch 'x86_64'",
+                     pkg->name, pkgver, dep->raw, target->name, target->arch);
+            return 0;
+        }
+        if (!constraint_matches(dep, &target->ver)) {
+            snprintf(category, catcap, "CONSTRAINT_MISMATCH");
+            snprintf(detail, detcap,
+                     "%s=%s requires %s; installed %s=%s does not satisfy the constraint",
+                     pkg->name, pkgver, dep->raw, target->name, depver);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int cmd_broken_packages(const char *installed_dir)
+{
+    InstalledRecord *recs = NULL;
+    size_t n = 0, i;
+    if (load_all_installed(installed_dir, &recs, &n) != 0) {
+        fprintf(stderr, "ERROR: %s\n", g_err);
+        return 2;
+    }
+    for (i = 0; i < n; i++) {
+        char category[64], detail[2048];
+        if (!installed_record_health(recs, n, &recs[i],
+                                      category, sizeof(category),
+                                      detail, sizeof(detail))) {
+            printf("%s\t%s\t%s\n", recs[i].name, category, detail);
+        }
+    }
+    for (i = 0; i < n; i++)
+        installed_record_free(&recs[i]);
+    free(recs);
+    return 0;
+}
+
+static int cmd_check_installed(const char *installed_dir, const char *pkg)
+{
+    InstalledRecord *recs = NULL;
+    size_t n = 0, i;
+    int rc = 2;
+    if (!valid_name(pkg)) {
+        fprintf(stderr, "ERROR: Invalid package name '%s'\n", pkg);
+        return 2;
+    }
+    if (load_all_installed(installed_dir, &recs, &n) != 0) {
+        fprintf(stderr, "ERROR: %s\n", g_err);
+        return 2;
+    }
+    for (i = 0; i < n; i++) {
+        if (strcmp(recs[i].name, pkg) == 0) {
+            char category[64], detail[2048];
+            if (!installed_record_health(recs, n, &recs[i],
+                                          category, sizeof(category),
+                                          detail, sizeof(detail))) {
+                printf("%s\t%s\t%s\n", recs[i].name, category, detail);
+                rc = 1;
+            } else {
+                rc = 0;
+            }
+            break;
+        }
+    }
+    if (i == n)
+        fprintf(stderr, "ERROR: Package '%s' is not installed\n", pkg);
+    for (i = 0; i < n; i++)
+        installed_record_free(&recs[i]);
+    free(recs);
+    return rc;
+}
+
 static int cmd_db_input(const char *installed_dir)
 {
     InstalledRecord *recs = NULL;
@@ -3556,6 +3852,8 @@ static void usage(void)
         "  manifest-dependencies <file>\n"
         "  db-input <installed-dir>\n"
         "  dependents <installed-dir> <pkg>\n"
+        "  broken-packages <installed-dir>\n"
+        "  check-installed <installed-dir> <pkg>\n"
         "  resolve < protocol\n");
 }
 
@@ -3597,6 +3895,10 @@ int main(int argc, char **argv)
         return cmd_db_input(argv[2]);
     if (strcmp(cmd, "dependents") == 0 && argc == 4)
         return cmd_dependents(argv[2], argv[3]);
+    if (strcmp(cmd, "broken-packages") == 0 && argc == 3)
+        return cmd_broken_packages(argv[2]);
+    if (strcmp(cmd, "check-installed") == 0 && argc == 4)
+        return cmd_check_installed(argv[2], argv[3]);
     if (strcmp(cmd, "resolve") == 0 && argc == 2)
         return cmd_resolve();
     usage();

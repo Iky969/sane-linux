@@ -85,9 +85,26 @@ SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd -P)"
 
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 
-# Locate the dependency grammar/resolver helper (same binary spm uses).
+# Temporary build artifacts are cleaned on every exit path: early validation
+# failures, successful builds, and interrupts.
 RESOLVE_HELPER=""
 RESOLVE_HELPER_TMP=""
+TMP_PKG=""
+LEGAL_STAGE_DIR=""
+cleanup() {
+    if [ -n "${TMP_PKG:-}" ]; then
+        rm -f "$TMP_PKG" 2>/dev/null || true
+    fi
+    if [ -n "${RESOLVE_HELPER_TMP:-}" ]; then
+        rm -f "$RESOLVE_HELPER_TMP" 2>/dev/null || true
+    fi
+    if [ -n "${LEGAL_STAGE_DIR:-}" ]; then
+        rm -rf "$LEGAL_STAGE_DIR" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
+# Locate the dependency grammar/resolver helper (same binary spm uses).
 if [ -n "${SPM_RESOLVE_HELPER:-}" ] && [ -x "${SPM_RESOLVE_HELPER}" ]; then
     RESOLVE_HELPER="${SPM_RESOLVE_HELPER}"
 elif [ -x "$REPO_ROOT/packages/spm/x/usr/libexec/spm-resolve" ]; then
@@ -97,13 +114,27 @@ elif [ -x "/usr/libexec/spm-resolve" ]; then
 elif command -v spm-resolve >/dev/null 2>&1; then
     RESOLVE_HELPER="$(command -v spm-resolve)"
 elif [ -f "$REPO_ROOT/packages/spm/spm-resolve.c" ] && command -v "${CC:-cc}" >/dev/null 2>&1; then
-    # Clean checkout: the spm package has not been built yet.
+    # Clean checkout: the spm package has not been built yet. Prefer a static
+    # build, fall back to a dynamic build, and verify the result runs here.
     RESOLVE_HELPER_TMP="$(mktemp "${TMPDIR:-/tmp}/spm-resolve-build.XXXXXX")" || \
         die "Cannot create temporary resolver helper path"
-    "${CC:-cc}" -O2 -Wall -Wextra -Werror -std=c11 \
-        "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$RESOLVE_HELPER_TMP" || \
-        die "Failed to build temporary dependency resolver helper"
+    if ! "${CC:-cc}" -O2 -Wall -Wextra -Werror -std=c11 -static \
+        "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$RESOLVE_HELPER_TMP" >/dev/null 2>&1; then
+        "${CC:-cc}" -O2 -Wall -Wextra -Werror -std=c11 \
+            "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$RESOLVE_HELPER_TMP" || \
+            die "Failed to build temporary dependency resolver helper"
+    fi
     chmod 0755 "$RESOLVE_HELPER_TMP" 2>/dev/null || true
+    if ! "$RESOLVE_HELPER_TMP" package-identity 1.0 1 >/dev/null 2>&1; then
+        # A static build may target a runtime that this host cannot load.
+        if ! "${CC:-cc}" -O2 -Wall -Wextra -Werror -std=c11 \
+            "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$RESOLVE_HELPER_TMP" 2>/dev/null; then
+            die "Failed to build temporary dependency resolver helper"
+        fi
+        chmod 0755 "$RESOLVE_HELPER_TMP" 2>/dev/null || true
+        "$RESOLVE_HELPER_TMP" package-identity 1.0 1 >/dev/null 2>&1 || \
+            die "Temporary dependency resolver helper does not run on this host; build packages/spm first or set SPM_RESOLVE_HELPER"
+    fi
     RESOLVE_HELPER="$RESOLVE_HELPER_TMP"
 fi
 [ -n "$RESOLVE_HELPER" ] || die "dependency resolver helper 'spm-resolve' not found or not executable (expected $REPO_ROOT/packages/spm/x/usr/libexec/spm-resolve or SPM_RESOLVE_HELPER)"
@@ -179,7 +210,7 @@ fi
 IDENT_TAB="$(printf '\t')"
 OLD_IFS="$IFS"
 IFS="$IDENT_TAB"
-read -r PKG_EPOCH PKG_UPSTREAM PKG_RELEASE PKG_FULL_IDENTITY <<< "$IDENT_OUT"
+read -r PKG_EPOCH _ PKG_RELEASE PKG_FULL_IDENTITY <<< "$IDENT_OUT"
 IFS="$OLD_IFS"
 
 # Handle base field
@@ -252,6 +283,13 @@ if [ -n "$PKG_DEPS" ]; then
 fi
 printf 'base=%s\n' "$PKG_BASE" >> "$MANIFEST.tmp"
 mv -fT "$MANIFEST.tmp" "$MANIFEST"
+
+# The generated manifest/depends must stay within the reader's bounds (for
+# example the 1024-byte manifest line limit) so the archive is installable.
+"$RESOLVE_HELPER" validate-manifest "$MANIFEST" || \
+    die "Generated package manifest is invalid or exceeds package format limits: $MANIFEST"
+"$RESOLVE_HELPER" validate-install-depends "$SOURCE_DIR/.META/depends" || \
+    die "Generated .META/depends is invalid: $SOURCE_DIR/.META/depends"
 
 # 3. Path safety audit -- delegated to spm validate-source above (single
 # policy). The private symlink helper below remains for the post-pack archive
@@ -410,21 +448,8 @@ fi
 PKG_FILE_CANONICAL="${OUTPUT_DIR}/${PKG_NAME}-${PKG_VERSION}-${PKG_RELEASE}-${PKG_ARCH}.${PKG_EXT}"
 PKG_FILE_SHORT="${OUTPUT_DIR}/${PKG_NAME}-${PKG_VERSION}-${PKG_ARCH}.${PKG_EXT}"
 TMP_PKG="${OUTPUT_DIR}/.tmp-${PKG_NAME}-$$.${PKG_EXT}"
-LEGAL_STAGE_DIR=""
 
 log "Packing deterministic archive for $PKG_NAME ($PKG_EXT)..."
-
-# Ensure clean temp file cleanup on exit
-cleanup() {
-    rm -f "$TMP_PKG" 2>/dev/null || true
-    if [ -n "${RESOLVE_HELPER_TMP:-}" ]; then
-        rm -f "$RESOLVE_HELPER_TMP" 2>/dev/null || true
-    fi
-    if [ -n "${LEGAL_STAGE_DIR:-}" ]; then
-        rm -rf "$LEGAL_STAGE_DIR" 2>/dev/null || true
-    fi
-}
-trap cleanup EXIT
 
 # Bundle the license texts and written source/relink offer with EVERY package
 # archive (including standalone packages such as ninit) under .META/legal/.
@@ -523,8 +548,24 @@ while IFS= read -r line; do
 done < <(tar -tvf "$TMP_PKG")
 
 # 10. Atomic commit
+# Archive names omit the epoch, so refuse to silently replace an existing
+# archive that carries a different package identity (for example epoch 0 vs 1).
+if [ -e "$PKG_FILE_CANONICAL" ] || [ -L "$PKG_FILE_CANONICAL" ]; then
+    existing_manifest="$(tar -xOf "$PKG_FILE_CANONICAL" ./.META/package 2>/dev/null)" || \
+        die "Refusing to replace existing archive with unreadable metadata: $PKG_FILE_CANONICAL"
+    ex_name="$(printf '%s\n' "$existing_manifest" | grep -E '^[[:space:]]*name=' | head -n 1 | cut -d= -f2- | tr -d '\r\n' || true)"
+    ex_version="$(printf '%s\n' "$existing_manifest" | grep -E '^[[:space:]]*version=' | head -n 1 | cut -d= -f2- | tr -d '\r\n' || true)"
+    ex_release="$(printf '%s\n' "$existing_manifest" | grep -E '^[[:space:]]*release=' | head -n 1 | cut -d= -f2- | tr -d '\r\n' || true)"
+    ex_epoch="$(printf '%s\n' "$existing_manifest" | grep -E '^[[:space:]]*epoch=' | head -n 1 | cut -d= -f2- | tr -d '\r\n' || true)"
+    [ -n "$ex_release" ] || ex_release="1"
+    ex_identity_out="$("$RESOLVE_HELPER" package-identity "$ex_version" "$ex_release" "$ex_epoch" 2>/dev/null)" || \
+        die "Refusing to replace existing archive with invalid package identity: $PKG_FILE_CANONICAL"
+    ex_full_identity="$(printf '%s\n' "$ex_identity_out" | cut -f4)"
+    if [ "$ex_name" != "$PKG_NAME" ] || [ "$ex_full_identity" != "$PKG_FULL_IDENTITY" ]; then
+        die "Refusing to replace existing archive with different package identity: $PKG_FILE_CANONICAL (existing ${ex_name}=${ex_full_identity}, new ${PKG_NAME}=${PKG_FULL_IDENTITY})"
+    fi
+fi
 mv -fT "$TMP_PKG" "$PKG_FILE_CANONICAL"
-trap - EXIT
 
 # Provide short alias if different
 if [ "$PKG_FILE_CANONICAL" != "$PKG_FILE_SHORT" ]; then

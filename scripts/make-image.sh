@@ -311,10 +311,10 @@ if [ ! -d "$PACKAGES_DIR" ] || [ -z "$(ls -A "$PACKAGES_DIR"/*.spm.tar.xz 2>/dev
 fi
 
 # Verify the privileged SPM invocation used by this builder can use host flock
-# and resolve/run its host durability helper before the existing output image
-# is replaced.
+# and resolve/run its host durability and dependency resolver helpers before
+# the existing output image is replaced.
 if ! $SUDO bash "${REPO_ROOT}/scripts/spm" check-helper >/dev/null; then
-    die "SPM host preflight (flock + durability helper) failed; refusing to replace $OUTPUT_FILE"
+    die "SPM host preflight (flock + durability/resolver helpers) failed; refusing to replace $OUTPUT_FILE"
 fi
 
 log "Configuring image generation:"

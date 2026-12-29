@@ -43,8 +43,9 @@ Subcommands:
   remove <pkg-name>        Safely remove a package and clean empty directories bottom-up
   recover                  Roll back interrupted transactions left by a crash
   validate-source <dir>    Read-only shared audit of a package source tree (x/ + .META)
-  check-helper             Host-only: verify the host flock and durability helper
-                            resolve and run (takes no arguments; --root/--force are ignored)
+  check-helper             Host-only: verify the host flock, durability helper and
+                            dependency resolver helper resolve and run (takes no arguments;
+                            --root/--force are ignored)
 
 Options:
   -f, --force              Force removal past base/doas/dependent guards (may leave broken state)
@@ -1451,6 +1452,7 @@ get_val_from_str() {
 
 validate_pkg_name() {
     local pname="$1"
+    [ "${#pname}" -ge 1 ] && [ "${#pname}" -le 64 ] || die "Invalid package name '$pname'"
     printf '%s\n' "$pname" | grep -qE '^[a-z0-9][a-z0-9-]*$' || die "Invalid package name '$pname'"
 }
 
@@ -1458,12 +1460,15 @@ validate_pkg_name() {
 # install/remove. Prints the resolver diagnostic and returns non-zero when the
 # installed state is broken (for example after a --force removal).
 installed_state_error() {
-    local tmp_in="" err_out="" rc=0 db_rc=0
+    local tmp_in="" err_out="" db_err="" rc=0 db_rc=0
     tmp_in="$(mktemp "${TMPDIR:-/tmp}/spm-state.XXXXXX")" || return 2
-    resolve_exec db-input "$INSTALLED_DIR" > "$tmp_in" 2>/dev/null || db_rc=$?
+    db_err="$(resolve_exec db-input "$INSTALLED_DIR" 2>&1 > "$tmp_in")" || db_rc=$?
     if [ "$db_rc" -ne 0 ]; then
         rm -f "$tmp_in"
         printf 'ERROR: installed database could not be read\n'
+        if [ -n "$db_err" ]; then
+            printf '%s\n' "$db_err"
+        fi
         return 2
     fi
     err_out="$(resolve_exec resolve < "$tmp_in" 2>&1 >/dev/null)" || rc=$?
@@ -1472,6 +1477,25 @@ installed_state_error() {
         printf '%s\n' "$err_out"
     fi
     return "$rc"
+}
+
+# Per-package health for installed records from the same constraint parser:
+# prints "<package>\t<category>\t<detail>" lines for packages whose own
+# dependency constraints are not satisfied by the installed set.
+installed_broken_lines() {
+    resolve_exec broken-packages "$INSTALLED_DIR"
+}
+
+broken_names_lines_to_names() {
+    printf '%s\n' "$1" | awk -F '\t' 'NF && $1 != "" {
+        names = (names ? names ", " $1 : $1)
+    } END { print names }'
+}
+
+format_broken_line() {
+    printf '%s\n' "$1" | awk -F '\t' 'NF >= 3 {
+        printf "%s: %s: %s\n", $1, $2, $3
+    }'
 }
 
 # Recover leftover journals from interrupted power cuts or crashes
@@ -2534,10 +2558,16 @@ cmd_list() {
             printf '%s %s-%s %s base=%s\n' "$name" "$version" "$release" "$arch" "$base"
         done
     fi
-    local state_out="" state_rc=0
+    local state_out="" state_rc=0 broken_lines="" broken_names=""
+    broken_lines="$(installed_broken_lines 2>/dev/null)" || true
     state_out="$(installed_state_error)" || state_rc=$?
     if [ "$state_rc" -ne 0 ]; then
-        warn "installed dependency state is broken:"
+        broken_names="$(broken_names_lines_to_names "$broken_lines")"
+        if [ -n "$broken_names" ]; then
+            warn "installed dependency state is broken (broken package(s): $broken_names):"
+        else
+            warn "installed dependency state is broken:"
+        fi
         if [ -n "$state_out" ]; then
             printf '%s\n' "$state_out" >&2
         fi
@@ -2591,14 +2621,31 @@ cmd_info() {
     printf 'Description: %s\n' "$description"
     printf 'Dependencies: %s\n' "$deps"
 
+    local broken_lines="" broken_rc=0 broken_names="" pkg_broken_line=""
     local state_out="" state_rc=0
-    state_out="$(installed_state_error)" || state_rc=$?
-    if [ "$state_rc" -eq 0 ]; then
-        printf 'Status: ok\n'
-    else
+    broken_lines="$(installed_broken_lines 2>/dev/null)" || broken_rc=$?
+    if [ "$broken_rc" -eq 0 ]; then
+        pkg_broken_line="$(printf '%s\n' "$broken_lines" | \
+            awk -F '\t' -v p="$pkg_name" '$1 == p { print; exit }')"
+        broken_names="$(broken_names_lines_to_names "$broken_lines")"
+    fi
+    if [ "$broken_rc" -ne 0 ]; then
         printf 'Status: broken\n'
+        state_out="$(installed_state_error)" || state_rc=$?
         if [ -n "$state_out" ]; then
             printf '%s\n' "$state_out" | sed 's/^/  /'
+        fi
+    elif [ -n "$pkg_broken_line" ]; then
+        printf 'Status: broken\n'
+        format_broken_line "$pkg_broken_line" | sed 's/^/  /'
+    else
+        printf 'Status: ok\n'
+        if [ -n "$broken_names" ]; then
+            state_out="$(installed_state_error)" || state_rc=$?
+            warn "installed dependency state is broken (broken package(s): $broken_names):"
+            if [ -n "$state_out" ]; then
+                printf '%s\n' "$state_out" >&2
+            fi
         fi
     fi
 
@@ -2638,12 +2685,28 @@ cmd_query() {
 
     if [ -n "$owner_pkg" ]; then
         printf '%s is provided by %s\n' "$query_path" "$owner_pkg"
+        local broken_lines="" broken_rc=0 owner_broken_line="" broken_names=""
         local state_out="" state_rc=0
-        state_out="$(installed_state_error)" || state_rc=$?
-        if [ "$state_rc" -ne 0 ]; then
-            warn "installed dependency state is broken (package '$owner_pkg' is not healthy):"
+        broken_lines="$(installed_broken_lines 2>/dev/null)" || broken_rc=$?
+        if [ "$broken_rc" -ne 0 ]; then
+            state_out="$(installed_state_error)" || state_rc=$?
+            warn "installed dependency state is broken:"
             if [ -n "$state_out" ]; then
                 printf '%s\n' "$state_out" >&2
+            fi
+        elif [ -n "$broken_lines" ]; then
+            owner_broken_line="$(printf '%s\n' "$broken_lines" | \
+                awk -F '\t' -v p="$owner_pkg" '$1 == p { print; exit }')"
+            broken_names="$(broken_names_lines_to_names "$broken_lines")"
+            if [ -n "$owner_broken_line" ]; then
+                warn "installed dependency state is broken (package '$owner_pkg' is not healthy):"
+                format_broken_line "$owner_broken_line" >&2
+            else
+                state_out="$(installed_state_error)" || state_rc=$?
+                warn "installed dependency state is broken (broken package(s): $broken_names):"
+                if [ -n "$state_out" ]; then
+                    printf '%s\n' "$state_out" >&2
+                fi
             fi
         fi
         release_lock
@@ -2716,11 +2779,12 @@ inspect_archive_metadata() {
     local archive_file="$1"
     local workdir="$2"
     local pkg_name pkg_epoch pkg_version pkg_release pkg_arch pkg_base pkg_desc
-    local raw_version pkg_full pkg_sha ident_tab
+    local raw_version pkg_full pkg_sha
 
     mkdir -p "$workdir" || die "Cannot create plan directory: $workdir"
-    local tab_char="$(printf '\t')"
-    local cr_char="$(printf '\r')"
+    local tab_char cr_char
+    tab_char="$(printf '\t')"
+    cr_char="$(printf '\r')"
     local nl_char='
 '
     case "$archive_file" in
@@ -2832,7 +2896,7 @@ verify_candidate_before_apply() {
     local action="$1" p_name="$2" p_epoch="$3" p_up="$4" p_rel="$5"
     local p_arch="$6" p_src="$7" p_hash="$8"
     local old_epoch="$9" old_up="${10}" old_rel="${11}" old_arch="${12}"
-    local actual_sha="" vdir="" v_pkg="" v_epoch="" v_up="" v_rel="" v_full=""
+    local actual_sha="" vdir="" v_pkg="" v_epoch="" v_up="" v_rel=""
 
     [ -f "$p_src" ] || die "Candidate archive changed/disappeared after resolution: $p_src"
     actual_sha="$(sha256sum "$p_src" | cut -d' ' -f1)"
@@ -2855,7 +2919,7 @@ verify_candidate_before_apply() {
     resolve_exec package-identity "$v_raw_version" "$v_release" "$v_epoch_arg" \
         > "$vdir/identity" || { rm -rf "$vdir"; exit 1; }
     {
-        IFS="$(printf '\t')" read -r v_epoch v_up v_rel v_full
+        IFS="$(printf '\t')" read -r v_epoch v_up v_rel _
     } < "$vdir/identity"
     rm -rf "$vdir"
 
@@ -2873,7 +2937,7 @@ verify_candidate_before_apply() {
         upgrade|downgrade)
             [ -f "$INSTALLED_DIR/$p_name/package" ] || \
                 die "Installed state changed after resolution: '$p_name' disappeared"
-            local i_ver i_rel i_ep i_raw i_arch i_epoch i_up i_full
+            local i_rel i_ep i_raw i_arch i_epoch i_up
             i_raw="$(get_val "$INSTALLED_DIR/$p_name/package" "version")"
             i_rel="$(get_val "$INSTALLED_DIR/$p_name/package" "release")"
             i_ep="$(get_val "$INSTALLED_DIR/$p_name/package" "epoch")"
@@ -2884,7 +2948,7 @@ verify_candidate_before_apply() {
             resolve_exec package-identity "$i_raw" "$i_rel" "$i_ep" \
                 > "$idir/identity" || { rm -rf "$idir"; exit 1; }
             {
-                IFS="$(printf '\t')" read -r i_epoch i_up i_rel i_full
+                IFS="$(printf '\t')" read -r i_epoch i_up i_rel _
             } < "$idir/identity"
             rm -rf "$idir"
             if [ "$i_epoch" != "$old_epoch" ] || [ "$i_up" != "$old_up" ] || \
@@ -2996,7 +3060,7 @@ apply_package_archive() {
     local manifest_content=""
     manifest_content="$(cat "$pkg_manifest_file")" || die "Cannot read planned manifest"
 
-    local pkg_name pkg_version pkg_release pkg_arch pkg_base pkg_desc pkg_deps pkg_epoch pkg_full
+    local pkg_name pkg_version pkg_release pkg_arch pkg_base pkg_desc pkg_epoch pkg_full
     pkg_name="$(get_val_from_str "$manifest_content" "name")"
     pkg_version="$(get_val_from_str "$manifest_content" "version")"
     pkg_release="$(get_val_from_str "$manifest_content" "release")"
@@ -3004,7 +3068,6 @@ apply_package_archive() {
     pkg_arch="$(get_val_from_str "$manifest_content" "arch")"
     pkg_base="$(get_val_from_str "$manifest_content" "base")"
     pkg_desc="$(get_val_from_str "$manifest_content" "description")"
-    pkg_deps="$(get_val_from_str "$manifest_content" "dependencies")"
 
     [ -n "$pkg_name" ] || die "Manifest missing 'name'"
     [ -n "$pkg_version" ] || die "Manifest missing 'version'"
@@ -3716,8 +3779,10 @@ cmd_remove() {
     # constraints (same grammar parser as install/resolver). rdeps is only a
     # lookup index and may be stale.
     local dependent_lines=""
-    dependent_lines="$(resolve_exec dependents "$INSTALLED_DIR" "$pkg_name")" || \
-        { release_lock; exit 1; }
+    dependent_lines="$(resolve_exec dependents "$INSTALLED_DIR" "$pkg_name")" || {
+        release_lock
+        die "Failed to determine dependents of '$pkg_name'"
+    }
     if [ -n "$dependent_lines" ]; then
         local dependents
         dependents="$(printf '%s\n' "$dependent_lines" | awk -F '\t' '{ if (!seen[$1]++) names = (names ? names " " $1 : $1) } END { print names }')"
@@ -4137,6 +4202,7 @@ cmd_validate_source() {
 cmd_check_helper() {
     [ $# -eq 0 ] || die "check-helper takes no arguments"
     local helper="" out="" rc=0
+    local rhelper="" rout="" rrc=0 expected_identity=""
     helper="$(spm_fsync_helper)" || \
         die "durability helper 'spm-fsync' not found or not executable"
     out="$("$helper" 2>&1)" || rc=$?
@@ -4146,8 +4212,22 @@ cmd_check_helper() {
         fi
         die "durability helper failed to execute: $helper (exit $rc)"
     fi
+    rhelper="$(spm_resolve_helper)" || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable"
+    rout="$("$rhelper" package-identity 1.0 1 2>&1)" || rrc=$?
+    if [ "$rrc" -ne 0 ]; then
+        if [ -n "$rout" ]; then
+            die "dependency resolver helper failed to execute: $rhelper (exit $rrc): $rout"
+        fi
+        die "dependency resolver helper failed to execute: $rhelper (exit $rrc)"
+    fi
+    expected_identity="$(printf '0\t1.0\t1\t1.0-1')"
+    if [ "$rout" != "$expected_identity" ]; then
+        die "dependency resolver helper smoke check failed: $rhelper (returned '$rout')"
+    fi
     log "Host flock available: $(command -v flock)"
     log "Durability helper available: $helper"
+    log "Dependency resolver helper available: $rhelper"
 }
 
 # Main dispatcher

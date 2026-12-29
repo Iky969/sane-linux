@@ -507,11 +507,11 @@ if ! command -v blockdev >/dev/null 2>&1 && ! command -v partprobe >/dev/null 2>
 fi
 
 # Verify the selected SPM can use host flock and resolve/run its host
-# durability helper before crossing the destructive boundary below. This uses
-# the same executable, privilege level and helper resolution as the later
-# init/install calls.
+# durability and dependency resolver helpers before crossing the destructive
+# boundary below. This uses the same executable, privilege level and helper
+# resolution as the later init/install calls.
 if ! "$SPM_BIN" check-helper >/dev/null; then
-    die "Preflight: selected SPM ($SPM_BIN) cannot verify host flock or run its durability helper (spm-fsync); refusing to modify $TARGET"
+    die "Preflight: selected SPM ($SPM_BIN) cannot verify host flock or run its helpers (spm-fsync, spm-resolve); refusing to modify $TARGET"
 fi
 
 # Step 1: Partitioning target disk with GPT
