@@ -6,7 +6,7 @@ import sys
 import urllib.error
 import urllib.request
 
-MAX_DIFF_CHARS = 12000
+MAX_DIFF_CHARS = 300000
 DIFF_EXCLUDES = (":(exclude)*.lock", ":(exclude)dist/*")
 
 

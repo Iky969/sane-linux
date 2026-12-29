@@ -701,6 +701,25 @@ def test_community_files() -> str | None:
     return None
 
 
+def test_image_jobs_build_busybox_with_flock() -> str | None:
+    """CI image/rootfs boot jobs must not use Ubuntu's prebuilt BusyBox, which lacks flock."""
+    ci = WORKFLOW.read_text()
+    if "BUSYBOX_MODE=source SANE_WEAK_DEFAULT_CREDS=1 SECS=40 sh ./scripts/test-integration.sh" not in ci:
+        return "rootfs-distro integration test does not force BUSYBOX_MODE=source"
+    lifecycle = ci.split("  boot-lifecycle:\n", 1)[1].split("\n  clawrza-packages:\n", 1)[0]
+    source_at = lifecycle.find("BUSYBOX_MODE=source")
+    image_at = lifecycle.find("make image")
+    if source_at == -1 or image_at == -1 or source_at > image_at:
+        return "boot-lifecycle does not build a source BusyBox before 'make image'"
+    integration = (ROOT / "scripts/test-integration.sh").read_text()
+    if "BUSYBOX_MODE=${BUSYBOX_MODE:-auto}" not in integration:
+        return "test-integration.sh does not default to BUSYBOX_MODE=auto"
+    make_image = (ROOT / "scripts/make-image.sh").read_text()
+    if "lacks the flock applet required by spm" not in make_image:
+        return "make-image.sh does not reject a BusyBox without the flock applet"
+    return None
+
+
 def test_static_analysis_gates() -> str | None:
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     if "cppcheck" not in ci:
@@ -912,6 +931,7 @@ def main() -> int:
         ("security policy covers all components and freezes SPM signing", test_security_scope_and_signing_freeze),
         ("documentation index and IPC list are current", test_docs_sync),
         ("community and dependabot files exist", test_community_files),
+        ("image/rootfs CI jobs build a BusyBox with the flock applet", test_image_jobs_build_busybox_with_flock),
         ("static analysis and UBSan gates are configured", test_static_analysis_gates),
         ("workflow actions are SHA-pinned and pinned consistently", test_actions_are_pinned_and_consistent),
         ("license-audit workflow is triggerable from PRs, manual dispatch and owner comments", test_license_audit_workflow_triggers),

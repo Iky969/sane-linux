@@ -442,8 +442,13 @@ is_mounted() {
 CLEANUP_MOUNTS=""
 CLEANUP_DIRS=""
 CLEANUP_FILES=""
+FLOCK_PROBE_DIR=""
 cleanup() {
     set +e
+    if [ -n "$FLOCK_PROBE_DIR" ] && [ -d "$FLOCK_PROBE_DIR" ]; then
+        rm -rf "$FLOCK_PROBE_DIR" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+    fi
     if [ -n "$CLEANUP_MOUNTS" ]; then
         for mnt in $CLEANUP_MOUNTS; do
             if is_mounted "$mnt"; then
@@ -501,11 +506,12 @@ if ! command -v blockdev >/dev/null 2>&1 && ! command -v partprobe >/dev/null 2>
     die "neither blockdev nor partprobe is available to re-read the partition table; refusing to repartition $TARGET"
 fi
 
-# Verify the selected SPM can resolve and run its host durability helper before
-# crossing the destructive boundary below. This uses the same executable,
-# privilege level and helper resolution as the later init/install calls.
+# Verify the selected SPM can use host flock and resolve/run its host
+# durability helper before crossing the destructive boundary below. This uses
+# the same executable, privilege level and helper resolution as the later
+# init/install calls.
 if ! "$SPM_BIN" check-helper >/dev/null; then
-    die "Preflight: selected SPM ($SPM_BIN) cannot resolve or run its durability helper (spm-fsync); refusing to modify $TARGET"
+    die "Preflight: selected SPM ($SPM_BIN) cannot verify host flock or run its durability helper (spm-fsync); refusing to modify $TARGET"
 fi
 
 # Step 1: Partitioning target disk with GPT
@@ -697,6 +703,74 @@ rm -f "$PKG_ORDER_TMP"
 mkdir -p "$TARGET_ROOT/boot" "$TARGET_ROOT/proc" "$TARGET_ROOT/sys" "$TARGET_ROOT/dev" \
          "$TARGET_ROOT/run" "$TARGET_ROOT/tmp" "$TARGET_ROOT/root" "$TARGET_ROOT/home" "$TARGET_ROOT/etc"
 chmod 1777 "$TARGET_ROOT/tmp"
+
+# Run guest-namespace probes through chroot(8), falling back to BusyBox's
+# chroot applet on an installed S.A.N.E system that does not symlink
+# util-linux chroot into PATH.
+guest_chroot() {
+    if command -v chroot >/dev/null 2>&1; then
+        chroot "$@"
+    elif [ -x /bin/busybox ] && /bin/busybox chroot --help >/dev/null 2>&1; then
+        /bin/busybox chroot "$@"
+    else
+        die "chroot is required to validate the installed root"
+    fi
+}
+
+# The installed system gets its BusyBox from the package set, not from this
+# host. Prove inside chroot that the target root provides the flock applet, a
+# working /bin/flock, and a working effective flock on the boot service PATH
+# before continuing with configuration. Running probes in the guest namespace
+# prevents guest-absolute symlinks from resolving against the installer host,
+# and the probe directory/file are created privately by the host so no guest
+# mktemp or predictable /tmp path is required.
+verify_installed_root_flock() {
+    local root="$1"
+    local refusal="$2"
+    local applets=""
+    local probe_dir=""
+    local probe_file=""
+    local guest_probe=""
+
+    if ! guest_chroot "$root" /bin/busybox --list >/dev/null 2>&1; then
+        die "Installed root is missing executable /bin/busybox"
+    fi
+    applets="$(guest_chroot "$root" /bin/busybox --list 2>/dev/null || true)"
+    if ! printf '%s\n' "$applets" | grep -qx flock; then
+        die "Installed root BusyBox lacks the flock applet required by spm"
+    fi
+    if ! guest_chroot "$root" /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+        die "Installed root is missing executable /bin/sh"
+    fi
+
+    probe_dir="$(mktemp -d "$root/tmp/spm-flock-preflight.XXXXXX")" || \
+        die "Cannot create guest flock probe directory in $root/tmp"
+    FLOCK_PROBE_DIR="$probe_dir"
+    probe_file="$(mktemp "$probe_dir/probe.XXXXXX")" || {
+        rm -rf "$probe_dir" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+        die "Cannot create guest flock probe file in $probe_dir"
+    }
+    guest_probe="/tmp/${probe_dir##*/}/${probe_file##*/}"
+
+    # Open the descriptor inside the privileged chroot shell, then execute
+    # both the guest's /bin/flock and the effective flock on ninit's fixed
+    # service PATH.
+    if ! guest_chroot "$root" /bin/sh -c '
+        set -e
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        /bin/flock -n -x 9 9>"$1"
+        flock -n -x 8 8>"$1"
+    ' sh "$guest_probe" >/dev/null 2>&1; then
+        rm -rf "$probe_dir" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+        die "Installed root flock is not usable; $refusal"
+    fi
+    rm -rf "$probe_dir" 2>/dev/null || true
+    FLOCK_PROBE_DIR=""
+}
+
+verify_installed_root_flock "$TARGET_ROOT" "refusing to complete installation"
 
 # Step 4: Configuring system files
 log "Step 4/6: Configuring system (/etc/fstab, /etc/init.conf, /etc/hostname)..."

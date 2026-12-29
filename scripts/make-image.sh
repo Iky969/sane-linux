@@ -244,6 +244,15 @@ if readelf -l "$BUSYBOX_BIN" 2>/dev/null | grep -q "INTERP"; then
     die "Selected BusyBox binary '$BUSYBOX_BIN' is dynamically linked (PT_INTERP detected); static ELF binary required"
 fi
 
+# spm requires the flock applet for every locking command. Refuse to assemble an
+# image whose BusyBox lacks it; run scripts/build-rootfs.sh in source mode first.
+# Capture the full list before grepping: under `set -o pipefail`,
+# an early-exiting grep can cause busybox to die on SIGPIPE.
+initramfs_bb_applets="$("$BUSYBOX_BIN" --list 2>/dev/null || true)"
+if ! printf '%s\n' "$initramfs_bb_applets" | grep -qx flock; then
+    die "Selected BusyBox '$BUSYBOX_BIN' lacks the flock applet required by spm (build the rootfs from source first)"
+fi
+
 # Ensure kernel storage modules exist in cache
 mkdir -p "$CACHE_DIR"
 MODLOOP_VIRT="${CACHE_DIR}/modloop-virt"
@@ -301,10 +310,11 @@ if [ ! -d "$PACKAGES_DIR" ] || [ -z "$(ls -A "$PACKAGES_DIR"/*.spm.tar.xz 2>/dev
     bash "${REPO_ROOT}/packages/build-all.sh" "$PACKAGES_DIR"
 fi
 
-# Verify the privileged SPM invocation used by this builder can resolve and run
-# its host durability helper before the existing output image is replaced.
+# Verify the privileged SPM invocation used by this builder can use host flock
+# and resolve/run its host durability helper before the existing output image
+# is replaced.
 if ! $SUDO bash "${REPO_ROOT}/scripts/spm" check-helper >/dev/null; then
-    die "SPM durability helper preflight failed; refusing to replace $OUTPUT_FILE"
+    die "SPM host preflight (flock + durability helper) failed; refusing to replace $OUTPUT_FILE"
 fi
 
 log "Configuring image generation:"
@@ -319,10 +329,15 @@ info "Packages dir : $PACKAGES_DIR"
 LOOP_DEV=""
 MNT_DIR=""
 INITRAMFS_STAGING=""
+FLOCK_PROBE_DIR=""
 
 cleanup() {
     local rc=$?
     set +e
+    if [ -n "$FLOCK_PROBE_DIR" ] && [ -d "$FLOCK_PROBE_DIR" ]; then
+        $SUDO rm -rf "$FLOCK_PROBE_DIR" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+    fi
     if [ -n "$MNT_DIR" ] && [ -d "$MNT_DIR" ]; then
         if mountpoint -q "$MNT_DIR/boot" 2>/dev/null; then
             $SUDO umount "$MNT_DIR/boot" 2>/dev/null || true
@@ -538,6 +553,77 @@ fi
 # Ensure standard system directories and permissions exist
 $SUDO mkdir -p "$MNT_DIR/root"/{boot,proc,sys,dev,run,tmp,root,home,etc}
 $SUDO chmod 1777 "$MNT_DIR/root/tmp"
+
+# Run guest-namespace probes through chroot(8), falling back to BusyBox's
+# chroot applet on hosts (such as an installed S.A.N.E system) that do not
+# symlink util-linux chroot into PATH.
+guest_chroot() {
+    if $SUDO sh -c 'command -v chroot >/dev/null 2>&1'; then
+        $SUDO chroot "$@"
+    elif [ -x /bin/busybox ] && $SUDO /bin/busybox chroot --help >/dev/null 2>&1; then
+        $SUDO /bin/busybox chroot "$@"
+    else
+        die "chroot is required to validate the installed root"
+    fi
+}
+
+# The persistent root gets its BusyBox from the installed package set, which
+# can differ from the initramfs BusyBox checked above. Prove inside chroot that
+# the installed guest runtime provides the flock applet, a working /bin/flock,
+# and a working effective flock on the boot service PATH before completing the
+# image; otherwise every guest spm command would fail closed. Running probes in
+# the guest namespace prevents guest-absolute symlinks from resolving against
+# the build host, and the probe directory/file are created privately by the
+# host so no guest mktemp or predictable /tmp path is required.
+verify_installed_root_flock() {
+    local root="$1"
+    local refusal="$2"
+    local applets=""
+    local probe_dir=""
+    local probe_file=""
+    local guest_probe=""
+
+    if ! guest_chroot "$root" /bin/busybox --list >/dev/null 2>&1; then
+        die "Installed root is missing executable /bin/busybox"
+    fi
+    # Capture the full applet list before grepping: under `set -o pipefail`,
+    # an early-exiting grep can cause busybox to die on SIGPIPE.
+    applets="$(guest_chroot "$root" /bin/busybox --list 2>/dev/null || true)"
+    if ! printf '%s\n' "$applets" | grep -qx flock; then
+        die "Installed root BusyBox lacks the flock applet required by spm"
+    fi
+    if ! guest_chroot "$root" /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+        die "Installed root is missing executable /bin/sh"
+    fi
+
+    probe_dir="$($SUDO mktemp -d "$root/tmp/spm-flock-preflight.XXXXXX")" || \
+        die "Cannot create guest flock probe directory in $root/tmp"
+    FLOCK_PROBE_DIR="$probe_dir"
+    probe_file="$($SUDO mktemp "$probe_dir/probe.XXXXXX")" || {
+        $SUDO rm -rf "$probe_dir" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+        die "Cannot create guest flock probe file in $probe_dir"
+    }
+    guest_probe="/tmp/${probe_dir##*/}/${probe_file##*/}"
+
+    # Open the descriptor inside the privileged chroot shell (so sudo's
+    # closefrom policy cannot close it), then execute both the guest's
+    # /bin/flock and the effective flock on ninit's fixed service PATH.
+    if ! guest_chroot "$root" /bin/sh -c '
+        set -e
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        /bin/flock -n -x 9 9>"$1"
+        flock -n -x 8 8>"$1"
+    ' sh "$guest_probe" >/dev/null 2>&1; then
+        $SUDO rm -rf "$probe_dir" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+        die "Installed root flock is not usable; $refusal"
+    fi
+    $SUDO rm -rf "$probe_dir" 2>/dev/null || true
+    FLOCK_PROBE_DIR=""
+}
+
+verify_installed_root_flock "$MNT_DIR/root" "refusing to complete the image"
 
 # Configure /etc/fstab
 log "Configuring /etc/fstab and /etc/init.conf..."

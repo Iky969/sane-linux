@@ -12,7 +12,7 @@
 #   8. Forbidden ninit snippet (e.g. respawn:kill -9 1) -> rejected with exit 1.
 #   9. Active binary replacement -> atomic rename replaces running daemon binary (no ETXTBSY).
 #  10. Query and info subcommands -> verify accurate reporting.
-#  11. Concurrency lock test -> verify concurrent spm commands respect spm.lock via readiness signaling.
+#  11. Concurrency lock test -> verify concurrent spm commands fail fast on spm.lock via readiness signaling.
 #  12. Reverse dependency blocking -> verify spm remove blocks when package has active dependents.
 #  13. .META/files traversal rejection -> relative and absolute paths rejected with exit 1.
 #  14. .META/files mismatch rejection -> unrecorded staging file or ghost manifest entry rejected with exit 1.
@@ -32,7 +32,7 @@
 #  28. Upgrade failing mid-commit -> injected mv failure rolls back file content, DB and staging.
 #  29. Real SIGKILL mid-commit -> journal recovery on next command restores disk and DB.
 #  30. Shared-file ownership conflict -> intruder rejected; uninstall leaves other package files intact.
-#  31. Two simultaneous installs -> observed blocking on held spm lock, then both complete with intact payloads and DB.
+#  31. Held spm lock -> both installs fail fast with no mutation; after release both complete with intact payloads and DB.
 
 set -eu
 
@@ -76,6 +76,21 @@ test_fail() {
     local reason="${2:-assertion failed}"
     FAILED_COUNT=$((FAILED_COUNT + 1))
     printf '[FAIL] %s: %s\n' "$name" "$reason" >&2
+}
+
+# Bounded FIFO helpers for deterministic synchronization: both opening the
+# FIFO and the read/write themselves are inside timeout(1), so a died partner
+# can never hang the suite.
+fifo_read_bounded() {
+    local fifo="$1" limit="${2:-5}" rc=0
+    timeout "$limit" sh -c 'IFS= read -r _ < "$1"' sh "$fifo" || rc=$?
+    return "$rc"
+}
+
+fifo_write_bounded() {
+    local fifo="$1" msg="${2:-go}" limit="${3:-5}" rc=0
+    timeout "$limit" sh -c 'printf "%s\n" "$2" > "$1"' sh "$fifo" "$msg" || rc=$?
+    return "$rc"
 }
 
 # -----------------------------------------------------------------------------
@@ -654,7 +669,7 @@ test_recover_subcommand() {
 }
 
 # -----------------------------------------------------------------------------
-# Scenario 4c: read-only commands warn while a transaction is pending
+# Scenario 4c: read-only commands refuse to read while a transaction is pending
 # -----------------------------------------------------------------------------
 test_pending_transaction_warning() {
     local tdir="$TEST_TMP/scenario4c"
@@ -664,29 +679,34 @@ test_pending_transaction_warning() {
     "$SPM_BIN" init --root "$root" >/dev/null 2>&1
     mkdir -p "$root/var/lib/spm/staging/tx-pending-1"
 
-    local err
-    err="$("$SPM_BIN" list --root "$root" 2>&1 >/dev/null)"
-    if ! printf '%s' "$err" | grep -q "unfinished spm transaction"; then
-        test_fail "Scenario 4c" "no pending-transaction warning: $err"
+    local out="" rc=0
+    out="$("$SPM_BIN" list --root "$root" 2>"$tdir/err")" || rc=$?
+    if [ "$rc" -eq 0 ] || [ -n "$out" ] ||
+       ! grep -q "unfinished spm transaction" "$tdir/err" ||
+       ! grep -q "spm recover" "$tdir/err"; then
+        test_fail "Scenario 4c" "reader did not fail closed on pending transaction: rc=$rc out=$out err=$(cat "$tdir/err" 2>/dev/null)"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/staging/tx-pending-1" ]; then
+        test_fail "Scenario 4c" "reader performed recovery instead of refusing"
         return
     fi
 
-    local out
-    out="$("$SPM_BIN" recover --root "$root" 2>&1)" || {
+    local out2
+    out2="$("$SPM_BIN" recover --root "$root" 2>&1)" || {
         test_fail "Scenario 4c" "recover failed"
         return
     }
-    if ! printf '%s' "$out" | grep -q "Incomplete staging cleaned"; then
-        test_fail "Scenario 4c" "staging cleanup not reported as cleanup: $out"
+    if ! printf '%s' "$out2" | grep -q "Incomplete staging cleaned"; then
+        test_fail "Scenario 4c" "staging cleanup not reported as cleanup: $out2"
         return
     fi
 
-    err="$("$SPM_BIN" list --root "$root" 2>&1 >/dev/null)"
-    if printf '%s' "$err" | grep -q "unfinished spm transaction"; then
-        test_fail "Scenario 4c" "warning persists after recover"
+    if ! "$SPM_BIN" list --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 4c" "list still fails after recover"
         return
     fi
-    test_pass "Scenario 4c: read-only commands warn on pending transactions until recover"
+    test_pass "Scenario 4c: read-only commands refuse pending transactions until recover and never recover themselves"
 }
 
 # -----------------------------------------------------------------------------
@@ -901,62 +921,61 @@ test_recover_pending_journal() {
 }
 
 # -----------------------------------------------------------------------------
-# Scenario 4g: mkdir-lock fallback when flock is unavailable
+# Scenario 4g: missing/unusable flock fails closed with zero mutation (no mkdir
+# lock fallback)
 # -----------------------------------------------------------------------------
-test_mkdir_lock_fallback() {
+test_flock_fail_closed() {
     local tdir="$TEST_TMP/scenario4g"
     local root="$tdir/root"
     local fakebin="$tdir/bin"
-    mkdir -p "$root" "$fakebin"
+    local emptybin="$tdir/empty"
+    mkdir -p "$root" "$fakebin" "$emptybin"
 
-    # A flock that always fails, as on a BusyBox without the applet.
+    local pkg="$tdir/failclosed-pkg-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$pkg" "failclosed-pkg" "1.0.0" "false" "flock fail-closed test" \
+        "usr/bin/failclosed-cli:tool"
+
+    # A flock that exists but cannot execute (returns 127). No fallback to a
+    # mkdir lock is allowed: init/install/list must all fail before mutation.
     printf '#!/bin/sh\nexit 127\n' > "$fakebin/flock"
     chmod +x "$fakebin/flock"
 
-    local pkg="$tdir/fallback-pkg-1.0.0-1-x86_64.spm.tar.xz"
-    python_pkg_helper create_valid "$pkg" "fallback-pkg" "1.0.0" "false" "fallback lock test" \
-        "usr/bin/fallback-cli:tool"
-
-    if ! PATH="$fakebin:$PATH" "$SPM_BIN" init --root "$root" >/dev/null 2>&1; then
-        test_fail "Scenario 4g" "init failed without flock"
+    local rc=0
+    PATH="$fakebin:$PATH" "$SPM_BIN" init --root "$root" >/dev/null 2>"$tdir/init.err" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 4g" "init succeeded although flock always fails"
         return
     fi
-    if ! PATH="$fakebin:$PATH" "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1; then
-        test_fail "Scenario 4g" "install failed without flock"
-        return
-    fi
-    if [ ! -f "$root/usr/bin/fallback-cli" ]; then
-        test_fail "Scenario 4g" "payload missing after fallback-lock install"
-        return
-    fi
-    if [ -d "$root/var/lib/spm/spm.lock.d" ]; then
-        test_fail "Scenario 4g" "mkdir lock left behind after release"
+    if [ -e "$root/var/lib/spm" ] || [ -d "$root/var/lib/spm/spm.lock.d" ]; then
+        test_fail "Scenario 4g" "init created database/lock state although flock is unusable"
         return
     fi
 
-    # Read-only commands use the shared-lock path, which must also fall back.
-    if ! PATH="$fakebin:$PATH" "$SPM_BIN" list --root "$root" >/dev/null 2>&1; then
-        test_fail "Scenario 4g" "list failed without flock (shared-lock fallback)"
-        return
-    fi
-    if [ -d "$root/var/lib/spm/spm.lock.d" ]; then
-        test_fail "Scenario 4g" "mkdir lock left behind after shared-lock release"
+    rc=0
+    PATH="$fakebin:$PATH" "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ -e "$root/usr/bin/failclosed-cli" ] || [ -e "$root/var/lib/spm" ]; then
+        test_fail "Scenario 4g" "install was not fail-closed when flock is unusable"
         return
     fi
 
-    # A lock dir owned by a dead pid must be taken over, not block forever.
-    mkdir -p "$root/var/lib/spm/spm.lock.d"
-    printf '999999\n' > "$root/var/lib/spm/spm.lock.d/pid"
-    if ! PATH="$fakebin:$PATH" "$SPM_BIN" remove fallback-pkg --root "$root" >/dev/null 2>&1; then
-        test_fail "Scenario 4g" "stale mkdir lock blocked the next command"
+    rc=0
+    PATH="$fakebin:$PATH" "$SPM_BIN" list --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "Scenario 4g" "list succeeded although flock is unusable"
         return
     fi
-    # The takeover must lead to a correct removal, not just a zero exit.
-    if [ -e "$root/usr/bin/fallback-cli" ] || [ -d "$root/var/lib/spm/installed/fallback-pkg" ]; then
-        test_fail "Scenario 4g" "package not actually removed after stale-lock takeover"
+
+    # flock completely absent from PATH: fail before creating the target root.
+    local absent_root="$tdir/absent-root"
+    rc=0
+    PATH="$emptybin" "$SPM_BIN" init --root "$absent_root" >/dev/null 2>"$tdir/absent.err" || rc=$?
+    if [ "$rc" -eq 0 ] || [ -e "$absent_root" ] ||
+       ! grep -q "flock" "$tdir/absent.err" ||
+       ! grep -q "not found in PATH" "$tdir/absent.err"; then
+        test_fail "Scenario 4g" "missing flock did not fail closed before touching $absent_root: rc=$rc err=$(cat "$tdir/absent.err" 2>/dev/null)"
         return
     fi
-    test_pass "Scenario 4g: mkdir lock fallback works (shared + exclusive) and stale locks are taken over"
+    test_pass "Scenario 4g: missing/unusable flock fails closed with zero target mutation and no mkdir-lock fallback"
 }
 
 # -----------------------------------------------------------------------------
@@ -1704,7 +1723,7 @@ test_query_and_info() {
 }
 
 # -----------------------------------------------------------------------------
-# Scenario 11: Concurrency lock test (readiness FIFO synchronization)
+# Scenario 11: Concurrency lock test (fail-fast against a held exclusive lock)
 # -----------------------------------------------------------------------------
 test_concurrency_lock() {
     local tdir="$TEST_TMP/scenario11"
@@ -1713,10 +1732,6 @@ test_concurrency_lock() {
 
     "$SPM_BIN" init --root "$root" >/dev/null 2>&1
     local lockfile="$root/var/lib/spm/spm.lock"
-
-    if [ ! -f "$lockfile" ]; then
-        touch "$lockfile"
-    fi
 
     local ready_fifo="$tdir/lock_acquired.fifo"
     local release_fifo="$tdir/release_lock.fifo"
@@ -1737,31 +1752,39 @@ test_concurrency_lock() {
     local signal
     read -r signal < "$ready_fifo"
 
-    # Start competing spm command in background
-    "$SPM_BIN" list --root "$root" >/dev/null 2>&1 &
-    local spm_pid=$!
-
-    # Verify SPM command is blocked waiting for lock while holder is active
-    local lock_respected=false
-    sleep 0.05
-    if kill -0 "$holder_pid" 2>/dev/null && kill -0 "$spm_pid" 2>/dev/null; then
-        lock_respected=true
+    # A reader must fail fast with a clear diagnostic naming the lock path and
+    # the other spm process; it must not queue behind the writer.
+    local rc=0
+    timeout 5 "$SPM_BIN" list --root "$root" >"$tdir/list.out" 2>"$tdir/list.err" || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
+        test_fail "Scenario 11" "list did not fail fast while exclusive lock was held (rc=$rc)"
+        printf 'RELEASE\n' > "$release_fifo"
+        wait "$holder_pid" 2>/dev/null || true
+        rm -f "$ready_fifo" "$release_fifo"
+        return
+    fi
+    if ! grep -qF "$lockfile" "$tdir/list.err" ||
+       ! grep -qi "another spm process holds it" "$tdir/list.err"; then
+        test_fail "Scenario 11" "contention diagnostic missing lock path or holder explanation: $(cat "$tdir/list.err")"
+        printf 'RELEASE\n' > "$release_fifo"
+        wait "$holder_pid" 2>/dev/null || true
+        rm -f "$ready_fifo" "$release_fifo"
+        return
     fi
 
     # Release lock
     printf 'RELEASE\n' > "$release_fifo"
 
     wait "$holder_pid" 2>/dev/null || true
-    wait "$spm_pid" 2>/dev/null || true
 
     rm -f "$ready_fifo" "$release_fifo"
 
-    if [ "$lock_respected" != "true" ]; then
-        test_fail "Scenario 11" "Concurrency lock was not respected (spm did not block while lock was held)"
+    if ! "$SPM_BIN" list --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 11" "list failed after lock release"
         return
     fi
 
-    test_pass "Scenario 11: Concurrency lock test (spm commands respect flock exclusive locking with readiness signal)"
+    test_pass "Scenario 11: competing spm commands fail fast on a held exclusive flock with lock path diagnostic"
 }
 
 # -----------------------------------------------------------------------------
@@ -3141,74 +3164,63 @@ test_concurrent_installs() {
     python_pkg_helper create_valid "$tdir/b.spm.tar.xz" "conc-b" "1.0.0" "false" \
         "Concurrent B" "usr/bin/conc-b:b-content"
 
-    # Hold spm's own exclusive lock. Both installs must block until we release it;
-    # final-state checks alone would pass even with flock removed from spm.
+    # Hold spm's own exclusive lock. Both mutating installs must fail fast
+    # instead of queueing, and neither may mutate DB or payload.
     local lock_file="$root/var/lib/spm/spm.lock"
     exec 8>"$lock_file"
     flock -x 8
 
-    set +e
-    "$SPM_BIN" install "$tdir/a.spm.tar.xz" --root "$root" 8>&- > "$tdir/a.out" 2>&1 &
-    local pid_a=$!
-    "$SPM_BIN" install "$tdir/b.spm.tar.xz" --root "$root" 8>&- > "$tdir/b.out" 2>&1 &
-    local pid_b=$!
-    # Wait deterministically for both installs to report they are waiting on
-    # the lock (poll, no fixed sleep). A process that failed fast instead
-    # never writes that line and is reported with its actual output.
-    local blocked=1 tries=0
-    while [ "$tries" -lt 50 ]; do
-        if grep -q "Waiting for exclusive lock" "$tdir/a.out" 2>/dev/null &&
-           grep -q "Waiting for exclusive lock" "$tdir/b.out" 2>/dev/null; then
-            break
-        fi
-        if ! kill -0 "$pid_a" 2>/dev/null || ! kill -0 "$pid_b" 2>/dev/null; then
-            blocked=0
-            break
-        fi
-        sleep 0.1
-        tries=$((tries + 1))
-    done
-    if [ "$blocked" -eq 1 ] &&
-       { ! grep -q "Waiting for exclusive lock" "$tdir/a.out" 2>/dev/null ||
-         ! grep -q "Waiting for exclusive lock" "$tdir/b.out" 2>/dev/null; }; then
-        blocked=0
-    fi
-    if [ -e "$root/usr/bin/conc-a" ] || [ -e "$root/usr/bin/conc-b" ]; then
-        blocked=0
-    fi
+    local rc_a=0 rc_b=0
+    timeout 5 "$SPM_BIN" install "$tdir/a.spm.tar.xz" --root "$root" 8>&- \
+        > "$tdir/a.out" 2>&1 || rc_a=$?
+    timeout 5 "$SPM_BIN" install "$tdir/b.spm.tar.xz" --root "$root" 8>&- \
+        > "$tdir/b.out" 2>&1 || rc_b=$?
     flock -u 8
     exec 8>&-
-    wait "$pid_a"
-    local rc_a=$?
-    wait "$pid_b"
-    local rc_b=$?
-    set -e
 
-    if [ "$blocked" -ne 1 ]; then
-        test_fail "Scenario 31" "Installs did not block while spm lock was held (a: $(head -2 "$tdir/a.out" 2>/dev/null | tr '\n' ' '); b: $(head -2 "$tdir/b.out" 2>/dev/null | tr '\n' ' '))"
+    if [ "$rc_a" -eq 0 ] || [ "$rc_a" -eq 124 ] ||
+       [ "$rc_b" -eq 0 ] || [ "$rc_b" -eq 124 ]; then
+        test_fail "Scenario 31" "installs did not fail fast while spm lock was held (a=$rc_a b=$rc_b)"
         return
     fi
-    if [ "$rc_a" -ne 0 ] || [ "$rc_b" -ne 0 ]; then
-        test_fail "Scenario 31" "Installs failed after lock release (a=$rc_a b=$rc_b)"
+    if ! grep -qF "$lock_file" "$tdir/a.out" ||
+       ! grep -qi "another spm process holds it" "$tdir/a.out" ||
+       ! grep -qF "$lock_file" "$tdir/b.out" ||
+       ! grep -qi "another spm process holds it" "$tdir/b.out"; then
+        test_fail "Scenario 31" "contention diagnostics missing lock path/holder explanation"
+        return
+    fi
+    if [ -e "$root/usr/bin/conc-a" ] || [ -e "$root/usr/bin/conc-b" ] ||
+       [ -e "$root/var/lib/spm/installed/conc-a" ] ||
+       [ -e "$root/var/lib/spm/installed/conc-b" ] ||
+       [ -s "$root/var/lib/spm/providers" ] || [ -s "$root/var/lib/spm/world" ]; then
+        test_fail "Scenario 31" "a blocked contender mutated payload or DB"
+        return
+    fi
+
+    # After the lock is released both installs complete with intact state.
+    if ! "$SPM_BIN" install "$tdir/a.spm.tar.xz" --root "$root" >/dev/null 2>&1 ||
+       ! "$SPM_BIN" install "$tdir/b.spm.tar.xz" --root "$root" >/dev/null 2>&1; then
+        test_fail "Scenario 31" "Installs failed after lock release"
         return
     fi
     if [ "$(cat "$root/usr/bin/conc-a" 2>/dev/null || true)" != "a-content" ] ||
        [ "$(cat "$root/usr/bin/conc-b" 2>/dev/null || true)" != "b-content" ]; then
-        test_fail "Scenario 31" "Concurrent install payloads are inconsistent"
+        test_fail "Scenario 31" "Installed payloads are inconsistent"
         return
     fi
     for pkg in conc-a conc-b; do
         if [ ! -f "$root/var/lib/spm/installed/$pkg/version" ]; then
-            test_fail "Scenario 31" "Missing DB record for $pkg after concurrent installs"
+            test_fail "Scenario 31" "Missing DB record for $pkg after installs"
             return
         fi
     done
     if ! grep -q '/usr/bin/conc-a' "$root/var/lib/spm/providers" ||
        ! grep -q '/usr/bin/conc-b' "$root/var/lib/spm/providers"; then
-        test_fail "Scenario 31" "Providers index incomplete after concurrent installs"
+        test_fail "Scenario 31" "Providers index incomplete after installs"
         return
     fi
-    test_pass "Scenario 31: Held spm lock blocks both installs; after release both complete with intact payloads and DB"
+    test_pass "Scenario 31: held spm lock makes both installs fail fast with no mutation; both complete after release"
 }
 
 # -----------------------------------------------------------------------------
@@ -6654,6 +6666,20 @@ test_check_helper_subcommand() {
         return
     fi
 
+    # Host lock preflight must fail before provisioning crosses its destructive
+    # boundary: a flock that cannot lock a private file must be rejected.
+    mkdir -p "$tdir/badflock"
+    printf '#!/bin/sh\nexit 1\n' > "$tdir/badflock/flock"
+    chmod +x "$tdir/badflock/flock"
+    rc=0
+    out="$(PATH="$tdir/badflock:$PATH" SPM_FSYNC_HELPER= SPM_FSYNC= \
+        "$preflight_spm" check-helper 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       ! printf '%s\n' "$out" | grep -q "flock(1) is not usable"; then
+        test_fail "check-helper" "unusable host flock was not rejected: rc=$rc out=$out"
+        return
+    fi
+
     printf '#!/bin/sh\necho "helper boom" >&2\nexit 7\n' > "$default_helper"
     chmod +x "$default_helper"
     rc=0
@@ -6946,6 +6972,1183 @@ test_fsync_failed_recovery_blocks_command() {
 }
 
 # -----------------------------------------------------------------------------
+# L1: writer vs writer fails fast, no DB/payload mutation
+# -----------------------------------------------------------------------------
+test_lock_writer_writer_fail_fast() {
+    local tdir="$TEST_TMP/lock_writer_writer"
+    local root="$tdir/root"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L1" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/a.spm.tar.xz" "lock-a" "1.0.0" "false" \
+        "lock writer a" "usr/bin/lock-a:a-content"
+
+    exec 8>"$lockfile"
+    flock -x 8
+    local rc_a=0 rc_b=0
+    timeout 5 "$SPM_BIN" install "$tdir/a.spm.tar.xz" --root "$root" \
+        >"$tdir/a.out" 2>"$tdir/a.err" || rc_a=$?
+    timeout 5 "$SPM_BIN" install "$tdir/a.spm.tar.xz" --root "$root" \
+        >"$tdir/b.out" 2>"$tdir/b.err" || rc_b=$?
+    flock -u 8
+    exec 8>&-
+
+    if [ "$rc_a" -eq 0 ] || [ "$rc_a" -eq 124 ] ||
+       [ "$rc_b" -eq 0 ] || [ "$rc_b" -eq 124 ]; then
+        test_fail "L1" "writer contenders did not fail fast (a=$rc_a b=$rc_b)"
+        return
+    fi
+    if ! grep -qF "$lockfile" "$tdir/a.err" ||
+       ! grep -qi "another spm process holds it" "$tdir/a.err" ||
+       ! grep -qF "$lockfile" "$tdir/b.err" ||
+       ! grep -qi "another spm process holds it" "$tdir/b.err"; then
+        test_fail "L1" "missing lock path/holder diagnostic: $(cat "$tdir/a.err" "$tdir/b.err")"
+        return
+    fi
+    if [ -e "$root/usr/bin/lock-a" ] || [ -e "$root/var/lib/spm/installed/lock-a" ] ||
+       [ -s "$root/var/lib/spm/providers" ] || [ -s "$root/var/lib/spm/world" ]; then
+        test_fail "L1" "a contended writer mutated payload or DB"
+        return
+    fi
+    if ! "$SPM_BIN" install "$tdir/a.spm.tar.xz" --root "$root" >/dev/null 2>&1 ||
+       [ "$(cat "$root/usr/bin/lock-a" 2>/dev/null)" != "a-content" ]; then
+        test_fail "L1" "install failed after exclusive lock was released"
+        return
+    fi
+    test_pass "L1: writer vs writer contenders fail fast with no DB/payload mutation"
+}
+
+# -----------------------------------------------------------------------------
+# L2: writer vs reader and reader vs reader shared/exclusive semantics
+# -----------------------------------------------------------------------------
+test_lock_reader_writer_semantics() {
+    local tdir="$TEST_TMP/lock_reader_writer"
+    local root="$tdir/root"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L2" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/r.spm.tar.xz" "lock-r" "1.0.0" "false" \
+        "lock reader" "usr/bin/lock-r:r-content"
+    python_pkg_helper create_valid "$tdir/r2.spm.tar.xz" "lock-r2" "1.0.0" "false" \
+        "lock reader 2" "usr/bin/lock-r2:r2-content"
+    "$SPM_BIN" install "$tdir/r.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L2" "baseline install failed"; return; }
+
+    # Exclusive writer excludes every reader, with a fail-fast diagnostic.
+    exec 8>"$lockfile"
+    flock -x 8
+    local rc_l=0 rc_i=0 rc_q=0 rc_w=0
+    timeout 5 "$SPM_BIN" list --root "$root" >"$tdir/list.out" 2>"$tdir/list.err" || rc_l=$?
+    timeout 5 "$SPM_BIN" info lock-r --root "$root" >"$tdir/info.out" 2>"$tdir/info.err" || rc_i=$?
+    timeout 5 "$SPM_BIN" query /usr/bin/lock-r --root "$root" >"$tdir/query.out" 2>"$tdir/query.err" || rc_q=$?
+    timeout 5 "$SPM_BIN" init --root "$root" >"$tdir/w.out" 2>"$tdir/w.err" || rc_w=$?
+    flock -u 8
+    exec 8>&-
+
+    if [ "$rc_l" -eq 0 ] || [ "$rc_l" -eq 124 ] ||
+       [ "$rc_i" -eq 0 ] || [ "$rc_i" -eq 124 ] ||
+       [ "$rc_q" -eq 0 ] || [ "$rc_q" -eq 124 ] ||
+       [ "$rc_w" -eq 0 ] || [ "$rc_w" -eq 124 ]; then
+        test_fail "L2" "exclusive holder did not fail-fast readers/writer (l=$rc_l i=$rc_i q=$rc_q w=$rc_w)"
+        return
+    fi
+    local e
+    for e in list info query; do
+        if ! grep -qF "$lockfile" "$tdir/$e.err" ||
+           ! grep -qi "another spm process holds it" "$tdir/$e.err"; then
+            test_fail "L2" "$e diagnostic missing lock path/holder: $(cat "$tdir/$e.err")"
+            return
+        fi
+    done
+    if [ -s "$tdir/list.out" ] || [ -s "$tdir/info.out" ] || [ -s "$tdir/query.out" ]; then
+        test_fail "L2" "reader produced output while a writer held the lock"
+        return
+    fi
+
+    # Shared readers coexist; an exclusive writer is excluded while readers run.
+    exec 8>"$lockfile"
+    flock -s 8
+    local rc_l2=0 rc_i2=0 rc_q2=0 rc_w2=0
+    timeout 5 "$SPM_BIN" list --root "$root" >"$tdir/list2.out" 2>"$tdir/list2.err" || rc_l2=$?
+    timeout 5 "$SPM_BIN" info lock-r --root "$root" >"$tdir/info2.out" 2>"$tdir/info2.err" || rc_i2=$?
+    timeout 5 "$SPM_BIN" query /usr/bin/lock-r --root "$root" >"$tdir/query2.out" 2>"$tdir/query2.err" || rc_q2=$?
+    timeout 5 "$SPM_BIN" install "$tdir/r2.spm.tar.xz" --root "$root" \
+        >"$tdir/w2.out" 2>"$tdir/w2.err" || rc_w2=$?
+    flock -u 8
+    exec 8>&-
+
+    if [ "$rc_l2" -ne 0 ] || [ "$rc_i2" -ne 0 ] || [ "$rc_q2" -ne 0 ]; then
+        test_fail "L2" "shared readers did not coexist with a shared holder (l=$rc_l2 i=$rc_i2 q=$rc_q2)"
+        return
+    fi
+    if ! grep -q "lock-r" "$tdir/list2.out" ||
+       ! grep -q "Name: lock-r" "$tdir/info2.out" ||
+       ! grep -q "provided by lock-r" "$tdir/query2.out"; then
+        test_fail "L2" "shared reader output was incomplete"
+        return
+    fi
+    if [ "$rc_w2" -eq 0 ] || [ "$rc_w2" -eq 124 ] ||
+       ! grep -qF "$lockfile" "$tdir/w2.err" ||
+       ! grep -qi "another spm process holds it" "$tdir/w2.err"; then
+        test_fail "L2" "writer was not excluded by a shared holder (rc=$rc_w2 err=$(cat "$tdir/w2.err"))"
+        return
+    fi
+    if [ -e "$root/usr/bin/lock-r2" ] || [ -e "$root/var/lib/spm/installed/lock-r2" ]; then
+        test_fail "L2" "writer mutated state while shared readers held the lock"
+        return
+    fi
+    test_pass "L2: shared readers coexist; exclusive writers exclude readers and are excluded by readers"
+}
+
+# -----------------------------------------------------------------------------
+# L3: SIGKILL of a holder releases the lock and the next holder recovers the
+# journal
+# -----------------------------------------------------------------------------
+test_lock_sigkill_recovery() {
+    local tdir="$TEST_TMP/lock_sigkill"
+    local root="$tdir/root"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root"
+    : > "$root/.spm-test-root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L3" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/v1.spm.tar.xz" "lock-kill" "1.0.0" "false" \
+        "lock kill v1" "usr/bin/lock-kill:v1"
+    python_pkg_helper create_valid "$tdir/v2.spm.tar.xz" "lock-kill" "2.0.0" "false" \
+        "lock kill v2" "usr/bin/lock-kill:v2"
+    "$SPM_BIN" install "$tdir/v1.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L3" "baseline install failed"; return; }
+
+    local ino_before
+    ino_before="$(stat -L -c '%d:%i' "$lockfile")"
+    local rc_crash=0
+    SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
+        timeout 5 "$SPM_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" \
+        >/dev/null 2>&1 || rc_crash=$?
+    if [ "$rc_crash" -eq 0 ] || [ "$rc_crash" -eq 124 ]; then
+        test_fail "L3" "SIGKILL crash hook did not interrupt install (rc=$rc_crash)"
+        return
+    fi
+    local rec_rc=0
+    timeout 5 "$SPM_BIN" recover --root "$root" >"$tdir/rec.out" 2>"$tdir/rec.err" || rec_rc=$?
+    if [ "$rec_rc" -ne 0 ] || [ "$rec_rc" -eq 124 ]; then
+        test_fail "L3" "next process could not recover after SIGKILL (rc=$rec_rc err=$(cat "$tdir/rec.err"))"
+        return
+    fi
+    if ! grep -qi "Interrupted transaction recovered" "$tdir/rec.err" ||
+       [ "$(cat "$root/usr/bin/lock-kill" 2>/dev/null)" != "v1" ] ||
+       [ "$(cat "$root/var/lib/spm/installed/lock-kill/version" 2>/dev/null)" != "1.0.0-1" ]; then
+        test_fail "L3" "journal was not recovered to complete v1 after SIGKILL"
+        return
+    fi
+    if [ "$(stat -L -c '%d:%i' "$lockfile" 2>/dev/null || true)" != "$ino_before" ]; then
+        test_fail "L3" "lock file inode changed across SIGKILL/recovery"
+        return
+    fi
+
+    # Also prove kernel release when an external exclusive flock holder is
+    # SIGKILLed, with readiness FIFO synchronization.
+    mkfifo "$tdir/ready" "$tdir/release"
+    (
+        exec 8>"$lockfile"
+        flock -x 8 || exit 1
+        printf 'ready\n' > "$tdir/ready"
+        read -r _ < "$tdir/release"
+    ) &
+    local holder=$!
+    if ! fifo_read_bounded "$tdir/ready"; then
+        kill -9 "$holder" 2>/dev/null || true
+        wait "$holder" 2>/dev/null || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L3" "timed out waiting for external flock holder readiness"
+        return
+    fi
+    kill -9 "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    rm -f "$tdir/ready" "$tdir/release"
+    local rc_after=0
+    timeout 5 "$SPM_BIN" list --root "$root" >/dev/null 2>&1 || rc_after=$?
+    if [ "$rc_after" -ne 0 ] || [ "$rc_after" -eq 124 ]; then
+        test_fail "L3" "SIGKILLed flock holder left the lock unusable (rc=$rc_after)"
+        return
+    fi
+    test_pass "L3: SIGKILL releases the lock and the next holder recovers the pending journal"
+}
+
+# -----------------------------------------------------------------------------
+# L4: concurrent init on a fresh root: one winner, intact DB layout
+# -----------------------------------------------------------------------------
+test_lock_fresh_root_concurrent_init() {
+    local tdir="$TEST_TMP/lock_fresh_init"
+    local root="$tdir/root"
+    mkdir -p "$tdir"
+    cat > "$tdir/block-helper.sh" <<'SH'
+#!/bin/sh
+if [ ! -f "$LOCK_BLOCK_FLAG" ]; then
+    : > "$LOCK_BLOCK_FLAG"
+    printf 'ready\n' > "$LOCK_BLOCK_READY"
+    read -r _ < "$LOCK_BLOCK_RELEASE"
+fi
+exec "$LOCK_BLOCK_REAL" "$@"
+SH
+    chmod +x "$tdir/block-helper.sh"
+    mkfifo "$tdir/ready" "$tdir/release"
+
+    local rc1=0 rc2=0
+    LOCK_BLOCK_FLAG="$tdir/flag" LOCK_BLOCK_READY="$tdir/ready" \
+    LOCK_BLOCK_RELEASE="$tdir/release" LOCK_BLOCK_REAL="$SPM_FSYNC_BIN" \
+    SPM_FSYNC_HELPER="$tdir/block-helper.sh" \
+        timeout 10 "$SPM_BIN" init --root "$root" >"$tdir/one.out" 2>&1 &
+    local pid1=$!
+    if ! fifo_read_bounded "$tdir/ready"; then
+        kill -9 "$pid1" 2>/dev/null || true
+        wait "$pid1" 2>/dev/null || true
+        fifo_write_bounded "$tdir/release" go 1 || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L4" "timed out waiting for the first init to hold the lock"
+        return
+    fi
+    timeout 5 "$SPM_BIN" init --root "$root" >"$tdir/two.out" 2>&1 || rc2=$?
+    if ! fifo_write_bounded "$tdir/release" go; then
+        kill -9 "$pid1" 2>/dev/null || true
+        wait "$pid1" 2>/dev/null || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L4" "timed out releasing the first init"
+        return
+    fi
+    wait "$pid1" || rc1=$?
+    rm -f "$tdir/ready" "$tdir/release"
+
+    if [ "$rc1" -ne 0 ]; then
+        test_fail "L4" "winning init failed (rc=$rc1 out=$(cat "$tdir/one.out"))"
+        return
+    fi
+    if [ "$rc2" -eq 0 ] || [ "$rc2" -eq 124 ]; then
+        test_fail "L4" "second concurrent init did not fail fast (rc=$rc2)"
+        return
+    fi
+    if ! grep -qF "$root/var/lib/spm/spm.lock" "$tdir/two.out" ||
+       ! grep -qi "another spm process holds it" "$tdir/two.out"; then
+        test_fail "L4" "second init diagnostic missing lock path/holder: $(cat "$tdir/two.out")"
+        return
+    fi
+    if [ ! -d "$root/var/lib/spm/installed" ] ||
+       [ ! -d "$root/var/lib/spm/rdeps" ] ||
+       [ ! -d "$root/var/lib/spm/staging" ] ||
+       [ ! -f "$root/var/lib/spm/providers" ] ||
+       [ ! -f "$root/var/lib/spm/world" ] ||
+       [ ! -f "$root/var/lib/spm/spm.lock" ]; then
+        test_fail "L4" "winning init did not leave a complete DB layout"
+        return
+    fi
+    if [ -d "$root/var/lib/spm/spm.lock.d" ]; then
+        test_fail "L4" "mkdir lock directory exists"
+        return
+    fi
+    if ! "$SPM_BIN" list --root "$root" >/dev/null 2>&1; then
+        test_fail "L4" "DB layout is unusable after concurrent init"
+        return
+    fi
+    test_pass "L4: concurrent fresh-root init has one winner and a complete DB layout"
+}
+
+# -----------------------------------------------------------------------------
+# L5: relative, absolute, trailing-slash and symlinked roots lock the same
+# inode; symlinked var/lib/spm and lock file are rejected
+# -----------------------------------------------------------------------------
+test_lock_root_aliases() {
+    local tdir="$TEST_TMP/lock_root_aliases"
+    local root="$tdir/root"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root"
+    ln -s "$root" "$tdir/alias"
+
+    if ! ( cd "$tdir" && "$SPM_BIN" init --root "root/" ) >/dev/null 2>&1; then
+        test_fail "L5" "init through relative trailing-slash root failed"
+        return
+    fi
+
+    exec 8>"$lockfile"
+    flock -x 8
+    local alias
+    local rc=0
+    for alias in "root/" "$root" "$tdir/alias" "$tdir/alias///"; do
+        rc=0
+        timeout 5 sh -c 'cd "$1" && shift; "$@"' sh "$tdir" \
+            "$SPM_BIN" list --root "$alias" >"$tdir/alias.out" 2>"$tdir/alias.err" || rc=$?
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
+            test_fail "L5" "root alias '$alias' bypassed the held lock (rc=$rc)"
+            flock -u 8
+            exec 8>&-
+            return
+        fi
+        if ! grep -qF "$lockfile" "$tdir/alias.err"; then
+            test_fail "L5" "root alias '$alias' did not resolve to the canonical lock: $(cat "$tdir/alias.err")"
+            flock -u 8
+            exec 8>&-
+            return
+        fi
+    done
+    flock -u 8
+    exec 8>&-
+
+    if ! ( cd "$tdir" && "$SPM_BIN" list --root "alias" ) >/dev/null 2>&1; then
+        test_fail "L5" "symlinked root failed after lock release"
+        return
+    fi
+
+    # A symlinked var/lib/spm is suspicious and must be rejected, never
+    # followed silently into another directory.
+    local root2="$tdir/symlink-db-root"
+    local outside="$tdir/outside"
+    mkdir -p "$root2/var/lib" "$outside"
+    ln -s "$outside" "$root2/var/lib/spm"
+    rc=0
+    "$SPM_BIN" init --root "$root2" >"$tdir/symdb.out" 2>"$tdir/symdb.err" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       ! grep -q "symlinked SPM database path" "$tdir/symdb.err" ||
+       [ -n "$(ls -A "$outside" 2>/dev/null)" ]; then
+        test_fail "L5" "symlinked var/lib/spm was not rejected safely: rc=$rc err=$(cat "$tdir/symdb.err")"
+        return
+    fi
+
+    # A symlinked lock file is likewise rejected instead of followed.
+    local root3="$tdir/symlink-lock-root"
+    mkdir -p "$root3"
+    "$SPM_BIN" init --root "$root3" >/dev/null 2>&1 \
+        || { test_fail "L5" "root3 init failed"; return; }
+    rm -f "$root3/var/lib/spm/spm.lock"
+    ln -s "$tdir/outside-lock" "$root3/var/lib/spm/spm.lock"
+    rc=0
+    "$SPM_BIN" list --root "$root3" >"$tdir/symlock.out" 2>"$tdir/symlock.err" || rc=$?
+    if [ "$rc" -eq 0 ] ||
+       ! grep -q "symlinked SPM lock file" "$tdir/symlock.err" ||
+       [ -e "$tdir/outside-lock" ]; then
+        test_fail "L5" "symlinked lock file was not rejected safely: rc=$rc err=$(cat "$tdir/symlock.err")"
+        return
+    fi
+    test_pass "L5: root aliases resolve to the same lock inode; symlinked DB/lock paths are rejected"
+}
+
+# -----------------------------------------------------------------------------
+# L6: release never deletes or replaces the lock file inode
+# -----------------------------------------------------------------------------
+test_lock_inode_stable() {
+    local tdir="$TEST_TMP/lock_inode_stable"
+    local root="$tdir/root"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L6" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/p.spm.tar.xz" "lock-ino" "1.0.0" "false" \
+        "lock inode" "usr/bin/lock-ino:payload"
+    local ino
+    ino="$(stat -L -c '%d:%i' "$lockfile")"
+
+    "$SPM_BIN" list --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L6" "list failed"; return; }
+    [ "$(stat -L -c '%d:%i' "$lockfile" 2>/dev/null || true)" = "$ino" ] ||
+        { test_fail "L6" "lock inode changed after list"; return; }
+    "$SPM_BIN" install "$tdir/p.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L6" "install failed"; return; }
+    [ "$(stat -L -c '%d:%i' "$lockfile" 2>/dev/null || true)" = "$ino" ] ||
+        { test_fail "L6" "lock inode changed after install"; return; }
+    "$SPM_BIN" remove lock-ino --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L6" "remove failed"; return; }
+    [ "$(stat -L -c '%d:%i' "$lockfile" 2>/dev/null || true)" = "$ino" ] ||
+        { test_fail "L6" "lock inode changed after remove"; return; }
+
+    mkdir -p "$root/var/lib/spm/staging/tx-blocked-reader"
+    local rc=0
+    "$SPM_BIN" list --root "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        test_fail "L6" "reader with pending staging unexpectedly succeeded"
+        return
+    fi
+    [ "$(stat -L -c '%d:%i' "$lockfile" 2>/dev/null || true)" = "$ino" ] ||
+        { test_fail "L6" "lock inode changed after failed reader"; return; }
+    "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L6" "recover failed"; return; }
+    [ "$(stat -L -c '%d:%i' "$lockfile" 2>/dev/null || true)" = "$ino" ] ||
+        { test_fail "L6" "lock inode changed after recover"; return; }
+    if [ -d "$root/var/lib/spm/spm.lock.d" ] ||
+       [ -n "$(find "$root/var/lib/spm" -maxdepth 1 -name 'spm.lock.*' 2>/dev/null)" ]; then
+        test_fail "L6" "unexpected lock side files remain"
+        return
+    fi
+    test_pass "L6: the persistent lock file keeps one stable inode across list/install/remove/recover"
+}
+
+# -----------------------------------------------------------------------------
+# L7: an externally replaced lock file aborts before the commit sentinel
+# -----------------------------------------------------------------------------
+test_lock_replaced_mid_transaction() {
+    local tdir="$TEST_TMP/lock_replaced"
+    local root="$tdir/root"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L7" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/p.spm.tar.xz" "lock-rep" "1.0.0" "false" \
+        "lock replace" "usr/bin/lock-rep:payload"
+
+    cat > "$tdir/replace-install.sh" <<'SH'
+#!/bin/sh
+if [ ! -f "$LOCK_REPLACE_DONE" ]; then
+    for p in "$@"; do
+        case "$p" in
+            */.providers.tmp.sorted)
+                mv -f "$LOCK_REPLACE_PATH" "$LOCK_REPLACE_OLD" || exit 90
+                ( umask 022; : >> "$LOCK_REPLACE_PATH" ) || exit 91
+                : > "$LOCK_REPLACE_DONE"
+                break
+                ;;
+        esac
+    done
+fi
+exec "$LOCK_REPLACE_REAL" "$@"
+SH
+    chmod +x "$tdir/replace-install.sh"
+    local old_ino
+    old_ino="$(stat -L -c '%d:%i' "$lockfile")"
+    local rc=0
+    SPM_FSYNC_HELPER="$tdir/replace-install.sh" \
+    LOCK_REPLACE_REAL="$SPM_FSYNC_BIN" \
+    LOCK_REPLACE_PATH="$lockfile" \
+    LOCK_REPLACE_OLD="$lockfile.replaced" \
+    LOCK_REPLACE_DONE="$tdir/replace.done" \
+        timeout 10 "$SPM_BIN" install "$tdir/p.spm.tar.xz" --root "$root" \
+        >"$tdir/out" 2>"$tdir/err" || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ ! -f "$tdir/replace.done" ]; then
+        test_fail "L7" "install was not aborted on lock replacement (rc=$rc done=$(ls "$tdir/replace.done" 2>/dev/null)) err=$(cat "$tdir/err")"
+        return
+    fi
+    if ! grep -q "SPM lock lost before install commit sentinel" "$tdir/err"; then
+        test_fail "L7" "missing lock-loss diagnostic: $(cat "$tdir/err")"
+        return
+    fi
+    if ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1 ||
+       ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
+        test_fail "L7" "lock replacement did not abort before the sentinel (journal should remain live)"
+        return
+    fi
+    local new_ino
+    new_ino="$(stat -L -c '%d:%i' "$lockfile" 2>/dev/null || true)"
+    if [ -z "$new_ino" ] || [ "$new_ino" = "$old_ino" ]; then
+        test_fail "L7" "lock file was not the externally replaced inode"
+        return
+    fi
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1; then
+        test_fail "L7" "recovery after lock-loss abort failed"
+        return
+    fi
+    if [ -e "$root/usr/bin/lock-rep" ] || [ -d "$root/var/lib/spm/installed/lock-rep" ] ||
+       ls -d "$root"/var/lib/spm/staging/tx-* >/dev/null 2>&1; then
+        test_fail "L7" "recovery did not remove the uncommitted install"
+        return
+    fi
+    if [ "$(stat -L -c '%d:%i' "$lockfile" 2>/dev/null || true)" != "$new_ino" ]; then
+        test_fail "L7" "recovery replaced the lock file inode"
+        return
+    fi
+
+    # Same detection for a removal transaction.
+    "$SPM_BIN" install "$tdir/p.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L7" "baseline reinstall failed"; return; }
+    cat > "$tdir/replace-remove.sh" <<'SH'
+#!/bin/sh
+if [ ! -f "$LOCK_REPLACE_DONE" ]; then
+    for p in "$@"; do
+        case "$p" in
+            */var/lib/spm/providers.tmp.*)
+                mv -f "$LOCK_REPLACE_PATH" "$LOCK_REPLACE_OLD" || exit 90
+                ( umask 022; : >> "$LOCK_REPLACE_PATH" ) || exit 91
+                : > "$LOCK_REPLACE_DONE"
+                break
+                ;;
+        esac
+    done
+fi
+exec "$LOCK_REPLACE_REAL" "$@"
+SH
+    chmod +x "$tdir/replace-remove.sh"
+    rm -f "$tdir/replace-remove.done"
+    rc=0
+    SPM_FSYNC_HELPER="$tdir/replace-remove.sh" \
+    LOCK_REPLACE_REAL="$SPM_FSYNC_BIN" \
+    LOCK_REPLACE_PATH="$lockfile" \
+    LOCK_REPLACE_OLD="$lockfile.replaced2" \
+    LOCK_REPLACE_DONE="$tdir/replace-remove.done" \
+        timeout 10 "$SPM_BIN" remove lock-rep --root "$root" \
+        >"$tdir/rm.out" 2>"$tdir/rm.err" || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] ||
+       [ ! -f "$tdir/replace-remove.done" ] ||
+       ! grep -q "SPM lock lost before removal commit sentinel" "$tdir/rm.err" ||
+       ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1 ||
+       ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1; then
+        test_fail "L7" "removal lock replacement was not detected before commit: rc=$rc err=$(cat "$tdir/rm.err")"
+        return
+    fi
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 ||
+       [ "$(cat "$root/usr/bin/lock-rep" 2>/dev/null)" != "payload" ] ||
+       [ "$(cat "$root/var/lib/spm/installed/lock-rep/version" 2>/dev/null)" != "1.0.0-1" ]; then
+        test_fail "L7" "recovery after removal lock loss did not restore the package"
+        return
+    fi
+    test_pass "L7: external lock-file replacement aborts install and remove before the sentinel"
+}
+
+# -----------------------------------------------------------------------------
+# L8: replacing spm/flock binaries while locked does not admit a second writer
+# -----------------------------------------------------------------------------
+test_lock_binary_replacement() {
+    local tdir="$TEST_TMP/lock_binary_replace"
+    local root="$tdir/root"
+    local bindir="$tdir/bin"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root" "$bindir"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L8" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/a.spm.tar.xz" "lock-self-a" "1.0.0" "false" \
+        "lock self a" "usr/bin/lock-self-a:a"
+    python_pkg_helper create_valid "$tdir/b.spm.tar.xz" "lock-self-b" "1.0.0" "false" \
+        "lock self b" "usr/bin/lock-self-b:b"
+
+    cp "$SPM_BIN" "$bindir/spm"
+    chmod +x "$bindir/spm"
+    local real_flock
+    real_flock="$(command -v flock)"
+    cat > "$bindir/flock" <<SH
+#!/bin/sh
+exec "$real_flock" "\$@"
+SH
+    chmod +x "$bindir/flock"
+
+    cat > "$tdir/slow-helper.sh" <<'SH'
+#!/bin/sh
+if [ ! -f "$LOCK_SLOW_FLAG" ]; then
+    : > "$LOCK_SLOW_FLAG"
+    printf 'ready\n' > "$LOCK_SLOW_READY"
+    read -r _ < "$LOCK_SLOW_RELEASE"
+fi
+exec "$LOCK_SLOW_REAL" "$@"
+SH
+    chmod +x "$tdir/slow-helper.sh"
+    mkfifo "$tdir/ready" "$tdir/release"
+
+    local rc1=0
+    PATH="$bindir:$PATH" \
+    LOCK_SLOW_FLAG="$tdir/slow.flag" \
+    LOCK_SLOW_READY="$tdir/ready" \
+    LOCK_SLOW_RELEASE="$tdir/release" \
+    LOCK_SLOW_REAL="$SPM_FSYNC_BIN" \
+    SPM_FSYNC_HELPER="$tdir/slow-helper.sh" \
+        timeout 10 "$bindir/spm" install "$tdir/a.spm.tar.xz" --root "$root" \
+        >"$tdir/first.out" 2>&1 &
+    local pid1=$!
+    if ! fifo_read_bounded "$tdir/ready"; then
+        kill -9 "$pid1" 2>/dev/null || true
+        wait "$pid1" 2>/dev/null || true
+        fifo_write_bounded "$tdir/release" go 1 || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L8" "timed out waiting for the first install to hold the lock"
+        return
+    fi
+
+    # Replace both the running spm script and the flock executable in PATH
+    # while the first transaction holds the lock.
+    cp "$bindir/spm" "$bindir/spm.new"
+    mv -f "$bindir/spm.new" "$bindir/spm"
+    chmod +x "$bindir/spm"
+    cat > "$bindir/flock.new" <<SH
+#!/bin/sh
+exec "$real_flock" "\$@"
+SH
+    chmod +x "$bindir/flock.new"
+    mv -f "$bindir/flock.new" "$bindir/flock"
+
+    local rc2=0
+    PATH="$bindir:$PATH" SPM_FSYNC_HELPER="$SPM_FSYNC_BIN" \
+        timeout 5 "$bindir/spm" install "$tdir/b.spm.tar.xz" --root "$root" \
+        >"$tdir/second.out" 2>&1 || rc2=$?
+    if [ "$rc2" -eq 0 ] || [ "$rc2" -eq 124 ]; then
+        test_fail "L8" "second writer was not blocked after binary replacement (rc=$rc2 out=$(cat "$tdir/second.out"))"
+        fifo_write_bounded "$tdir/release" go 1 || true
+        wait "$pid1" 2>/dev/null || true
+        rm -f "$tdir/ready" "$tdir/release"
+        return
+    fi
+    if ! grep -qF "$lockfile" "$tdir/second.out" ||
+       ! grep -qi "another spm process holds it" "$tdir/second.out"; then
+        test_fail "L8" "second writer diagnostic missing lock path/holder: $(cat "$tdir/second.out")"
+        fifo_write_bounded "$tdir/release" go 1 || true
+        wait "$pid1" 2>/dev/null || true
+        rm -f "$tdir/ready" "$tdir/release"
+        return
+    fi
+    if [ -e "$root/usr/bin/lock-self-b" ] ||
+       [ -d "$root/var/lib/spm/installed/lock-self-b" ]; then
+        test_fail "L8" "second writer mutated state while first held the lock"
+        fifo_write_bounded "$tdir/release" go 1 || true
+        wait "$pid1" 2>/dev/null || true
+        rm -f "$tdir/ready" "$tdir/release"
+        return
+    fi
+
+    fifo_write_bounded "$tdir/release" go || { kill -9 "$pid1" 2>/dev/null || true; wait "$pid1" 2>/dev/null || true; rm -f "$tdir/ready" "$tdir/release"; test_fail "L8" "timed out releasing the first install"; return; }
+    wait "$pid1" || rc1=$?
+    rm -f "$tdir/ready" "$tdir/release"
+    if [ "$rc1" -ne 0 ] ||
+       [ "$(cat "$root/usr/bin/lock-self-a" 2>/dev/null)" != "a" ] ||
+       [ "$(cat "$root/var/lib/spm/installed/lock-self-a/version" 2>/dev/null)" != "1.0.0-1" ]; then
+        test_fail "L8" "first transaction failed after binary replacement (rc=$rc1 out=$(cat "$tdir/first.out"))"
+        return
+    fi
+    test_pass "L8: replacing spm/flock binaries while locked does not admit a second writer"
+}
+
+# -----------------------------------------------------------------------------
+# L9: the lock fd is inherited by synchronous children (documented decision):
+# a lingering child does not pin the lock after normal release, while an
+# in-flight mutation child keeps the lock alive if the parent is SIGKILLed.
+# -----------------------------------------------------------------------------
+test_lock_fd_inheritance() {
+    local tdir="$TEST_TMP/lock_fd_inherit"
+    local root="$tdir/root"
+    local bindir="$tdir/bin"
+    mkdir -p "$root" "$bindir"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L9" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/p.spm.tar.xz" "lock-fd" "1.0.0" "false" \
+        "lock fd" "usr/bin/lock-fd:payload"
+
+    local real_awk
+    real_awk="$(command -v awk)"
+    cat > "$bindir/awk" <<'SH'
+#!/bin/sh
+if [ ! -f "$LOCK_INHERIT_FLAG" ]; then
+    : > "$LOCK_INHERIT_FLAG"
+    if [ -e /proc/self/fd/9 ]; then
+        printf 'fd9-inherited\n' > "$LOCK_INHERIT_LOG"
+    fi
+    /bin/sleep 5 </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" > "$LOCK_INHERIT_PID"
+fi
+exec "$REAL_AWK" "$@"
+SH
+    chmod +x "$bindir/awk"
+
+    { exec 9>&-; } 2>/dev/null || true
+    if ! PATH="$bindir:$PATH" \
+        LOCK_INHERIT_FLAG="$tdir/inherit.flag" \
+        LOCK_INHERIT_LOG="$tdir/inherit.log" \
+        LOCK_INHERIT_PID="$tdir/sleep.pid" \
+        REAL_AWK="$real_awk" \
+        timeout 10 "$SPM_BIN" install "$tdir/p.spm.tar.xz" --root "$root" \
+        >"$tdir/install.out" 2>&1; then
+        test_fail "L9" "install with instrumented awk failed: $(cat "$tdir/install.out")"
+        return
+    fi
+    if [ ! -f "$tdir/inherit.flag" ] || [ ! -f "$tdir/sleep.pid" ]; then
+        test_fail "L9" "instrumented awk was not invoked"
+        return
+    fi
+    if [ ! -f "$tdir/inherit.log" ] ||
+       ! grep -qx "fd9-inherited" "$tdir/inherit.log"; then
+        test_fail "L9" "transaction child did not inherit lock fd 9 as documented"
+        return
+    fi
+    local sleep_pid
+    sleep_pid="$(cat "$tdir/sleep.pid" 2>/dev/null || true)"
+    if [ -z "$sleep_pid" ] || ! kill -0 "$sleep_pid" 2>/dev/null; then
+        test_fail "L9" "lingering child exited before the release check"
+        return
+    fi
+    # Normal release explicitly unlocks the open file description, so a
+    # lingering child does not keep the lock after spm finishes.
+    local rc_after=0
+    timeout 5 "$SPM_BIN" list --root "$root" >/dev/null 2>&1 || rc_after=$?
+    kill "$sleep_pid" 2>/dev/null || true
+    if [ "$rc_after" -ne 0 ] || [ "$rc_after" -eq 124 ]; then
+        test_fail "L9" "lingering child pinned the lock after normal release (rc=$rc_after)"
+        return
+    fi
+
+    # Parent SIGKILL while an in-flight helper child holds the inherited fd:
+    # the lock must stay held until that child exits.
+    local root2="$tdir/root2"
+    mkdir -p "$root2"
+    "$SPM_BIN" init --root "$root2" >/dev/null 2>&1 \
+        || { test_fail "L9" "root2 init failed"; return; }
+    python_pkg_helper create_valid "$tdir/p2.spm.tar.xz" "lock-fd2" "1.0.0" "false" \
+        "lock fd 2" "usr/bin/lock-fd2:payload2"
+    cat > "$tdir/slow-helper.sh" <<'SH'
+#!/bin/sh
+if [ ! -f "$LOCK_SLOW_FLAG" ]; then
+    : > "$LOCK_SLOW_FLAG"
+    printf 'ready\n' > "$LOCK_SLOW_READY"
+    read -r _ < "$LOCK_SLOW_RELEASE"
+fi
+"$LOCK_SLOW_REAL" "$@"
+rc=$?
+: > "$LOCK_SLOW_DONE"
+exit $rc
+SH
+    chmod +x "$tdir/slow-helper.sh"
+    mkfifo "$tdir/ready" "$tdir/release"
+    SPM_FSYNC_HELPER="$tdir/slow-helper.sh" \
+    LOCK_SLOW_FLAG="$tdir/slow.flag" \
+    LOCK_SLOW_READY="$tdir/ready" \
+    LOCK_SLOW_RELEASE="$tdir/release" \
+    LOCK_SLOW_REAL="$SPM_FSYNC_BIN" \
+    LOCK_SLOW_DONE="$tdir/slow.done" \
+        "$SPM_BIN" install "$tdir/p2.spm.tar.xz" --root "$root2" \
+        >"$tdir/slow.out" 2>&1 &
+    local spm_pid=$!
+    if ! fifo_read_bounded "$tdir/ready"; then
+        kill -9 "$spm_pid" 2>/dev/null || true
+        wait "$spm_pid" 2>/dev/null || true
+        fifo_write_bounded "$tdir/release" go 1 || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L9" "timed out waiting for the in-flight helper child"
+        return
+    fi
+    kill -9 "$spm_pid" 2>/dev/null || true
+    wait "$spm_pid" 2>/dev/null || true
+
+    local rc_held=0
+    timeout 5 "$SPM_BIN" list --root "$root2" >"$tdir/held.out" 2>"$tdir/held.err" || rc_held=$?
+    if [ "$rc_held" -eq 0 ] || [ "$rc_held" -eq 124 ] ||
+       ! grep -qF "$root2/var/lib/spm/spm.lock" "$tdir/held.err" ||
+       ! grep -qi "another spm process holds it" "$tdir/held.err"; then
+        fifo_write_bounded "$tdir/release" go 1 || true
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L9" "in-flight child stopped protecting the lock after parent SIGKILL (rc=$rc_held err=$(cat "$tdir/held.err"))"
+        return
+    fi
+
+    if ! fifo_write_bounded "$tdir/release" go; then
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L9" "timed out releasing the in-flight helper child"
+        return
+    fi
+    if ! timeout 5 sh -c 'while [ ! -e "$1" ]; do sleep 0.02; done' sh "$tdir/slow.done"; then
+        rm -f "$tdir/ready" "$tdir/release"
+        test_fail "L9" "in-flight helper child did not finish after release"
+        return
+    fi
+    rm -f "$tdir/ready" "$tdir/release"
+    local rc_done=0
+    timeout 5 "$SPM_BIN" list --root "$root2" >/dev/null 2>&1 || rc_done=$?
+    if [ "$rc_done" -ne 0 ] || [ "$rc_done" -eq 124 ]; then
+        test_fail "L9" "lock was not released after the in-flight child exited (rc=$rc_done)"
+        return
+    fi
+    test_pass "L9: lock fd inheritance keeps in-flight children protected after parent SIGKILL while normal release unlocks"
+}
+
+# -----------------------------------------------------------------------------
+# L10: readers refuse an unrecovered journal, never read half state and never
+# run recovery themselves
+# -----------------------------------------------------------------------------
+test_lock_reader_pending_journal() {
+    local tdir="$TEST_TMP/lock_reader_pending"
+    local root="$tdir/root"
+    mkdir -p "$root"
+    : > "$root/.spm-test-root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L10" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/v1.spm.tar.xz" "lock-pending" "1.0.0" "false" \
+        "pending v1" "usr/bin/lock-pending:v1"
+    python_pkg_helper create_valid "$tdir/v2.spm.tar.xz" "lock-pending" "2.0.0" "false" \
+        "pending v2" "usr/bin/lock-pending:v2"
+    "$SPM_BIN" install "$tdir/v1.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L10" "baseline install failed"; return; }
+
+    SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
+        timeout 5 "$SPM_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" \
+        >/dev/null 2>&1 || true
+    if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1 ||
+       [ "$(cat "$root/usr/bin/lock-pending" 2>/dev/null)" != "v2" ]; then
+        test_fail "L10" "could not produce a half-applied post-files crash"
+        return
+    fi
+
+    local cmd rc=0
+    for cmd in "list" "info lock-pending" "query /usr/bin/lock-pending"; do
+        rc=0
+        # shellcheck disable=SC2086
+        timeout 5 "$SPM_BIN" $cmd --root "$root" \
+            >"$tdir/out" 2>"$tdir/err" || rc=$?
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] ||
+           [ -s "$tdir/out" ] ||
+           ! grep -q "unfinished spm transaction" "$tdir/err" ||
+           ! grep -q "spm recover" "$tdir/err"; then
+            test_fail "L10" "reader '$cmd' did not refuse pending journal: rc=$rc out=$(cat "$tdir/out") err=$(cat "$tdir/err")"
+            return
+        fi
+        if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1 ||
+           [ "$(cat "$root/usr/bin/lock-pending" 2>/dev/null)" != "v2" ]; then
+            test_fail "L10" "reader '$cmd' ran recovery or mutated state"
+            return
+        fi
+    done
+
+    if ! "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 ||
+       [ "$(cat "$root/usr/bin/lock-pending" 2>/dev/null)" != "v1" ] ||
+       [ "$(cat "$root/var/lib/spm/installed/lock-pending/version" 2>/dev/null)" != "1.0.0-1" ]; then
+        test_fail "L10" "recover did not restore v1"
+        return
+    fi
+    if ! "$SPM_BIN" list --root "$root" >/dev/null 2>&1 ||
+       ! "$SPM_BIN" info lock-pending --root "$root" >/dev/null 2>&1 ||
+       ! "$SPM_BIN" query /usr/bin/lock-pending --root "$root" >/dev/null 2>&1; then
+        test_fail "L10" "readers still fail after recovery"
+        return
+    fi
+    test_pass "L10: readers refuse an unrecovered journal, do not read half state and never recover"
+}
+
+# -----------------------------------------------------------------------------
+# L11: reentrant exclusive lock in the same process; no shared->exclusive upgrade
+# -----------------------------------------------------------------------------
+test_lock_reentrant_same_process() {
+    local tdir="$TEST_TMP/lock_reentrant"
+    local root="$tdir/root"
+    local lib="$tdir/spm-lib.sh"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L11" "init failed"; return; }
+    sed '/^# Main dispatcher$/,$d' "$SPM_BIN" > "$lib"
+
+    local rc=0
+    timeout 10 sh -c '
+        root="$1"; lib="$2"
+        set -- list --root "$root"
+        . "$lib"
+        acquire_lock
+        acquire_lock
+        acquire_shared_lock
+        [ "$LOCK_MODE" = exclusive ] || exit 4
+        release_lock
+        release_lock
+        [ "$LOCK_HELD" = false ] || exit 5
+    ' sh "$root" "$lib" >/dev/null 2>"$tdir/reentrant.err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        test_fail "L11" "reentrant acquire/release failed or deadlocked (rc=$rc err=$(cat "$tdir/reentrant.err"))"
+        return
+    fi
+
+    rc=0
+    timeout 10 sh -c '
+        root="$1"; lib="$2"
+        set -- list --root "$root"
+        . "$lib"
+        acquire_shared_lock
+        acquire_lock
+        exit 9
+    ' sh "$root" "$lib" >/dev/null 2>"$tdir/upgrade.err" || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 9 ] || [ "$rc" -eq 124 ] ||
+       ! grep -q "Cannot upgrade a shared lock to an exclusive lock" "$tdir/upgrade.err"; then
+        test_fail "L11" "shared->exclusive upgrade was not refused (rc=$rc err=$(cat "$tdir/upgrade.err"))"
+        return
+    fi
+    if ! "$SPM_BIN" list --root "$root" >/dev/null 2>&1; then
+        test_fail "L11" "lock was not released after reentrant/upgrade tests"
+        return
+    fi
+    test_pass "L11: exclusive lock is reentrant in-process and shared->exclusive upgrade is refused"
+}
+
+# -----------------------------------------------------------------------------
+# L12: base/live BusyBox audit: flock applet is enabled and linked
+# -----------------------------------------------------------------------------
+test_lock_busybox_flock_audit() {
+    if ! grep -q '^CONFIG_FLOCK=y$' "$REPO_ROOT/packages/busybox/config-1.36.1"; then
+        test_fail "L12" "BusyBox config does not enable CONFIG_FLOCK"
+        return
+    fi
+    if ! grep -q 'set_bb_config "$src/.config" CONFIG_FLOCK y' "$REPO_ROOT/scripts/build-rootfs.sh"; then
+        test_fail "L12" "build-rootfs does not force CONFIG_FLOCK=y"
+        return
+    fi
+    if ! grep -q 'find flock grep' "$REPO_ROOT/scripts/build-rootfs.sh"; then
+        test_fail "L12" "build-rootfs standard applet list does not link flock"
+        return
+    fi
+    if ! grep -q 'mktemp flock' "$REPO_ROOT/packages/busybox/build.sh"; then
+        test_fail "L12" "busybox package applet list does not include flock"
+        return
+    fi
+    if ! grep -q 'lacks the flock applet required by spm' "$REPO_ROOT/scripts/make-image.sh"; then
+        test_fail "L12" "make-image does not reject a selected BusyBox without the flock applet"
+        return
+    fi
+    if ! grep -qF 'Installed root BusyBox lacks the flock applet required by spm' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'Installed root BusyBox lacks the flock applet required by spm' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer do not validate the installed root BusyBox flock applet"
+        return
+    fi
+    if ! grep -qF 'Installed root is missing executable /bin/sh' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'Installed root is missing executable /bin/sh' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer do not distinguish a missing guest /bin/sh"
+        return
+    fi
+    if ! grep -qF 'guest_chroot() {' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'guest_chroot() {' "$REPO_ROOT/scripts/sane-install.sh" ||
+       ! grep -qF 'verify_installed_root_flock() {' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'verify_installed_root_flock() {' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer lack guest-namespace flock verification functions"
+        return
+    fi
+    if ! grep -qF 'verify_installed_root_flock "$MNT_DIR/root" "refusing to complete the image"' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'verify_installed_root_flock "$TARGET_ROOT" "refusing to complete installation"' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer do not call verify_installed_root_flock with fail-closed refusal"
+        return
+    fi
+    if ! grep -qF 'busybox chroot --help' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'busybox chroot --help' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer lack the BusyBox chroot fallback for installed systems"
+        return
+    fi
+    local l12_script
+    for l12_script in "$REPO_ROOT/scripts/make-image.sh" "$REPO_ROOT/scripts/sane-install.sh"; do
+        if ! grep -qF 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' "$l12_script" ||
+           ! grep -qF 'mktemp -d "$root/tmp/spm-flock-preflight.XXXXXX"' "$l12_script" ||
+           ! grep -qF '/bin/flock -n -x 9 9>"$1"' "$l12_script" ||
+           ! grep -qF 'flock -n -x 8 8>"$1"' "$l12_script"; then
+            test_fail "L12" "$(basename "$l12_script") does not probe /bin/flock and the boot PATH flock on a host-created private probe file"
+            return
+        fi
+        if grep -qE -- '--list.*grep[[:space:]]+-q' "$l12_script"; then
+            test_fail "L12" "$(basename "$l12_script") pipes busybox --list into grep -q (unsafe under pipefail)"
+            return
+        fi
+        if grep -qF 'tmp/.spm-flock-preflight' "$l12_script" ||
+           grep -qF 'is not a busybox applet link' "$l12_script" ||
+           grep -qF 'GUEST_FLOCK_PROBE' "$l12_script"; then
+            test_fail "L12" "$(basename "$l12_script") still uses the predictable probe path, matches flock link text or needs guest mktemp"
+            return
+        fi
+    done
+    test_pass "L12: base/live BusyBox audit enables and links the flock applet"
+}
+
+# -----------------------------------------------------------------------------
+# L13: shared readers open spm.lock read-only (0444 lock file still readable)
+# -----------------------------------------------------------------------------
+test_lock_shared_readonly_lockfile() {
+    local tdir="$TEST_TMP/lock_shared_readonly"
+    local root="$tdir/root"
+    local lockfile="$root/var/lib/spm/spm.lock"
+    mkdir -p "$root"
+    "$SPM_BIN" init --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L13" "init failed"; return; }
+    python_pkg_helper create_valid "$tdir/p.spm.tar.xz" "lock-ro" "1.0.0" "false" \
+        "lock readonly" "usr/bin/lock-ro:ro-content"
+    "$SPM_BIN" install "$tdir/p.spm.tar.xz" --root "$root" >/dev/null 2>&1 \
+        || { test_fail "L13" "baseline install failed"; return; }
+
+    chmod 0444 "$lockfile"
+    local rc_l=0 rc_i=0 rc_q=0
+    timeout 5 "$SPM_BIN" list --root "$root" >"$tdir/list.out" 2>"$tdir/list.err" || rc_l=$?
+    timeout 5 "$SPM_BIN" info lock-ro --root "$root" >"$tdir/info.out" 2>"$tdir/info.err" || rc_i=$?
+    timeout 5 "$SPM_BIN" query /usr/bin/lock-ro --root "$root" >"$tdir/query.out" 2>"$tdir/query.err" || rc_q=$?
+    if [ "$(id -u)" -ne 0 ]; then
+        local rc_w=0
+        timeout 5 "$SPM_BIN" init --root "$root" >"$tdir/w.out" 2>"$tdir/w.err" || rc_w=$?
+        if [ "$rc_w" -eq 0 ] || [ "$rc_w" -eq 124 ]; then
+            chmod 0644 "$lockfile"
+            test_fail "L13" "exclusive writer unexpectedly succeeded on a read-only lock file (rc=$rc_w)"
+            return
+        fi
+    fi
+    chmod 0644 "$lockfile"
+    if [ "$rc_l" -ne 0 ] || [ "$rc_i" -ne 0 ] || [ "$rc_q" -ne 0 ] ||
+       [ "$rc_l" -eq 124 ] || [ "$rc_i" -eq 124 ] || [ "$rc_q" -eq 124 ]; then
+        test_fail "L13" "shared readers failed on a 0444 lock file (l=$rc_l i=$rc_i q=$rc_q err=$(cat "$tdir/list.err" "$tdir/info.err" "$tdir/query.err"))"
+        return
+    fi
+    if ! grep -q "lock-ro" "$tdir/list.out" ||
+       ! grep -q "Name: lock-ro" "$tdir/info.out" ||
+       ! grep -q "provided by lock-ro" "$tdir/query.out"; then
+        test_fail "L13" "shared reader output missing on a 0444 lock file"
+        return
+    fi
+    test_pass "L13: shared readers open spm.lock read-only and work with a 0444 lock file"
+}
+
+# -----------------------------------------------------------------------------
+# L14: execute the actual guest flock preflight from make-image.sh and
+# sane-install.sh against chroot fixtures (working, broken /bin/flock, broken
+# PATH flock, missing BusyBox applet, guest without mktemp).
+# -----------------------------------------------------------------------------
+test_guest_flock_preflight_fixtures() {
+    local tdir="$TEST_TMP/guest_flock_fixtures"
+    local run_as=""
+    mkdir -p "$tdir"
+    if [ "$(id -u)" -ne 0 ]; then
+        if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            run_as="sudo"
+        elif command -v unshare >/dev/null 2>&1 && unshare -Ur true 2>/dev/null; then
+            run_as="unshare -Ur"
+        else
+            test_fail "L14" "root, sudo or unprivileged user namespaces are required for chroot fixtures"
+            return
+        fi
+    fi
+
+    cat > "$tdir/fake-busybox.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--list") == 0) {
+        fputs("flock\nsh\n", stdout);
+        return 0;
+    }
+    return 1;
+}
+C
+    ${CC:-cc} -static -O2 -o "$tdir/fake-busybox" "$tdir/fake-busybox.c" || {
+        test_fail "L14" "could not compile static fake busybox for chroot fixtures"
+        return
+    }
+
+    l14_make_fixture() {
+        local froot="$1"
+        local lib=""
+        rm -rf "$froot"
+        mkdir -p "$froot/bin" "$froot/usr/bin" "$froot/tmp"
+        cp -L /bin/sh "$froot/bin/sh"
+        for lib in $(ldd /bin/sh 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i }'); do
+            mkdir -p "$froot$(dirname "$lib")"
+            cp -L "$lib" "$froot$lib"
+        done
+        cp "$tdir/fake-busybox" "$froot/bin/busybox"
+        chmod 755 "$froot/bin/busybox"
+        printf '#!/bin/sh\nexit 0\n' > "$froot/bin/flock"
+        chmod 755 "$froot/bin/flock"
+        chmod 1777 "$froot/tmp"
+    }
+
+    l14_run_preflight() {
+        local script="$1"
+        local froot="$2"
+        local out="$3"
+        local name=""
+        local lib=""
+        local driver=""
+        local driver_shell="sh"
+        local driver_set="set -eu"
+        local rc=0
+        name="$(basename "$script")"
+        lib="$tdir/lib-$name.sh"
+        driver="$tdir/driver-$name.sh"
+        if [ "$name" = "make-image.sh" ]; then
+            driver_shell="bash"
+            driver_set="set -euo pipefail"
+        fi
+        sed -n '/^guest_chroot() {/,/^}/p; /^verify_installed_root_flock() {/,/^}/p' \
+            "$script" > "$lib"
+        if ! grep -qF 'guest_chroot() {' "$lib" ||
+           ! grep -qF 'verify_installed_root_flock() {' "$lib"; then
+            printf 'extract-failed\n' > "$out"
+            return 99
+        fi
+        cat > "$driver" <<EOF
+#!/bin/sh
+$driver_set
+PATH="/usr/sbin:/sbin:\$PATH"
+SUDO=""
+die() { printf 'ERROR: %s\\n' "\$*" >&2; exit 1; }
+FLOCK_PROBE_DIR=""
+. "$lib"
+verify_installed_root_flock "$froot" "refusing to complete test provisioning"
+printf 'PREFLIGHT-OK\\n'
+EOF
+        chmod 755 "$driver"
+        $run_as "$driver_shell" "$driver" >"$out" 2>&1 || rc=$?
+        return "$rc"
+    }
+
+    local script root out rc
+    for script in "$REPO_ROOT/scripts/make-image.sh" "$REPO_ROOT/scripts/sane-install.sh"; do
+        root="$tdir/good-$(basename "$script")"
+        out="$tdir/good.out"
+        l14_make_fixture "$root"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -ne 0 ] || ! grep -qF 'PREFLIGHT-OK' "$out"; then
+            test_fail "L14" "$(basename "$script") good fixture failed (rc=$rc out=$(cat "$out"))"
+            return
+        fi
+        if [ -n "$(find "$root/tmp" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+            test_fail "L14" "$(basename "$script") left probe files in guest /tmp"
+            return
+        fi
+
+        root="$tdir/broken-bin-flock-$(basename "$script")"
+        out="$tdir/broken-bin-flock.out"
+        l14_make_fixture "$root"
+        printf '#!/bin/sh\nexit 1\n' > "$root/bin/flock"
+        printf '#!/bin/sh\nexit 0\n' > "$root/usr/bin/flock"
+        chmod 755 "$root/usr/bin/flock"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -eq 0 ] || grep -qF 'PREFLIGHT-OK' "$out"; then
+            test_fail "L14" "$(basename "$script") accepted a broken /bin/flock even when PATH flock works"
+            return
+        fi
+
+        root="$tdir/broken-path-flock-$(basename "$script")"
+        out="$tdir/broken-path-flock.out"
+        l14_make_fixture "$root"
+        printf '#!/bin/sh\nexit 1\n' > "$root/usr/bin/flock"
+        chmod 755 "$root/usr/bin/flock"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -eq 0 ] || grep -qF 'PREFLIGHT-OK' "$out"; then
+            test_fail "L14" "$(basename "$script") accepted a broken PATH-resolved flock"
+            return
+        fi
+
+        root="$tdir/missing-sh-$(basename "$script")"
+        out="$tdir/missing-sh.out"
+        l14_make_fixture "$root"
+        rm -f "$root/bin/sh"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -eq 0 ] ||
+           ! grep -qF 'Installed root is missing executable /bin/sh' "$out"; then
+            test_fail "L14" "$(basename "$script") did not report a missing guest /bin/sh distinctly (rc=$rc out=$(cat "$out"))"
+            return
+        fi
+
+        root="$tdir/no-applet-$(basename "$script")"
+        out="$tdir/no-applet.out"
+        l14_make_fixture "$root"
+        cat > "$root/bin/busybox" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--list" ]; then
+    printf 'sh\n'
+fi
+exit 0
+SH
+        chmod 755 "$root/bin/busybox"
+        rc=0
+        l14_run_preflight "$script" "$root" "$out" || rc=$?
+        if [ "$rc" -eq 0 ] ||
+           ! grep -qF 'Installed root BusyBox lacks the flock applet required by spm' "$out"; then
+            test_fail "L14" "$(basename "$script") did not reject BusyBox without flock (rc=$rc out=$(cat "$out"))"
+            return
+        fi
+    done
+    test_pass "L14: guest flock preflight fixtures cover working (no guest mktemp), broken /bin/flock, broken PATH flock, missing /bin/sh and missing applet"
+}
+
+# -----------------------------------------------------------------------------
 # Main Runner
 # -----------------------------------------------------------------------------
 main() {
@@ -6964,7 +8167,7 @@ main() {
     test_recover_partial_failure
     test_recover_idempotent
     test_recover_pending_journal
-    test_mkdir_lock_fallback
+    test_flock_fail_closed
     test_remove_journaled_recovery
     test_remove_crash_matrix
     test_base_package_file_claim
@@ -7038,6 +8241,20 @@ main() {
     test_fsync_pinned_helper
     test_forced_self_removal_final_barrier
     test_fsync_failed_recovery_blocks_command
+    test_lock_writer_writer_fail_fast
+    test_lock_reader_writer_semantics
+    test_lock_sigkill_recovery
+    test_lock_fresh_root_concurrent_init
+    test_lock_root_aliases
+    test_lock_inode_stable
+    test_lock_replaced_mid_transaction
+    test_lock_binary_replacement
+    test_lock_fd_inheritance
+    test_lock_reader_pending_journal
+    test_lock_reentrant_same_process
+    test_lock_busybox_flock_audit
+    test_lock_shared_readonly_lockfile
+    test_guest_flock_preflight_fixtures
 
     printf '\n==================================================\n'
     printf 'SPM Test Suite Summary: %d passed, %d failed\n' "$PASSED_COUNT" "$FAILED_COUNT"

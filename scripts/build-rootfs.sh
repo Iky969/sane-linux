@@ -183,14 +183,21 @@ build_busybox_source() {
 	[ -f "$src/.config" ] || { bb_fail "make defconfig did not produce a .config"; return 1; }
 	set_bb_config "$src/.config" CONFIG_STATIC y
 	set_bb_config "$src/.config" CONFIG_TC n
+	# spm serializes all DB access with flock(2) (via the flock applet); the
+	# base/live rootfs must never fall back to an unlocked or mkdir lock.
+	set_bb_config "$src/.config" CONFIG_FLOCK y
 	( cd "$src" && make oldconfig >/dev/null 2>&1 </dev/null ) || true
 	grep -q '^CONFIG_STATIC=y' "$src/.config" \
 		|| { bb_fail "CONFIG_STATIC could not be enabled in the busybox .config"; return 1; }
+	grep -q '^CONFIG_FLOCK=y' "$src/.config" \
+		|| { bb_fail "CONFIG_FLOCK could not be enabled in the busybox .config"; return 1; }
 
 	info "compiling busybox $BB_VERSION statically with $JOBS jobs (1-3 minutes)..."
 	( cd "$src" && make -j"$JOBS" LDFLAGS="-static" ) \
 		|| { bb_fail "busybox compilation failed (see the make output above)"; return 1; }
 	[ -x "$src/busybox" ] || { bb_fail "busybox binary was not produced"; return 1; }
+	"$src/busybox" --list 2>/dev/null | grep -qx flock \
+		|| { bb_fail "compiled busybox is missing the flock applet required by spm"; return 1; }
 
 	if ! is_static "$src/busybox"; then
 		info "WARNING: the compiled busybox is not static"
@@ -209,6 +216,12 @@ use_prebuilt_busybox() {
 	[ -x "$BUSYBOX_PREBUILT" ] || die "fallback busybox '$BUSYBOX_PREBUILT' not found"
 	is_static "$BUSYBOX_PREBUILT" \
 		|| die "fallback busybox '$BUSYBOX_PREBUILT' is not static (install the busybox-static package)"
+	# spm requires the flock applet for every locking command. The source build
+	# forces and verifies CONFIG_FLOCK; the prebuilt path must prove it too
+	# instead of silently leaving /bin/flock out of the rootfs.
+	if ! "$BUSYBOX_PREBUILT" --list 2>/dev/null | grep -qx flock; then
+		die "prebuilt BusyBox '$BUSYBOX_PREBUILT' lacks the flock applet required by spm"
+	fi
 	# A previous run's `make install` tree is not part of the fallback busybox.
 	# Without this, install_busybox() would silently install the stale source build
 	# in $BUILD_DIR even though this run uses BUSYBOX_PREBUILT.
@@ -244,10 +257,12 @@ install_busybox() {
 	fi
 	[ -x "$ROOTFS/bin/busybox" ] || die "/bin/busybox is not installed in the rootfs"
 	APPLET_LIST=$("$ROOTFS/bin/busybox" --list 2>/dev/null || true)
+	printf '%s\n' "$APPLET_LIST" | grep -qx flock \
+		|| die "BusyBox '$BUSYBOX_BIN' lacks the flock applet required by spm"
 
 	# Standard symlinks that must exist; skip applets that were not compiled.
 	for a in sh ash awk cat chmod chown cp cttyhack cut date dd df dirname dmesg \
-	         du echo env expr false find grep gzip head hostname id kill \
+	         du echo env expr false find flock grep gzip head hostname id kill \
 	         ln login ls mkdir mknod mktemp more mount mountpoint mv od passwd printf ps pwd readlink \
 	         realpath rm rmdir sed seq sha256sum sleep sort stat stty sync tail tar tee \
 	         touch tr true umount uname uniq wc wget whoami xargs; do
@@ -490,18 +505,22 @@ install_networking() {
 	[ -n "$kver" ] || kver="6.6.134-0-virt"
 
 	local mod_src=""
-	if [ -d "$CACHE_DIR/storage-modules/modules/$kver" ]; then
-		mod_src="$CACHE_DIR/storage-modules/modules/$kver"
-	elif [ -d "$CACHE_DIR/storage-modules" ]; then
-		mod_src="$CACHE_DIR/storage-modules"
-	elif [ -d "$REPO_ROOT/packages/kernel/x/lib/modules" ]; then
-		mod_src="$REPO_ROOT/packages/kernel/x/lib/modules"
-	fi
-
-	if [ -n "$mod_src" ]; then
+	local mod_copied=0
+	# Merge every available module source: the modloop cache only holds
+	# storage drivers, while the kernel package tree also provides network
+	# modules (e1000, virtio_net, af_packet) needed by the network service.
+	for mod_src in \
+		"$CACHE_DIR/storage-modules/modules/$kver" \
+		"$CACHE_DIR/storage-modules" \
+		"$REPO_ROOT/packages/kernel/x/lib/modules"; do
+		[ -d "$mod_src" ] || continue
 		mkdir -p "$ROOTFS/lib/modules/$kver"
 		find "$mod_src" -name "*.ko" -exec cp -u {} "$ROOTFS/lib/modules/$kver/" \; 2>/dev/null || true
 		find "$mod_src" -name "*.ko" -exec cp -u {} "$ROOTFS/lib/modules/" \; 2>/dev/null || true
+		mod_copied=1
+	done
+
+	if [ "$mod_copied" -eq 1 ]; then
 		if command -v depmod >/dev/null 2>&1; then
 			depmod -b "$ROOTFS" "$kver" 2>/dev/null || true
 		elif [ -x "$ROOTFS/bin/busybox" ]; then
