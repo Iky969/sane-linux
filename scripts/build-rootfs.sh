@@ -505,18 +505,22 @@ install_networking() {
 	[ -n "$kver" ] || kver="6.6.134-0-virt"
 
 	local mod_src=""
-	if [ -d "$CACHE_DIR/storage-modules/modules/$kver" ]; then
-		mod_src="$CACHE_DIR/storage-modules/modules/$kver"
-	elif [ -d "$CACHE_DIR/storage-modules" ]; then
-		mod_src="$CACHE_DIR/storage-modules"
-	elif [ -d "$REPO_ROOT/packages/kernel/x/lib/modules" ]; then
-		mod_src="$REPO_ROOT/packages/kernel/x/lib/modules"
-	fi
-
-	if [ -n "$mod_src" ]; then
+	local mod_copied=0
+	# Merge every available module source: the modloop cache only holds
+	# storage drivers, while the kernel package tree also provides network
+	# modules (e1000, virtio_net, af_packet) needed by the network service.
+	for mod_src in \
+		"$CACHE_DIR/storage-modules/modules/$kver" \
+		"$CACHE_DIR/storage-modules" \
+		"$REPO_ROOT/packages/kernel/x/lib/modules"; do
+		[ -d "$mod_src" ] || continue
 		mkdir -p "$ROOTFS/lib/modules/$kver"
 		find "$mod_src" -name "*.ko" -exec cp -u {} "$ROOTFS/lib/modules/$kver/" \; 2>/dev/null || true
 		find "$mod_src" -name "*.ko" -exec cp -u {} "$ROOTFS/lib/modules/" \; 2>/dev/null || true
+		mod_copied=1
+	done
+
+	if [ "$mod_copied" -eq 1 ]; then
 		if command -v depmod >/dev/null 2>&1; then
 			depmod -b "$ROOTFS" "$kver" 2>/dev/null || true
 		elif [ -x "$ROOTFS/bin/busybox" ]; then
