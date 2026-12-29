@@ -197,10 +197,12 @@ no package/DB output. This prevents readers from observing a half-switched DB.
   requires the `flock` applet for prebuilt BusyBox inputs too, and links
   `bin/flock`. `scripts/make-image.sh` also refuses to assemble an image from a
   selected BusyBox that lacks `flock`, and both `scripts/make-image.sh` and
-  `scripts/sane-install.sh` verify the installed persistent root's own
-  `/bin/busybox` provides a usable `flock` applet and `/bin/flock` link before
-  completing provisioning. `packages/busybox/build.sh` includes `flock` in its
-  applet list. If the applet is nevertheless missing at runtime, `spm` fails
+  `scripts/sane-install.sh` verify inside the installed root's chroot that its
+  own `/bin/busybox` provides the `flock` applet and that both `/bin/flock`
+  and the boot service PATH's effective `flock` can lock a privately created
+  probe file before completing provisioning.
+  `packages/busybox/build.sh` includes `flock` in its applet list. If the
+  applet is nevertheless missing at runtime, `spm` fails
   closed with a clear error.
 - Never manually delete or replace `spm.lock` while `spm` may be running. The
   lock is tied to the inode, not the pathname: removing/recreating the file

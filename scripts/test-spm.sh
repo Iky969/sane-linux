@@ -7886,11 +7886,36 @@ test_lock_busybox_flock_audit() {
         test_fail "L12" "make-image does not reject a selected BusyBox without the flock applet"
         return
     fi
-    if ! grep -q 'Installed root BusyBox lacks the flock applet required by spm' "$REPO_ROOT/scripts/make-image.sh" ||
-       ! grep -q 'Installed root BusyBox lacks the flock applet required by spm' "$REPO_ROOT/scripts/sane-install.sh"; then
+    if ! grep -qF 'Installed root BusyBox lacks the flock applet required by spm' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'Installed root BusyBox lacks the flock applet required by spm' "$REPO_ROOT/scripts/sane-install.sh"; then
         test_fail "L12" "image/installer do not validate the installed root BusyBox flock applet"
         return
     fi
+    if ! grep -qF 'chroot "$MNT_DIR/root" /bin/busybox --list' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'chroot "$TARGET_ROOT" /bin/busybox --list' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer do not probe the installed BusyBox inside chroot"
+        return
+    fi
+    if ! grep -qF '$SUDO chroot "$MNT_DIR/root" /bin/sh' "$REPO_ROOT/scripts/make-image.sh" ||
+       ! grep -qF 'chroot "$TARGET_ROOT" /bin/sh' "$REPO_ROOT/scripts/sane-install.sh"; then
+        test_fail "L12" "image/installer do not open the flock probe descriptor inside the chroot shell"
+        return
+    fi
+    local l12_script
+    for l12_script in "$REPO_ROOT/scripts/make-image.sh" "$REPO_ROOT/scripts/sane-install.sh"; do
+        if ! grep -qF 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' "$l12_script" ||
+           ! grep -qF 'probe_dir=$(mktemp -d /tmp/spm-flock-preflight.XXXXXX)' "$l12_script" ||
+           ! grep -qF '/bin/flock -n -x 9 9>"$probe"' "$l12_script" ||
+           ! grep -qF 'flock -n -x 8 8>"$probe"' "$l12_script"; then
+            test_fail "L12" "$(basename "$l12_script") does not probe /bin/flock and the boot PATH flock on a private probe file"
+            return
+        fi
+        if grep -qF 'tmp/.spm-flock-preflight' "$l12_script" ||
+           grep -qF 'is not a busybox applet link' "$l12_script"; then
+            test_fail "L12" "$(basename "$l12_script") still uses the predictable probe path or matches flock link text"
+            return
+        fi
+    done
     test_pass "L12: base/live BusyBox audit enables and links the flock applet"
 }
 

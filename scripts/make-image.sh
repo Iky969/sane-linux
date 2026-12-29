@@ -547,28 +547,30 @@ $SUDO mkdir -p "$MNT_DIR/root"/{boot,proc,sys,dev,run,tmp,root,home,etc}
 $SUDO chmod 1777 "$MNT_DIR/root/tmp"
 
 # The persistent root gets its BusyBox from the installed package set, which
-# can differ from the initramfs BusyBox checked above. Prove the installed
-# guest runtime provides a usable flock applet and /bin/flock link before
-# completing the image; otherwise every guest spm command would fail closed.
-if [ ! -x "$MNT_DIR/root/bin/busybox" ]; then
+# can differ from the initramfs BusyBox checked above. Prove inside chroot that
+# the installed guest runtime provides the flock applet, a working /bin/flock,
+# and a working effective flock on the boot service PATH before completing the
+# image; otherwise every guest spm command would fail closed. Running probes in
+# the guest namespace prevents guest-absolute symlinks from resolving against
+# the build host, and the probe file lives in a private mktemp directory rather
+# than at a predictable path in the world-writable guest /tmp.
+if ! $SUDO chroot "$MNT_DIR/root" /bin/busybox --list >/dev/null 2>&1; then
     die "Installed root is missing executable /bin/busybox"
 fi
-if ! $SUDO "$MNT_DIR/root/bin/busybox" --list 2>/dev/null | grep -qx flock; then
+if ! $SUDO chroot "$MNT_DIR/root" /bin/busybox --list 2>/dev/null | grep -qx flock; then
     die "Installed root BusyBox lacks the flock applet required by spm"
 fi
-if ! $SUDO "$MNT_DIR/root/bin/busybox" flock -n -x 9 \
-        9>"$MNT_DIR/root/tmp/.spm-flock-preflight" >/dev/null 2>&1; then
-    $SUDO rm -f "$MNT_DIR/root/tmp/.spm-flock-preflight"
-    die "Installed root BusyBox flock is not usable; refusing to complete the image"
-fi
-$SUDO rm -f "$MNT_DIR/root/tmp/.spm-flock-preflight"
-if [ -L "$MNT_DIR/root/bin/flock" ]; then
-    case "$(readlink "$MNT_DIR/root/bin/flock")" in
-        *busybox) ;;
-        *) die "Installed root /bin/flock is not a busybox applet link" ;;
-    esac
-elif [ ! -x "$MNT_DIR/root/bin/flock" ]; then
-    die "Installed root is missing executable /bin/flock required by spm"
+if ! $SUDO chroot "$MNT_DIR/root" /bin/sh >/dev/null 2>&1 <<'GUEST_FLOCK_PROBE'
+set -e
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+probe_dir=$(mktemp -d /tmp/spm-flock-preflight.XXXXXX)
+trap 'rm -rf "$probe_dir"' EXIT
+probe=$(mktemp "$probe_dir/probe.XXXXXX")
+/bin/flock -n -x 9 9>"$probe"
+flock -n -x 8 8>"$probe"
+GUEST_FLOCK_PROBE
+then
+    die "Installed root flock is not usable; refusing to complete the image"
 fi
 
 # Configure /etc/fstab

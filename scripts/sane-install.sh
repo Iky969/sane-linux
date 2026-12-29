@@ -700,27 +700,29 @@ mkdir -p "$TARGET_ROOT/boot" "$TARGET_ROOT/proc" "$TARGET_ROOT/sys" "$TARGET_ROO
 chmod 1777 "$TARGET_ROOT/tmp"
 
 # The installed system gets its BusyBox from the package set, not from this
-# host. Prove the target root provides a usable flock applet and /bin/flock
-# link on the guest PATH before continuing with configuration.
-if [ ! -x "$TARGET_ROOT/bin/busybox" ]; then
+# host. Prove inside chroot that the target root provides the flock applet, a
+# working /bin/flock, and a working effective flock on the boot service PATH
+# before continuing with configuration. Running probes in the guest namespace
+# prevents guest-absolute symlinks from resolving against the installer host,
+# and the probe file lives in a private mktemp directory rather than at a
+# predictable path in the world-writable target /tmp.
+if ! chroot "$TARGET_ROOT" /bin/busybox --list >/dev/null 2>&1; then
     die "Installed root is missing executable /bin/busybox"
 fi
-if ! "$TARGET_ROOT/bin/busybox" --list 2>/dev/null | grep -qx flock; then
+if ! chroot "$TARGET_ROOT" /bin/busybox --list 2>/dev/null | grep -qx flock; then
     die "Installed root BusyBox lacks the flock applet required by spm"
 fi
-if ! "$TARGET_ROOT/bin/busybox" flock -n -x 9 \
-        9>"$TARGET_ROOT/tmp/.spm-flock-preflight" >/dev/null 2>&1; then
-    rm -f "$TARGET_ROOT/tmp/.spm-flock-preflight"
-    die "Installed root BusyBox flock is not usable; refusing to complete installation"
-fi
-rm -f "$TARGET_ROOT/tmp/.spm-flock-preflight"
-if [ -L "$TARGET_ROOT/bin/flock" ]; then
-    case "$(readlink "$TARGET_ROOT/bin/flock")" in
-        *busybox) ;;
-        *) die "Installed root /bin/flock is not a busybox applet link" ;;
-    esac
-elif [ ! -x "$TARGET_ROOT/bin/flock" ]; then
-    die "Installed root is missing executable /bin/flock required by spm"
+if ! chroot "$TARGET_ROOT" /bin/sh >/dev/null 2>&1 <<'GUEST_FLOCK_PROBE'
+set -e
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+probe_dir=$(mktemp -d /tmp/spm-flock-preflight.XXXXXX)
+trap 'rm -rf "$probe_dir"' EXIT
+probe=$(mktemp "$probe_dir/probe.XXXXXX")
+/bin/flock -n -x 9 9>"$probe"
+flock -n -x 8 8>"$probe"
+GUEST_FLOCK_PROBE
+then
+    die "Installed root flock is not usable; refusing to complete installation"
 fi
 
 # Step 4: Configuring system files
