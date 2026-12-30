@@ -39,6 +39,16 @@ jobs:
       - name: Fetch prebuilt package payloads
         run: make prebuilt
 
+      - name: Build host spm helpers for source-tree tests
+        run: |
+          mkdir -p packages/spm/x/usr/libexec
+          cc -O2 -Wall -Wextra -Werror -std=c11 \
+            packages/spm/spm-fsync.c \
+            -o packages/spm/x/usr/libexec/spm-fsync
+          cc -O2 -Wall -Wextra -Werror -std=c11 \
+            packages/spm/spm-resolve.c \
+            -o packages/spm/x/usr/libexec/spm-resolve
+
       - name: Repository client tests (signed index, fail-closed fetch)
         run: make test-repo
 
@@ -145,6 +155,9 @@ jobs:
       - name: SPM package manager adversarial & snippet parity suite
         run: bash ./scripts/test-spm.sh
 
+      - name: SPM dependency grammar, comparator and resolver tests (issue 123)
+        run: bash ./scripts/test-spm-deps.sh
+
       - name: ASan+UBSan parser fuzz harness
         run: sh ./scripts/fuzz-parsers.sh
 
@@ -232,14 +245,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # scripts/spm is run straight from the source tree below; it resolves
-      # the durability helper from the repo tree, so build the host helper
-      # first (never from the target root, whose arch may differ).
-      - name: Build host spm-fsync durability helper
+      # the durability and dependency-resolver helpers from the repo tree, so
+      # build the host helpers first (never from the target root, whose arch
+      # may differ).
+      - name: Build host spm helpers (spm-fsync, spm-resolve)
         run: |
           mkdir -p packages/spm/x/usr/libexec
           cc -O2 -Wall -Wextra -Werror -std=c11 \
             packages/spm/spm-fsync.c \
             -o packages/spm/x/usr/libexec/spm-fsync
+          cc -O2 -Wall -Wextra -Werror -std=c11 \
+            packages/spm/spm-resolve.c \
+            -o packages/spm/x/usr/libexec/spm-resolve
 
       - name: Build all three recipe packages
         run: |

@@ -28,6 +28,12 @@ ${CC:-cc} -O2 -Wall -Wextra -Werror -std=c11 \
     "$REPO_ROOT/packages/spm/spm-fsync.c" -o "$SPM_FSYNC_BIN"
 export SPM_FSYNC_HELPER="$SPM_FSYNC_BIN"
 
+# Build the dependency grammar/resolver helper alongside the durability helper.
+SPM_RESOLVE_BIN="$TEST_TMP/spm-resolve"
+${CC:-cc} -O2 -Wall -Wextra -Werror -std=c11 \
+    "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$SPM_RESOLVE_BIN"
+export SPM_RESOLVE_HELPER="$SPM_RESOLVE_BIN"
+
 PASSED_COUNT=0
 FAILED_COUNT=0
 

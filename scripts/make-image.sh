@@ -311,10 +311,10 @@ if [ ! -d "$PACKAGES_DIR" ] || [ -z "$(ls -A "$PACKAGES_DIR"/*.spm.tar.xz 2>/dev
 fi
 
 # Verify the privileged SPM invocation used by this builder can use host flock
-# and resolve/run its host durability helper before the existing output image
-# is replaced.
+# and resolve/run its host durability and dependency resolver helpers before
+# the existing output image is replaced.
 if ! $SUDO bash "${REPO_ROOT}/scripts/spm" check-helper >/dev/null; then
-    die "SPM host preflight (flock + durability helper) failed; refusing to replace $OUTPUT_FILE"
+    die "SPM host preflight (flock + durability/resolver helpers) failed; refusing to replace $OUTPUT_FILE"
 fi
 
 log "Configuring image generation:"
@@ -442,9 +442,9 @@ resolve_package_install_order() {
         seen_pkgs[$pkg_name]=1
 
         pkg_deps=$(tar -xJOf "$pkg" ./.META/depends 2>/dev/null || tar -xJOf "$pkg" .META/depends 2>/dev/null || true)
-        pkg_deps=$(printf '%s\n' "$pkg_deps" | tr ',\r\n' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
+        pkg_deps=$(printf '%s\n' "$pkg_deps" | tr ',\r\n' '   ' | sed -E 's/[=<>][^[:space:]]*//g; s/[[:space:]]+/ /g; s/^ //; s/ $//')
         if [ -z "$pkg_deps" ]; then
-            pkg_deps=$(printf '%s\n' "$pkg_manifest" | grep -E '^[[:space:]]*dependencies=' | head -n1 | cut -d= -f2- | tr ',\r\n' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' || true)
+            pkg_deps=$(printf '%s\n' "$pkg_manifest" | grep -E '^[[:space:]]*dependencies=' | head -n1 | cut -d= -f2- | tr ',\r\n' '   ' | sed -E 's/[=<>][^[:space:]]*//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' || true)
         fi
         printf '%s|%s|%s\n' "$pkg_name" "$pkg" "$pkg_deps" >> "$meta_list"
     done

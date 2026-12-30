@@ -507,11 +507,11 @@ if ! command -v blockdev >/dev/null 2>&1 && ! command -v partprobe >/dev/null 2>
 fi
 
 # Verify the selected SPM can use host flock and resolve/run its host
-# durability helper before crossing the destructive boundary below. This uses
-# the same executable, privilege level and helper resolution as the later
-# init/install calls.
+# durability and dependency resolver helpers before crossing the destructive
+# boundary below. This uses the same executable, privilege level and helper
+# resolution as the later init/install calls.
 if ! "$SPM_BIN" check-helper >/dev/null; then
-    die "Preflight: selected SPM ($SPM_BIN) cannot verify host flock or run its durability helper (spm-fsync); refusing to modify $TARGET"
+    die "Preflight: selected SPM ($SPM_BIN) cannot verify host flock or run its helpers (spm-fsync, spm-resolve); refusing to modify $TARGET"
 fi
 
 # Step 1: Partitioning target disk with GPT
@@ -613,9 +613,9 @@ for pkg in "$PACKAGES_DIR"/*.spm.tar.xz; do
     fi
     INSTALLED_PKGS="$INSTALLED_PKGS $pkg_name"
     pkg_deps=$(tar -xJOf "$pkg" ./.META/depends 2>/dev/null || tar -xJOf "$pkg" .META/depends 2>/dev/null || true)
-    pkg_deps=$(printf '%s\n' "$pkg_deps" | tr ',\r\n' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
+    pkg_deps=$(printf '%s\n' "$pkg_deps" | tr ',\r\n' '   ' | sed -E 's/[=<>][^[:space:]]*//g; s/[[:space:]]+/ /g; s/^ //; s/ $//')
     if [ -z "$pkg_deps" ]; then
-        pkg_deps=$(printf '%s\n' "$pkg_manifest" | grep -E '^[[:space:]]*dependencies=' | head -n1 | cut -d= -f2- | tr ',\r\n' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' || true)
+        pkg_deps=$(printf '%s\n' "$pkg_manifest" | grep -E '^[[:space:]]*dependencies=' | head -n1 | cut -d= -f2- | tr ',\r\n' '   ' | sed -E 's/[=<>][^[:space:]]*//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' || true)
     fi
     printf '%s|%s|%s\n' "$pkg_name" "$pkg" "$pkg_deps" >> "$PKG_META_TMP"
 done

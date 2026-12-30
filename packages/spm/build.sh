@@ -23,4 +23,11 @@ CC="${CC:-cc}"
     "$PKG_DIR/spm-fsync.c" -o "$PKG_DIR/x/usr/libexec/spm-fsync"
 chmod 0755 "$PKG_DIR/x/usr/libexec/spm-fsync"
 
+# spm-resolve is the dependency grammar, version comparator and pure resolver
+# helper (issue #123). Static so it runs in the minimal target rootfs too.
+"$CC" -O2 -Wall -Wextra -Werror -std=c11 -static \
+    -Wl,--build-id=none \
+    "$PKG_DIR/spm-resolve.c" -o "$PKG_DIR/x/usr/libexec/spm-resolve"
+chmod 0755 "$PKG_DIR/x/usr/libexec/spm-resolve"
+
 "$REPO_ROOT/scripts/build-package.sh" --source "$PKG_DIR" --output "$OUT_DIR"
