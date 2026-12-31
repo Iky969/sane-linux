@@ -330,10 +330,15 @@ LOOP_DEV=""
 MNT_DIR=""
 INITRAMFS_STAGING=""
 FLOCK_PROBE_DIR=""
+SNAPSHOT_LIST_FILE=""
 
 cleanup() {
     local rc=$?
     set +e
+    if [ -n "$SNAPSHOT_LIST_FILE" ] && [ -e "$SNAPSHOT_LIST_FILE" ]; then
+        rm -f "$SNAPSHOT_LIST_FILE" 2>/dev/null || true
+        SNAPSHOT_LIST_FILE=""
+    fi
     if [ -n "$FLOCK_PROBE_DIR" ] && [ -d "$FLOCK_PROBE_DIR" ]; then
         $SUDO rm -rf "$FLOCK_PROBE_DIR" 2>/dev/null || true
         FLOCK_PROBE_DIR=""
@@ -370,6 +375,22 @@ trap cleanup EXIT
 # report an interrupted build as successful.
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Resolve the exact sane-base closure from the local snapshot before replacing
+# any output image. The installer later consumes only these archives and lets
+# spm's planner choose dependency-first apply order.
+SNAPSHOT_LIST_FILE="$(mktemp /tmp/sane-snapshot.XXXXXX)" || \
+    die "Cannot create sane-base snapshot list temp file"
+if ! "${REPO_ROOT}/scripts/spm" snapshot-archives "$PACKAGES_DIR" > "$SNAPSHOT_LIST_FILE"; then
+    die "Cannot resolve sane-base closure from local snapshot: $PACKAGES_DIR"
+fi
+[ -s "$SNAPSHOT_LIST_FILE" ] || die "sane-base closure snapshot is empty: $PACKAGES_DIR"
+SNAPSHOT_ARCHIVES=()
+while IFS= read -r snap_pkg; do
+    [ -n "$snap_pkg" ] || continue
+    SNAPSHOT_ARCHIVES+=("$snap_pkg")
+done < "$SNAPSHOT_LIST_FILE"
+[ "${#SNAPSHOT_ARCHIVES[@]}" -gt 0 ] || die "sane-base closure snapshot is empty: $PACKAGES_DIR"
 
 # Step 1: Create raw image file
 log "Step 1/8: Allocating ${SIZE_MB}MB disk image..."
@@ -422,114 +443,11 @@ $SUDO mount "${LOOP_DEV}p1" "$MNT_DIR/boot"
 log "Step 6/8: Installing S.A.N.E base packages via SPM..."
 $SUDO bash "${REPO_ROOT}/scripts/spm" --root "$MNT_DIR/root" init >/dev/null
 
-resolve_package_install_order() {
-    local pkg_dir="$1"
-    local meta_list
-    meta_list="$(mktemp /tmp/sane-pkg-meta.XXXXXX)"
-    declare -A seen_pkgs
-
-    for pkg in "$pkg_dir"/*.spm.tar.xz; do
-        [ -f "$pkg" ] || continue
-        local pkg_manifest pkg_name pkg_deps
-        pkg_manifest=$(tar -xJOf "$pkg" ./.META/package 2>/dev/null || tar -xJOf "$pkg" .META/package 2>/dev/null || true)
-        pkg_name=$(printf '%s\n' "$pkg_manifest" | grep -E '^[[:space:]]*name=' | head -n1 | cut -d= -f2- | tr -d '\r\n' || true)
-        if [ -z "$pkg_name" ]; then
-            pkg_name=$(basename "$pkg" | sed -E 's/-[0-9]+(\.[0-9]+)*.*//')
-        fi
-        if [ -n "${seen_pkgs[$pkg_name]:-}" ]; then
-            continue
-        fi
-        seen_pkgs[$pkg_name]=1
-
-        pkg_deps=$(tar -xJOf "$pkg" ./.META/depends 2>/dev/null || tar -xJOf "$pkg" .META/depends 2>/dev/null || true)
-        pkg_deps=$(printf '%s\n' "$pkg_deps" | tr ',\r\n' '   ' | sed -E 's/[=<>][^[:space:]]*//g; s/[[:space:]]+/ /g; s/^ //; s/ $//')
-        if [ -z "$pkg_deps" ]; then
-            pkg_deps=$(printf '%s\n' "$pkg_manifest" | grep -E '^[[:space:]]*dependencies=' | head -n1 | cut -d= -f2- | tr ',\r\n' '   ' | sed -E 's/[=<>][^[:space:]]*//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' || true)
-        fi
-        printf '%s|%s|%s\n' "$pkg_name" "$pkg" "$pkg_deps" >> "$meta_list"
-    done
-
-    local sort_out rc=0
-    sort_out=$(LC_ALL=C sort "$meta_list" | awk -F'|' '
-        BEGIN { n = 0 }
-        {
-            name = $1; path = $2; deps_str = $3
-            n++
-            pkgs[n] = name
-            paths[name] = path
-            present[name] = 1
-            dc = split(deps_str, darr, /[[:space:]]+/)
-            dep_cnt[name] = 0
-            for (i = 1; i <= dc; i++) {
-                if (darr[i] != "") {
-                    dep_cnt[name]++
-                    dep[name, dep_cnt[name]] = darr[i]
-                }
-            }
-        }
-        END {
-            for (i = 1; i <= n; i++) {
-                p = pkgs[i]
-                for (j = 1; j <= dep_cnt[p]; j++) {
-                    d = dep[p, j]
-                    if (!(d in present)) {
-                        printf "ERR|missing dependency %s required by %s\n", d, p
-                        exit 2
-                    }
-                }
-            }
-            emitted = 0
-            while (emitted < n) {
-                progressed = 0
-                for (i = 1; i <= n; i++) {
-                    p = pkgs[i]
-                    if (done[p]) continue
-                    ready = 1
-                    for (j = 1; j <= dep_cnt[p]; j++) {
-                        d = dep[p, j]
-                        if (!done[d]) { ready = 0; break }
-                    }
-                    if (ready) {
-                        done[p] = 1
-                        emitted++
-                        order[emitted] = paths[p]
-                        progressed = 1
-                        break
-                    }
-                }
-                if (!progressed) {
-                    cyc = ""
-                    for (i = 1; i <= n; i++) {
-                        if (!done[pkgs[i]]) {
-                            cyc = (cyc == "" ? pkgs[i] : cyc ", " pkgs[i])
-                        }
-                    }
-                    printf "ERR|dependency cycle among: %s\n", cyc
-                    exit 3
-                }
-            }
-            for (i = 1; i <= emitted; i++) {
-                print order[i]
-            }
-        }
-    ') || rc=$?
-    rm -f "$meta_list"
-    if [ "$rc" -ne 0 ]; then
-        local err_msg
-        err_msg=$(printf '%s\n' "$sort_out" | grep '^ERR|' | head -n1 | cut -d'|' -f2- || true)
-        die "Package dependency resolution failed: ${err_msg:-exit $rc}"
-    fi
-    printf '%s\n' "$sort_out"
-}
-
-PKG_INSTALL_ORDER=$(resolve_package_install_order "$PACKAGES_DIR")
-while IFS= read -r pkg; do
-    [ -n "$pkg" ] || continue
-    info "Installing package: $(basename "$pkg")"
-    $SUDO bash "${REPO_ROOT}/scripts/spm" --root "$MNT_DIR/root" install "$pkg" >/dev/null
-done <<EOF
-$PKG_INSTALL_ORDER
-EOF
+# Install exactly the resolved sane-base generation closure. spm's planner
+# resolves and applies members dependency-first and writes sane-base last as
+# the generation commit marker; world receives only sane-base.
+$SUDO bash "${REPO_ROOT}/scripts/spm" --root "$MNT_DIR/root" upgrade \
+    "${SNAPSHOT_ARCHIVES[@]}" >/dev/null
 
 # Install kernel modules to rootfs /lib/modules
 if [ -d "$ROOTFS/lib/modules" ]; then
@@ -662,6 +580,7 @@ reliability:once:/bin/sh -c '/usr/bin/sane-reliability --root / recover || { ech
 spm-recover:once:/usr/bin/spm recover:requires=reliability:on_fail=rescue:timeout=0
 recovery:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-account-recovery':requires=spm-recover:on_fail=rescue:timeout=0
 firstboot:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-firstboot':requires=recovery:on_fail=rescue:timeout=0
+boot-success:once:/bin/sh -c 'mkdir -p /run; printf boot-success > /run/sane-boot-success; /usr/bin/spm status >/dev/null 2>&1 || true':requires=firstboot:on_fail=none:timeout=10
 network:respawn:/bin/sh -c 'modprobe af_packet 2>/dev/null; modprobe e1000 2>/dev/null; modprobe virtio_net 2>/dev/null; ip link set lo up 2>/dev/null; trap "kill \$! 2>/dev/null; exit 0" TERM INT; while [ ! -d /sys/class/net/eth0 ]; do sleep 5 & wait $!; done; exec sane-net dhcp -f eth0':requires=firstboot
 tty1:respawn:/sbin/getty 38400 tty1 linux:requires=firstboot
 console:respawn:cttyhack /sbin/getty -L 115200 - vt100:requires=firstboot

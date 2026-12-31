@@ -1387,13 +1387,14 @@ test_base_package_file_claim() {
     local base_pkg="$tdir/base-core-1.0.0-1-x86_64.spm.tar.xz"
     mkdir -p "$root/bin"
 
-    # Pre-create unowned file in rootfs (not in providers index)
-    echo "pre-existing unowned binary" > "$root/bin/busybox"
-
     python_pkg_helper create_valid "$user_pkg" "user-claim" "1.0.0" "false" "User package cannot claim" \
         "bin/busybox:overwritten by user"
     python_pkg_helper create_valid "$base_pkg" "base-core" "1.0.0" "true" "Base package claim" \
         "bin/busybox:claimed by base"
+
+    # Pre-create an unowned file matching the base payload (type, mode, bytes).
+    printf 'claimed by base' > "$root/bin/busybox"
+    chmod 0755 "$root/bin/busybox"
 
     "$SPM_BIN" init --root "$root" >/dev/null 2>&1
 
@@ -1405,7 +1406,22 @@ test_base_package_file_claim() {
         return
     fi
 
-    # Base package (base=true) must succeed and claim unowned rootfs file
+    # A base package may not claim a differing pre-existing file either
+    local mismatch_pkg="$tdir/base-mismatch-1.0.0-1-x86_64.spm.tar.xz"
+    python_pkg_helper create_valid "$mismatch_pkg" "base-mismatch" "1.0.0" "true" "Base mismatch" \
+        "bin/busybox:different bytes"
+    local exit_mismatch=0
+    "$SPM_BIN" install "$mismatch_pkg" --root "$root" >/dev/null 2>&1 || exit_mismatch=$?
+    if [ "$exit_mismatch" -eq 0 ]; then
+        test_fail "Scenario 5" "Base package silently replaced a differing unowned file"
+        return
+    fi
+    if [ "$(cat "$root/bin/busybox")" != "claimed by base" ]; then
+        test_fail "Scenario 5" "Rejected base claim modified the pre-existing file"
+        return
+    fi
+
+    # Base package (base=true) must succeed and claim matching unowned rootfs file
     local exit_base=0
     "$SPM_BIN" install "$base_pkg" --root "$root" >/dev/null 2>&1 || exit_base=$?
     if [ "$exit_base" -ne 0 ]; then
@@ -4004,16 +4020,19 @@ test_mv_ft_and_leaf_conflict() {
     fi
     rmdir "$root/usr/bin/leaf"
 
-    # 3. Pre-existing symlink-to-regular-file at non-dir leaf with base=true -> mv -fT replaces symlink without writing outside file
+    # 3. Pre-existing symlink-to-regular-file at non-dir leaf with base=true ->
+    # strict claim matching rejects type mismatch and never touches the target.
     ln -s "$outside/target_file" "$root/usr/bin/leaf"
-    if ! "$SPM_BIN" install "$tdir/base-leaf.spm.tar.xz" --root "$root" >/dev/null 2>&1; then
-        test_fail "P1-12" "base=true package failed on valid symlink-to-file replacement"
+    if "$SPM_BIN" install "$tdir/base-leaf.spm.tar.xz" --root "$root" >/dev/null 2>&1; then
+        test_fail "P1-12" "base=true package accepted mismatched symlink-to-file claim"
         return
     fi
-    if [ -L "$root/usr/bin/leaf" ] || [ "$(cat "$outside/target_file")" != "original-outside-file" ]; then
-        test_fail "P1-12" "mv -fT failed to atomically replace symlink-to-file or touched target"
+    if [ ! -L "$root/usr/bin/leaf" ] || [ "$(readlink "$root/usr/bin/leaf")" != "$outside/target_file" ] || \
+       [ "$(cat "$outside/target_file")" != "original-outside-file" ]; then
+        test_fail "P1-12" "rejected symlink claim changed the link or outside target"
         return
     fi
+    rm -f "$root/usr/bin/leaf"
 
     test_pass "P1-12: mv -fT and non-dir destination leaf symlink-to-dir / dir conflict enforcement"
 }

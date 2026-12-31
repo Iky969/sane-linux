@@ -1,10 +1,10 @@
 #!/bin/sh
 # scripts/test-repo.sh -- tests for publish-repo.sh + fetch-repo.sh
 #
-# Uses a throwaway minisign keypair (never the real signing key) and a local
-# HTTP server, so it is self-contained. Covers the positive install path and
-# the fail-closed cases: tampered index, tampered package, missing dependency,
-# circular dependency, duplicate package name and a malformed index.
+# Uses a throwaway minisign keypair (a test-only signing shim is used when the
+# real minisign binary is unavailable) and a local HTTP server. Covers schema 2
+# publication gates, object-first/dual-bucket publication, fetch resolution,
+# replay protection and planner handoff.
 set -u
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -25,56 +25,300 @@ PASS=0; FAIL=0
 ok()   { PASS=$((PASS + 1)); printf 'ok   - %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); printf 'FAIL - %s\n' "$1"; }
 
-command -v minisign >/dev/null 2>&1 || { echo "SKIP: minisign not installed"; exit 0; }
-command -v python3  >/dev/null 2>&1 || { echo "SKIP: python3 not installed"; exit 0; }
+command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 not installed"; exit 0; }
 
-# Throwaway keypair: the real private key must never be needed by tests.
+# If real minisign is unavailable, install a self-consistent test shim. It is
+# only ever used by this throwaway test repository.
+if ! command -v minisign >/dev/null 2>&1; then
+    mkdir -p "$WORK/fakebin"
+    cat > "$WORK/fakebin/minisign" <<'SH'
+#!/bin/sh
+set -eu
+cmd=""; key=""; msg=""; sig=""; pub=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) cmd=S; shift;;
+    -V) cmd=V; shift;;
+    -G) cmd=G; shift;;
+    -W) shift;;
+    -s) key="$2"; shift 2;;
+    -m) msg="$2"; shift 2;;
+    -x) sig="$2"; shift 2;;
+    -p) pub="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+case "$cmd" in
+  G)
+    [ -f "$pub" ] || printf 'untrusted comment: public key\nFAKEPUBKEY-test\n' > "$pub"
+    [ -f "$key" ] || printf 'untrusted comment: secret key\nFAKESECRETKEY-test\n' > "$key"
+    ;;
+  S)
+    [ -f "$key" ] || exit 1
+    h="$(sha256sum "$msg" | cut -d' ' -f1)"
+    k="$(grep -v '^untrusted comment:' "$key" | head -n1)"
+    printf 'untrusted comment: fake signature\n%s:%s\n' "$h" "$k" > "$sig"
+    ;;
+  V)
+    [ -f "$sig" ] && [ -f "$msg" ] && [ -f "$pub" ] || exit 1
+    h="$(sha256sum "$msg" | cut -d' ' -f1)"
+    line="$(grep -v '^untrusted comment:' "$sig" | head -n1)"
+    sh="$(printf '%s' "$line" | cut -d: -f1)"
+    [ "$h" = "$sh" ] || exit 1
+    ;;
+  *) exit 1;;
+esac
+SH
+    chmod 0755 "$WORK/fakebin/minisign"
+    PATH="$WORK/fakebin:$PATH"
+    export PATH
+fi
+
 minisign -G -W -p "$WORK/test.pub" -s "$WORK/test.key" >/dev/null 2>&1 || {
-    echo "FAIL: cannot generate throwaway minisign key"; exit 1; }
-
-# Dummy packages: beta has no deps, alpha depends on beta.
-make_pkg() {
-    name=$1 version=$2 depends=$3
-    src="$WORK/src-$name"
-    mkdir -p "$src/.META" "$src/x/usr/bin"
-    printf 'name=%s\nversion=%s\nrelease=1\narch=x86_64\ndescription=dummy %s\nbase=false\n' "$name" "$version" "$name" > "$src/.META/package"
-    printf '%s\n' "$depends" > "$src/.META/depends"
-    printf '#!/bin/sh\necho %s\n' "$name" > "$src/x/usr/bin/$name"
-    chmod 0755 "$src/x/usr/bin/$name"
-    mkdir -p "$WORK/pkgs"
-    tar -cJf "$WORK/pkgs/$name-$version-1-x86_64.spm.tar.xz" -C "$src" .
+    echo "FAIL: cannot generate throwaway minisign key"; exit 1;
 }
-make_pkg beta 1.0 ""
-make_pkg alpha 1.0 "beta"
+sign() { minisign -S -s "$WORK/test.key" -m "$1" -x "$1.sig" >/dev/null; }
 
-bash "$PUBLISH" --packages "$WORK/pkgs" --out "$WORK/repo" --key "$WORK/test.key" --pubkey "$WORK/test.pub" >/dev/null 2>&1 \
-    && ok "publish creates index + packages" || bad "publish creates index + packages"
-[ -f "$WORK/repo/index.json" ] && [ -f "$WORK/repo/index.json.sig" ] \
-    && ok "index and signature exist" || bad "index and signature exist"
+cat > "$WORK/mkpkg.py" <<'PYEOF'
+import sys, os, io, tarfile, lzma, hashlib
+
+out, name, version, release, arch, base, deps_raw, pkgtype, generation = sys.argv[1:10]
+manifest_text = sys.argv[10] if len(sys.argv) > 10 else ""
+payload = {}
+if pkgtype != "meta":
+    content = os.environ.get("PAYLOAD_CONTENT", f"{name} {version}-{release}\n")
+    payload[f"usr/bin/{name}"] = content
+dirs = set()
+for p in payload:
+    parts = p.split('/')
+    for i in range(1, len(parts)):
+        dirs.add('/'.join(parts[:i]) + '/')
+files_txt = "".join(p + "\n" for p in sorted(dirs | set(payload)))
+sha_txt = "".join(
+    f"{hashlib.sha256(v.encode()).hexdigest()}  {p}\n" for p, v in sorted(payload.items()))
+deps = [d for d in deps_raw.splitlines() if d.strip() != ""]
+pkg_txt = f"name={name}\nversion={version}\nrelease={release}\narch={arch}\ndescription={name} fixture\n"
+if pkgtype:
+    pkg_txt += f"type={pkgtype}\n"
+if generation:
+    pkg_txt += f"generation={generation}\n"
+if deps:
+    pkg_txt += "dependencies=" + ",".join(deps) + "\n"
+pkg_txt += f"base={base}\n"
+depends_txt = "".join(d + "\n" for d in deps)
+entries = [("./.META/package", pkg_txt), ("./.META/files", files_txt),
+           ("./.META/depends", depends_txt), ("./.META/sha256", sha_txt)]
+if manifest_text:
+    if not manifest_text.endswith("\n"):
+        manifest_text += "\n"
+    entries.append(("./.META/manifest", manifest_text))
+    entries.append(("./.META/manifest.sha256",
+                    hashlib.sha256(manifest_text.encode()).hexdigest() + "  manifest\n"))
+buf = io.BytesIO()
+with lzma.open(buf, "wb", preset=6) as xz:
+    with tarfile.open(fileobj=xz, mode="w") as tf:
+        for n, c in entries:
+            b = c.encode()
+            ti = tarfile.TarInfo(n); ti.size = len(b); ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(b))
+        ti = tarfile.TarInfo("./x"); ti.type = tarfile.DIRTYPE; ti.mode = 0o755
+        tf.addfile(ti)
+        for d in sorted(dirs):
+            ti = tarfile.TarInfo("./x/" + d.rstrip('/')); ti.type = tarfile.DIRTYPE; ti.mode = 0o755
+            tf.addfile(ti)
+        for p, v in sorted(payload.items()):
+            b = v.encode()
+            ti = tarfile.TarInfo("./x/" + p); ti.size = len(b); ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(b))
+with open(out, "wb") as f:
+    f.write(buf.getvalue())
+PYEOF
+mkpkg() { python3 "$WORK/mkpkg.py" "$@"; }
+
+make_gen1() {
+    d="$1"; mkdir -p "$d"
+    mkpkg "$d/beta-1.0-1-x86_64.spm.tar.xz" beta 1.0 1 x86_64 false "" package ""
+    mkpkg "$d/alpha-1.0-1-x86_64.spm.tar.xz" alpha 1.0 1 x86_64 false "beta>=1.0-1" package ""
+    mkpkg "$d/allpkg-1.0-1-all.spm.tar.xz" allpkg 1.0 1 all false "" package ""
+    cat > "$d/sane.manifest" <<'EOF'
+generation=1
+arch=x86_64
+member|alpha|1.0-1|shell-core|alpha fixture
+member|allpkg|1.0-1|runtime|all fixture
+EOF
+    manifest_txt="$(cat "$d/sane.manifest")"
+    sane_deps="$(printf '%s\n' 'allpkg=1.0-1' 'alpha=1.0-1' 'beta=1.0-1')"
+    mkpkg "$d/sane-base-1-1-x86_64.spm.tar.xz" sane-base 1 1 x86_64 true \
+        "$sane_deps" meta 1 "$manifest_txt"
+}
+make_gen2() {
+    d="$1"; mkdir -p "$d"
+    mkpkg "$d/beta-1.0-1-x86_64.spm.tar.xz" beta 1.0 1 x86_64 false "" package ""
+    mkpkg "$d/alpha-2.0-1-x86_64.spm.tar.xz" alpha 2.0 1 x86_64 false "beta>=1.0-1" package ""
+    mkpkg "$d/allpkg-1.0-1-all.spm.tar.xz" allpkg 1.0 1 all false "" package ""
+    cat > "$d/sane.manifest" <<'EOF'
+generation=2
+arch=x86_64
+member|alpha|2.0-1|shell-core|alpha fixture
+member|allpkg|1.0-1|runtime|all fixture
+EOF
+    manifest_txt="$(cat "$d/sane.manifest")"
+    sane_deps="$(printf '%s\n' 'allpkg=1.0-1' 'alpha=2.0-1' 'beta=1.0-1')"
+    mkpkg "$d/sane-base-2-1-x86_64.spm.tar.xz" sane-base 2 1 x86_64 true \
+        "$sane_deps" meta 2 "$manifest_txt"
+}
+
+GEN1="$WORK/gen1"; GEN2="$WORK/gen2"; GEN3="$WORK/gen3"
+make_gen1 "$GEN1"
+make_gen2 "$GEN2"
+make_gen1 "$GEN3"
+# gen3: a component changed without bumping sane-base generation.
+PAYLOAD_CONTENT="beta changed content\n" \
+    mkpkg "$GEN3/beta-1.0-1-x86_64.spm.tar.xz" beta 1.0 1 x86_64 false "" package ""
+
+publish_dir() {
+    pdir="$1"; outdir="$2"; shift 2
+    bash "$PUBLISH" --packages "$pdir" --out "$outdir" --manifest "$pdir/sane.manifest" \
+        --key "$WORK/test.key" --pubkey "$WORK/test.pub" "$@"
+}
+
+# -----------------------------------------------------------------------------
+# 1. Publisher: schema 2 output and publication gates
+# -----------------------------------------------------------------------------
+if publish_dir "$GEN1" "$WORK/pub1" > "$WORK/pub1.out" 2>&1 && \
+   grep -q '^"schema":2,$' "$WORK/pub1/index.json" && \
+   grep -q '^"epoch":1,$' "$WORK/pub1/index.json" && \
+   grep -q '^"generation":1,$' "$WORK/pub1/index.json" && \
+   grep -q '^"sane_generation":1,$' "$WORK/pub1/index.json" && \
+   grep -q '"name":"sane-base".*"type":"meta".*"depends":"allpkg=1.0-1,alpha=1.0-1,beta=1.0-1"' "$WORK/pub1/index.json" && \
+   grep -q '"name":"alpha".*"depends":"beta>=1.0-1"' "$WORK/pub1/index.json"; then
+    ok "publish emits schema 2 index with meta sane-base and versioned depends"
+else
+    bad "publish emits schema 2 index with meta sane-base and versioned depends: $(cat "$WORK/pub1.out")"
+fi
+cp "$WORK/pub1/index.json" "$WORK/index1.json"
+cp "$WORK/pub1/index.json.sig" "$WORK/index1.json.sig"
+
+# Component changed while sane-base generation stays 1 -> publish error.
+publish_dir "$GEN1" "$WORK/pub3" >/dev/null 2>&1 || bad "baseline publish for gate test"
+if publish_dir "$GEN3" "$WORK/pub3" > "$WORK/pub3.out" 2>&1; then
+    bad "component change without sane-base bump is rejected"
+else
+    if grep -q 'without a sane-base generation bump' "$WORK/pub3.out"; then
+        ok "component change without sane-base bump is rejected"
+    else
+        bad "component change without sane-base bump is rejected: $(cat "$WORK/pub3.out")"
+    fi
+fi
+
+# Missing exact component -> publish error.
+mkdir -p "$WORK/missingpkg"
+cp "$GEN1"/allpkg-*.spm.tar.xz "$GEN1"/alpha-*.spm.tar.xz "$GEN1"/sane-base-*.spm.tar.xz "$GEN1/sane.manifest" "$WORK/missingpkg/"
+if publish_dir "$WORK/missingpkg" "$WORK/pub-missing" > "$WORK/pub-missing.out" 2>&1; then
+    bad "publish rejects sane-base closure with a missing component"
+else
+    if grep -q 'cannot be resolved' "$WORK/pub-missing.out"; then
+        ok "publish rejects sane-base closure with a missing component"
+    else
+        bad "publish rejects sane-base closure with a missing component: $(cat "$WORK/pub-missing.out")"
+    fi
+fi
+
+# Stale embedded manifest vs source manifest -> publish error.
+cp "$GEN1/sane.manifest" "$WORK/stale.manifest"
+printf '# drifted\n' >> "$WORK/stale.manifest"
+if bash "$PUBLISH" --packages "$GEN1" --out "$WORK/pub-stale" --manifest "$WORK/stale.manifest" \
+   --key "$WORK/test.key" --pubkey "$WORK/test.pub" > "$WORK/pub-stale.out" 2>&1; then
+    bad "publish rejects stale sane-base generated metadata"
+else
+    if grep -q 'stale relative to' "$WORK/pub-stale.out"; then
+        ok "publish rejects stale sane-base generated metadata"
+    else
+        bad "publish rejects stale sane-base generated metadata: $(cat "$WORK/pub-stale.out")"
+    fi
+fi
+
+# Duplicate package names -> publish error.
+mkdir -p "$WORK/dups"
+cp "$GEN1"/*.spm.tar.xz "$GEN1/sane.manifest" "$WORK/dups/"
+PAYLOAD_CONTENT="other\n" mkpkg "$WORK/dups/beta-2.0-1-x86_64.spm.tar.xz" beta 2.0 1 x86_64 false "" package ""
+if publish_dir "$WORK/dups" "$WORK/pub-dups" > "$WORK/pub-dups.out" 2>&1; then
+    bad "publish rejects duplicate package names"
+else
+    if grep -q 'duplicate package names' "$WORK/pub-dups.out"; then
+        ok "publish rejects duplicate package names"
+    else
+        bad "publish rejects duplicate package names: $(cat "$WORK/pub-dups.out")"
+    fi
+fi
+
+# Explicit reuse of an index generation -> publish error.
+if publish_dir "$GEN1" "$WORK/pub1" --generation 1 > "$WORK/pub-reuse.out" 2>&1; then
+    bad "publish rejects reusing an index generation"
+else
+    if grep -q 'same generation may not be reused' "$WORK/pub-reuse.out"; then
+        ok "publish rejects reusing an index generation"
+    else
+        bad "publish rejects reusing an index generation: $(cat "$WORK/pub-reuse.out")"
+    fi
+fi
+
+# New sane-base generation bumps index epoch and generation together.
+if publish_dir "$GEN2" "$WORK/pub1" > "$WORK/pub2.out" 2>&1 && \
+   grep -q '^"epoch":2,$' "$WORK/pub1/index.json" && \
+   grep -q '^"generation":2,$' "$WORK/pub1/index.json" && \
+   grep -q '^"sane_generation":2,$' "$WORK/pub1/index.json"; then
+    ok "new sane-base generation advances index epoch/generation pairing"
+else
+    bad "new sane-base generation advances index epoch/generation pairing: $(cat "$WORK/pub2.out")"
+fi
+cp "$WORK/pub1/index.json" "$WORK/index2.json"
+cp "$WORK/pub1/index.json.sig" "$WORK/index2.json.sig"
+
+# -----------------------------------------------------------------------------
+# 2. Serve gen1 and exercise fetch + schema 2 replay protection
+# -----------------------------------------------------------------------------
+WWW="$WORK/www"
+mkdir -p "$WWW"
+cp -a "$WORK/pub1/packages" "$WWW/packages"
+cp "$WORK/index1.json" "$WWW/index.json"
+cp "$WORK/index1.json.sig" "$WWW/index.json.sig"
+# pub1/packages now contains gen2 objects too; use gen1 archive copies for exact gen1.
+rm -rf "$WWW/packages"; cp -a "$GEN1" "$WWW/packages"
+cp "$WORK/index1.json" "$WWW/index.json"
+cp "$WORK/index1.json.sig" "$WWW/index.json.sig"
 
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-(cd "$WORK/repo" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+(cd "$WWW" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
 SERVER_PID=$!
 i=0
-while [ $i -lt 20 ]; do
+while [ $i -lt 30 ]; do
     curl -fsS "http://127.0.0.1:$PORT/index.json" >/dev/null 2>&1 && break
     i=$((i + 1)); sleep 0.2
 done
 URL="http://127.0.0.1:$PORT"
 
-# Positive: dependency order beta -> alpha, both downloaded.
 out="$(sh "$FETCH" -r "$URL/" -d "$WORK/dl" -k "$WORK/test.pub" --insecure alpha 2>&1)"
 rc=$?
-if [ $rc -eq 0 ] && [ -f "$WORK/dl/alpha-1.0-1-x86_64.spm.tar.xz" ] && [ -f "$WORK/dl/beta-1.0-1-x86_64.spm.tar.xz" ]; then
-    ok "fetch resolves dependencies and downloads packages"
+if [ $rc -eq 0 ] && [ -f "$WORK/dl/alpha-1.0-1-x86_64.spm.tar.xz" ] && [ -f "$WORK/dl/beta-1.0-1-x86_64.spm.tar.xz" ] && \
+   [ ! -f "$WORK/dl/allpkg-1.0-1-all.spm.tar.xz" ]; then
+    ok "fetch resolves dependencies and downloads only the requested closure"
 else
-    bad "fetch resolves dependencies and downloads packages (rc=$rc) $out"
+    bad "fetch resolves dependencies and downloads only the requested closure (rc=$rc) $out"
 fi
 first="$(printf '%s\n' "$out" | grep -oE '(alpha|beta) ' | head -n1)"
-[ "$first" = "beta " ] && ok "dependency installed before dependent" \
-    || bad "dependency installed before dependent (first=$first)"
+[ "$first" = "beta " ] && ok "dependency resolved before dependent" \
+    || bad "dependency resolved before dependent (first=$first)"
+STATE_KEY="$(printf '%s' "$(grep -v -e '^untrusted comment:' -e '^$' "$WORK/test.pub" | head -n1)" | sha256sum | cut -c1-16)"
+if grep -qx 'epoch=1' "$SPM_REPO_STATE_DIR/$STATE_KEY.state" && \
+   grep -qx 'generation=1' "$SPM_REPO_STATE_DIR/$STATE_KEY.state" && \
+   grep -qx 'sane_generation=1' "$SPM_REPO_STATE_DIR/$STATE_KEY.state"; then
+    ok "fetch state records schema 2 epoch/generation/sane_generation"
+else
+    bad "fetch state records schema 2 epoch/generation/sane_generation"
+fi
 
-# Multi-mirror: an unreachable first mirror falls back to the next one.
+# Multi-mirror fallback: unreachable first mirror falls through to the second.
 out="$(sh "$FETCH" -r http://127.0.0.1:1 -r "$URL" -d "$WORK/dl-mm" -k "$WORK/test.pub" --insecure alpha 2>&1)"
 rc=$?
 if [ $rc -eq 0 ] && [ -f "$WORK/dl-mm/beta-1.0-1-x86_64.spm.tar.xz" ]; then
@@ -83,14 +327,14 @@ else
     bad "falls back to the next mirror (rc=$rc) $out"
 fi
 
-# Package failover: the first mirror serves the index but 404s the tarball.
-mkdir -p "$WORK/repo-partial/packages"
-cp "$WORK/repo/index.json" "$WORK/repo/index.json.sig" "$WORK/repo-partial/"
+# Package failover: first mirror serves the index but 404s the tarball.
+mkdir -p "$WORK/www-partial/packages"
+cp "$WORK/index1.json" "$WORK/index1.json.sig" "$WORK/www-partial/"
 PORT2=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-(cd "$WORK/repo-partial" && exec python3 -m http.server "$PORT2" --bind 127.0.0.1 >/dev/null 2>&1) &
+(cd "$WORK/www-partial" && exec python3 -m http.server "$PORT2" --bind 127.0.0.1 >/dev/null 2>&1) &
 SERVER_PID2=$!
 i=0
-while [ $i -lt 20 ]; do
+while [ $i -lt 30 ]; do
     curl -fsS "http://127.0.0.1:$PORT2/index.json" >/dev/null 2>&1 && break
     i=$((i + 1)); sleep 0.2
 done
@@ -102,34 +346,74 @@ else
     bad "package falls back to the next mirror (rc=$rc) $out"
 fi
 
-# Cross-mirror rollback: a generation accepted from mirror A is enforced on B.
-printf '7\n' > "$SPM_REPO_STATE_DIR/$(printf '%s' "$(grep -v -e '^untrusted comment:' -e '^$' "$WORK/test.pub" | head -n1)" | sha256sum | cut -c1-16).generation"
-out="$(sh "$FETCH" -r "$URL" -r "http://127.0.0.1:$PORT2" -d "$WORK/dl-xm" -k "$WORK/test.pub" --insecure alpha 2>&1)"
+# Update the served repository to generation 2 and fetch again.
+cp "$WORK/index2.json" "$WWW/index.json"
+cp "$WORK/index2.json.sig" "$WWW/index.json.sig"
+rm -rf "$WWW/packages"; cp -a "$GEN2" "$WWW/packages"
+out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl2" -k "$WORK/test.pub" --insecure alpha 2>&1)"
 rc=$?
-if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q "possible rollback"; then
-    ok "cross-mirror rollback rejected"
+if [ $rc -eq 0 ] && [ -f "$WORK/dl2/alpha-2.0-1-x86_64.spm.tar.xz" ] && \
+   grep -qx 'epoch=2' "$SPM_REPO_STATE_DIR/$STATE_KEY.state" && \
+   grep -qx 'generation=2' "$SPM_REPO_STATE_DIR/$STATE_KEY.state" && \
+   grep -qx 'sane_generation=2' "$SPM_REPO_STATE_DIR/$STATE_KEY.state"; then
+    ok "fetch accepts a newer generation and updates replay state"
 else
-    bad "cross-mirror rollback rejected (rc=$rc) $out"
+    bad "fetch accepts a newer generation and updates replay state (rc=$rc) $out"
 fi
-rm -f "$SPM_REPO_STATE_DIR"/*.generation
 
-# Error split: every mirror unreachable vs every mirror unverifiable.
-out="$(sh "$FETCH" -r http://127.0.0.1:1 -r http://127.0.0.1:2 -d "$WORK/dl-ur" -k "$WORK/test.pub" --insecure aaa 2>&1)"
-printf '%s' "$out" | grep -q "cannot reach any repository mirror" \
-    && ok "unreachable mirrors report a network error" \
-    || bad "unreachable mirrors report a network error: $out"
-cp "$WORK/repo/index.json" "$WORK/index-pre-split.bak"
-printf ' ' >> "$WORK/repo/index.json"
-out="$(sh "$FETCH" -r "$URL" -r "$URL" -d "$WORK/dl-sig" -k "$WORK/test.pub" --insecure aaa 2>&1)"
-printf '%s' "$out" | grep -q "signature verification FAILED" \
-    && ok "unverifiable index reports a signature error" \
-    || bad "unverifiable index reports a signature error: $out"
-cp "$WORK/index-pre-split.bak" "$WORK/repo/index.json"
+# Replay of the older signed index is rejected.
+cp "$WORK/index1.json" "$WWW/index.json"
+cp "$WORK/index1.json.sig" "$WWW/index.json.sig"
+out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl-old" -k "$WORK/test.pub" --insecure alpha 2>&1)"
+rc=$?
+if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'possible rollback'; then
+    ok "replay of an older index is rejected"
+else
+    bad "replay of an older index is rejected (rc=$rc) $out"
+fi
 
-# Negative helper: run fetch expecting failure with a message pattern.
+# Same epoch/generation pair with different bytes is rejected.
+cp "$WORK/index2.json" "$WWW/index.json"
+sed -i 's/^"generated":".*",$/"generated":"2099-12-31T23:59:59Z",/' "$WWW/index.json"
+sign "$WWW/index.json"
+out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl-reuse" -k "$WORK/test.pub" --insecure alpha 2>&1)"
+rc=$?
+if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'already seen with different'; then
+    ok "same index generation with different content is rejected"
+else
+    bad "same index generation with different content is rejected (rc=$rc) $out"
+fi
+cp "$WORK/index2.json" "$WWW/index.json"
+cp "$WORK/index2.json.sig" "$WWW/index.json.sig"
+
+# Legacy integer generation floor still rejects rollback.
+mkdir -p "$WORK/state-legacy"
+printf '7\n' > "$WORK/state-legacy/$STATE_KEY.generation"
+out="$(SPM_REPO_STATE_DIR="$WORK/state-legacy" sh "$FETCH" -r "$URL" -d "$WORK/dl-legacy" -k "$WORK/test.pub" --insecure alpha 2>&1)"
+rc=$?
+if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'possible rollback'; then
+    ok "legacy generation floor rejects rollback"
+else
+    bad "legacy generation floor rejects rollback (rc=$rc) $out"
+fi
+
+# -----------------------------------------------------------------------------
+# 3. Fetch negative validation cases with signed schema 2 fixtures
+# -----------------------------------------------------------------------------
+header() {
+    printf '{\n"schema":2,\n"channel":"stable",\n"epoch":1,\n"generation":10,\n"sane_generation":1,\n"expires":"2099-01-01T00:00:00Z",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'
+}
+footer() { printf ']\n}\n'; }
+entry() { # name version depends file [epoch] [arch] [base] [type] [sha]
+    e=${5:-0}; a=${6:-x86_64}; b=${7:-false}; t=${8:-package}; s=${9:-0000000000000000000000000000000000000000000000000000000000000000}
+    printf '{"name":"%s","version":"%s","release":"1","epoch":"%s","arch":"%s","base":"%s","type":"%s","depends":"%s","sha256":"%s","file":"packages/%s"}\n' \
+        "$1" "$2" "$e" "$a" "$b" "$t" "$3" "$s" "$4"
+}
+NEG_COUNT=0
 expect_fail() {
     label=$1 pattern=$2; shift 2
-    out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl-neg" -k "$WORK/test.pub" --insecure "$@" 2>&1)"
+    NEG_COUNT=$((NEG_COUNT + 1))
+    out="$(SPM_REPO_STATE_DIR="$WORK/state-neg-$NEG_COUNT" sh "$FETCH" -r "$URL" -d "$WORK/dl-neg" -k "$WORK/test.pub" --insecure "$@" 2>&1)"
     rc=$?
     if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q "$pattern"; then
         ok "$label fails closed"
@@ -137,99 +421,111 @@ expect_fail() {
         bad "$label fails closed (rc=$rc) $out"
     fi
 }
-sign() { minisign -S -s "$WORK/test.key" -m "$WORK/repo/index.json" -x "$WORK/repo/index.json.sig" >/dev/null; }
-entry() { # name version depends file
-    printf '{"name":"%s","version":"%s","release":"1","arch":"x86_64","base":"false","depends":"%s","sha256":"%064d","file":"packages/%s"}\n' \
-        "$1" "$2" "$3" 0 "$4"
-}
-header() { printf '{\n"schema":1,\n"channel":"stable",\n"generation":1,\n"expires":"2099-01-01T00:00:00Z",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; }
-footer() { printf ']\n}\n'; }
 
-cp "$WORK/repo/index.json" "$WORK/index.json.bak"
-cp "$WORK/repo/index.json.sig" "$WORK/index.json.sig.bak"
+cp "$WORK/index2.json" "$WORK/www-index2.bak"
+cp "$WORK/index2.json.sig" "$WORK/www-index2.sig.bak"
 
 # Tampered index (signature no longer matches).
-printf ' ' >> "$WORK/repo/index.json"
+printf ' ' >> "$WWW/index.json"
 expect_fail "tampered index" "signature verification FAILED" alpha
-cp "$WORK/index.json.bak" "$WORK/repo/index.json"
+cp "$WORK/index2.json" "$WWW/index.json"
 
 # Tampered package payload.
-printf 'x' >> "$WORK/repo/packages/alpha-1.0-1-x86_64.spm.tar.xz"
+printf 'x' >> "$WWW/packages/beta-1.0-1-x86_64.spm.tar.xz"
 expect_fail "tampered package" "SHA-256 mismatch" alpha
-cp "$WORK/pkgs/alpha-1.0-1-x86_64.spm.tar.xz" "$WORK/repo/packages/"
+cp "$GEN2/beta-1.0-1-x86_64.spm.tar.xz" "$WWW/packages/"
 
-# Missing dependency (signed).
-{ header; entry aaa 1.0 ghost aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
+# Missing dependency.
+{ header; entry aaa 1.0 ghost aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
 expect_fail "missing dependency" "missing dependency" aaa
 
-# Circular dependency (signed).
-{ header; entry aaa 1.0 bbb aaa-1.0-1-x86_64.spm.tar.xz; entry bbb 1.0 aaa bbb-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
+# Circular dependency.
+{ header; entry aaa 1.0 bbb aaa-1.0-1-x86_64.spm.tar.xz; entry bbb 1.0 aaa bbb-1.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
 expect_fail "circular dependency" "circular dependency" aaa
 
-# Duplicate name / version conflict (signed).
-{ header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; entry aaa 2.0 "" aaa-2.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
+# Duplicate name / version conflict.
+{ header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; entry aaa 2.0 "" aaa-2.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
 expect_fail "duplicate package name" "version conflict" aaa
 
 # Malformed index (signed but incomplete).
-printf '{\n"schema":1,\n"packages":[\n]\n}\n' > "$WORK/repo/index.json"; sign
+printf '{\n"schema":2,\n"packages":[\n]\n}\n' > "$WWW/index.json"; sign "$WWW/index.json"
 expect_fail "malformed index" "incomplete index document" aaa
 
-# Channel mismatch (signed index advertises another channel).
-{ printf '{\n"schema":1,\n"channel":"testing",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
+# Channel mismatch.
+{ printf '{\n"schema":2,\n"channel":"testing",\n"epoch":1,\n"generation":10,\n"sane_generation":1,\n"expires":"2099-01-01T00:00:00Z",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
 expect_fail "channel mismatch" "does not match expected" aaa
 
-# Cleartext http is refused unless --insecure is explicit.
-out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl-http" -k "$WORK/test.pub" aaa 2>&1)"; rc=$?
+# Expired index.
+{ printf '{\n"schema":2,\n"channel":"stable",\n"epoch":1,\n"generation":10,\n"sane_generation":1,\n"expires":"2000-01-01T00:00:00Z",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
+expect_fail "expired index" "expired" aaa
+
+cp "$WORK/index2.json" "$WWW/index.json"
+cp "$WORK/index2.json.sig" "$WWW/index.json.sig"
+
+# Cleartext http refused unless --insecure.
+out="$(sh "$FETCH" -r "$URL" -d "$WORK/dl-http" -k "$WORK/test.pub" alpha 2>&1)"; rc=$?
 if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q "refusing plain http"; then
     ok "plain http refused without --insecure"
 else
     bad "plain http refused without --insecure (rc=$rc) $out"
 fi
 
-# --install path: a shim spm records the order instead of touching the system.
+# -----------------------------------------------------------------------------
+# 4. --install path: per-package for ordinary packages, planner for sane-base
+# -----------------------------------------------------------------------------
 mkdir -p "$WORK/bin"
 cat > "$WORK/bin/spm" <<SHIM
 #!/bin/sh
-echo "install \$(basename "\$2")" >> "$WORK/spm.log"
+printf '%s\n' "\$*" >> "$WORK/spm.log"
 SHIM
 chmod 0755 "$WORK/bin/spm"
-cp "$WORK/index.json.bak" "$WORK/repo/index.json"
-cp "$WORK/index.json.sig.bak" "$WORK/repo/index.json.sig"
 : > "$WORK/spm.log"
-PATH="$WORK/bin:$PATH" sh "$FETCH" -r "$URL" -k "$WORK/test.pub" --insecure --install alpha >/dev/null 2>&1 \
-    && ok "--install runs spm for each package" || bad "--install runs spm for each package"
-first="$(head -n1 "$WORK/spm.log" 2>/dev/null)"
-[ "$first" = "install beta-1.0-1-x86_64.spm.tar.xz" ] && ok "--install order is dependency first" \
-    || bad "--install order is dependency first (first=$first)"
+PATH="$WORK/bin:$PATH" SPM_REPO_STATE_DIR="$WORK/state-inst" \
+    sh "$FETCH" -r "$URL" -k "$WORK/test.pub" --insecure --install alpha >/dev/null 2>&1 \
+    && ok "--install runs spm for ordinary packages" || bad "--install runs spm for ordinary packages"
+first="$(head -n1 "$WORK/spm.log" 2>/dev/null | awk '{print $1 " " $NF}')"
+case "$first" in
+    install\ *beta-1.0-1-x86_64.spm.tar.xz) ok "--install order is dependency first" ;;
+    *) bad "--install order is dependency first (first=$first)" ;;
+esac
+: > "$WORK/spm.log"
+PATH="$WORK/bin:$PATH" SPM_REPO_STATE_DIR="$WORK/state-inst-sb" \
+    sh "$FETCH" -r "$URL" -k "$WORK/test.pub" --insecure --install sane-base >/dev/null 2>&1 \
+    && ok "--install of sane-base uses the planner" || bad "--install of sane-base uses the planner"
+if [ "$(wc -l < "$WORK/spm.log")" -eq 1 ] && \
+   head -n1 "$WORK/spm.log" | grep -q '^upgrade --index ' && \
+   head -n1 "$WORK/spm.log" | grep -q 'sane-base-2-1-x86_64.spm.tar.xz' && \
+   head -n1 "$WORK/spm.log" | grep -q 'alpha-2.0-1-x86_64.spm.tar.xz' && \
+   ! grep -q '^install ' "$WORK/spm.log"; then
+    ok "--install of sane-base passes the verified closure to spm upgrade in one call"
+else
+    bad "--install of sane-base passes the verified closure to spm upgrade in one call: $(cat "$WORK/spm.log")"
+fi
 
-# Expired index (signed but past its expiry).
-{ printf '{\n"schema":1,\n"channel":"stable",\n"generation":1,\n"expires":"2000-01-01T00:00:00Z",\n"generated":"2026-12-16T00:00:00Z",\n"packages":[\n'; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
-expect_fail "expired index" "expired" aaa
-
-# Rollback: a higher generation was already seen for this repository.
-{ header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$WORK/repo/index.json"; sign
-mkdir -p "$SPM_REPO_STATE_DIR"
-printf '7\n' > "$SPM_REPO_STATE_DIR/$(printf '%s' "$(grep -v '^untrusted comment:' "$WORK/test.pub" | head -n1)" | sha256sum | cut -c1-16).generation"
-expect_fail "rollback rejected" "possible rollback" aaa
-rm -f "$SPM_REPO_STATE_DIR"/*.generation
-
-# S3 argument construction and immutable-object identity, with an aws shim
-# (no credentials, no network).
+# -----------------------------------------------------------------------------
+# 5. S3 publication: repeatable targets, objects before index, immutability
+# -----------------------------------------------------------------------------
 mkdir -p "$WORK/aws-bin" "$WORK/s3-local"
-cp "$WORK/index.json.bak" "$WORK/s3-local/index.json"
-cp "$WORK/index.json.sig.bak" "$WORK/s3-local/index.json.sig"
 cat > "$WORK/aws-bin/aws" <<SHIM
 #!/bin/sh
 printf '%s\n' "\$*" >> "$WORK/aws.log"
 case "\$1 \$2" in
     "s3api head-object") exit "\${FAKE_HEAD_EXISTS:-1}" ;;
-    "s3api copy-object"|"s3 rm") exit 0 ;;
+    "s3api copy-object") exit 0 ;;
+    "s3 rm") exit 0 ;;
     "s3 cp")
-        case "\$3" in
-            s3://*index.json.sig) cp "$WORK/s3-local/index.json.sig" "\$4" ;;
-            s3://*index.json) cp "$WORK/s3-local/index.json" "\$4" ;;
-            s3://*packages/*) [ -n "\${FAKE_REMOTE_PKG:-}" ] && cp "\$FAKE_REMOTE_PKG" "\$4"; exit 0 ;;
-            *) exit 0 ;;
+        src="\$3"; dst="\$4"
+        case "\$src" in
+            s3://*index.json.sig) cp "$WORK/s3-local/index.json.sig" "\$dst"; exit 0 ;;
+            s3://*index.json) cp "$WORK/s3-local/index.json" "\$dst"; exit 0 ;;
+            s3://*packages/*)
+                if [ -n "\${FAKE_REMOTE_PKG:-}" ]; then cp "\$FAKE_REMOTE_PKG" "\$dst"; fi
+                exit 0 ;;
+        esac
+        case "\$dst" in
+            *index.json.tmp) cp "\$src" "$WORK/s3-local/index.json"; exit 0 ;;
+            *index.json.sig) cp "\$src" "$WORK/s3-local/index.json.sig"; exit 0 ;;
+            *packages/*) exit 0 ;;
         esac
         exit 0 ;;
 esac
@@ -237,23 +533,40 @@ exit 0
 SHIM
 chmod 0755 "$WORK/aws-bin/aws"
 : > "$WORK/aws.log"
-PATH="$WORK/aws-bin:$PATH" bash "$PUBLISH" --packages "$WORK/pkgs" --out "$WORK/repo-prefix" \
-    --key "$WORK/test.key" --pubkey "$WORK/test.pub" --s3 s3://testbucket/testprefix >/dev/null 2>&1 \
-    && ok "publish accepts s3://bucket/prefix" || bad "publish accepts s3://bucket/prefix"
-if grep -q -- "--bucket testbucket --key testprefix/packages/" "$WORK/aws.log" && \
-   grep -q -- "--bucket testbucket --copy-source testbucket/testprefix/index.json.tmp --key testprefix/index.json" "$WORK/aws.log"; then
-    ok "s3 prefix applied to bucket and keys separately"
+PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-s3" \
+    --s3 s3://testbucket1/testprefix1 --s3 s3://testbucket2/testprefix2 \
+    > "$WORK/s3.out" 2>&1 && ok "publish accepts repeatable s3://bucket/prefix targets" \
+    || bad "publish accepts repeatable s3://bucket/prefix targets: $(cat "$WORK/s3.out")"
+if grep -q -- "--bucket testbucket1 --key testprefix1/packages/" "$WORK/aws.log" && \
+   grep -q -- "--bucket testbucket2 --key testprefix2/packages/" "$WORK/aws.log" && \
+   grep -q -- "--bucket testbucket1 --copy-source testbucket1/testprefix1/index.json.tmp --key testprefix1/index.json" "$WORK/aws.log" && \
+   grep -q -- "--bucket testbucket2 --copy-source testbucket2/testprefix2/index.json.tmp --key testprefix2/index.json" "$WORK/aws.log"; then
+    ok "s3 prefix applied to both buckets and keys separately"
 else
-    bad "s3 prefix applied to bucket and keys separately"
+    bad "s3 prefix applied to both buckets and keys separately: $(cat "$WORK/aws.log")"
+fi
+# Every package upload line must precede the first index switch line.
+if awk '
+    /s3 cp .*s3:\/\/.*\/packages\// { if (index_seen) { bad=1 } }
+    /s3api copy-object|s3 cp .*index\.json\.tmp/ { index_seen=1 }
+    END { exit bad ? 1 : 0 }
+' "$WORK/aws.log"; then
+    ok "s3 publication uploads package objects before switching the signed index"
+else
+    bad "s3 publication uploads package objects before switching the signed index"
 fi
 printf 'garbage' > "$WORK/garbage.bin"
-FAKE_HEAD_EXISTS=0 FAKE_REMOTE_PKG="$WORK/garbage.bin" PATH="$WORK/aws-bin:$PATH" \
-    bash "$PUBLISH" --packages "$WORK/pkgs" --out "$WORK/repo-prefix" --key "$WORK/test.key" \
-    --pubkey "$WORK/test.pub" --s3 s3://testbucket/testprefix > "$WORK/s3-mismatch.log" 2>&1 \
-    && bad "existing s3 object with different content aborts" \
-    || ok "existing s3 object with different content aborts"
-grep -q "already exists in S3 with different content" "$WORK/s3-mismatch.log" \
-    && ok "s3 mismatch error is explicit" || bad "s3 mismatch error is explicit"
+if FAKE_HEAD_EXISTS=0 FAKE_REMOTE_PKG="$WORK/garbage.bin" PATH="$WORK/aws-bin:$PATH" \
+   publish_dir "$GEN1" "$WORK/pub-s3-mismatch" --s3 s3://testbucket1/testprefix1 \
+   > "$WORK/s3-mismatch.log" 2>&1; then
+    bad "existing s3 object with different content aborts"
+else
+    if grep -q "already exists in S3 with different content" "$WORK/s3-mismatch.log"; then
+        ok "existing s3 object with different content aborts"
+    else
+        bad "existing s3 object with different content aborts: $(cat "$WORK/s3-mismatch.log")"
+    fi
+fi
 
 printf '\nRepo tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

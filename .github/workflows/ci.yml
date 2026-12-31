@@ -158,6 +158,9 @@ jobs:
       - name: SPM dependency grammar, comparator and resolver tests (issue 123)
         run: bash ./scripts/test-spm-deps.sh
 
+      - name: Sane-base manifest, meta-package, world and upgrade planner tests (issue 124)
+        run: bash ./scripts/test-sane-base.sh
+
       - name: ASan+UBSan parser fuzz harness
         run: sh ./scripts/fuzz-parsers.sh
 

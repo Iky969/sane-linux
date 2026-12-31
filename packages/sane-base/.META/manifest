@@ -1,0 +1,21 @@
+# S.A.N.E sane-base manifest -- single source of truth for direct members.
+#
+# generation is the monotonic sane-base generation number (package version).
+# It must increase whenever the flattened exact closure changes.
+# Each member line is:
+#   member|<name>|<exact-version-release>|<category>|<reason>
+# Only direct roots are listed here; the transitive closure is computed from
+# package metadata by scripts/sane-base-gen.sh and flattened into .META/depends.
+generation=1
+arch=x86_64
+
+member|kernel|6.6.134-1|boot|Linux kernel required to boot the installed system
+member|ninit|1.2.0-2|boot|PID 1 init and service supervision
+member|limine-static|12.9.6-1|boot|Bootloader binaries used by installer and target boot path
+member|disk-tools|1.0.0-1|filesystem-recovery|GPT partitioning and ext4/FAT32 filesystem tools for install and recovery
+member|musl|1.2.5-1|runtime|C library runtime for dynamically linked base components
+member|busybox|1.36.1-1|shell-core|Static shell and core utilities
+member|spm|1.3.0-2|package-management|Offline-first package manager and transaction recovery
+member|doas|6.8.2-1|privilege|Privilege escalation utility for administrative login
+member|curl|8.11.0-1|network-download|HTTPS client required for repository updates
+member|ca-certificates|20260816ubuntu0.26.04.2-1|network-download|Trusted CA bundle required for TLS verification

@@ -13,7 +13,7 @@
 # or the script fails closed - it never falls back to unverified data.
 #
 # Usage: fetch-repo.sh [-r REPO_URL]... [-d DEST_DIR] [-k PUBKEY] [-c CHANNEL]
-#                      [--insecure] [--install] PKG...
+#                      [--insecure] [--install] [--allow-downgrade] PKG...
 set -eu
 
 REPO_URL="https://spm-repo-sane.s3.ap-southeast-2.amazonaws.com"
@@ -23,9 +23,10 @@ PUBKEY=""
 CHANNEL="stable"
 INSECURE=0
 DO_INSTALL=0
+ALLOW_DOWNGRADE=0
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 
-usage() { sed -n '2,17p' "$0"; }
+usage() { sed -n '2,16p' "$0"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -40,6 +41,7 @@ while [ $# -gt 0 ]; do
             shift 2 ;;
         --insecure) INSECURE=1; shift ;;
         --install) DO_INSTALL=1; shift ;;
+        --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) printf 'ERROR: unknown option: %s\n' "$1" >&2; exit 1 ;;
         *) break ;;
@@ -160,9 +162,30 @@ awk -v roots="$*" -v expected_channel="$CHANNEL" \
 
 [ -s "$ORDER" ] || { printf 'ERROR: resolver produced no packages\n' >&2; exit 1; }
 
-# 2b. Freshness and rollback protection (policy, only on a verified index).
+# 2b. Freshness and replay protection (policy, only on a verified index).
+# Schema 2 binds the replay identity to (epoch, generation) and records the
+# sane-base generation it points at. Legacy schema 1 has only generation.
+schema="$(sed -n 's/^"schema":\([0-9][0-9]*\),$/\1/p' "$TMP/index.json" | head -n1)"
 generation="$(sed -n 's/^"generation":\([1-9][0-9]*\),$/\1/p' "$TMP/index.json" | head -n1)"
 expires="$(sed -n 's/^"expires":"\([0-9T:Z-]*\)",$/\1/p' "$TMP/index.json" | head -n1)"
+epoch=0
+sane_generation=0
+case "$schema" in
+    1)
+        ;;
+    2)
+        epoch="$(sed -n 's/^"epoch":\([1-9][0-9]*\),$/\1/p' "$TMP/index.json" | head -n1)"
+        sane_generation="$(sed -n 's/^"sane_generation":\([0-9][0-9]*\),$/\1/p' "$TMP/index.json" | head -n1)"
+        if [ -z "$epoch" ] || [ -z "$sane_generation" ]; then
+            printf 'ERROR: schema 2 index has no epoch/sane_generation\n' >&2
+            exit 1
+        fi
+        ;;
+    *)
+        printf 'ERROR: unsupported index schema version: %s\n' "${schema:-missing}" >&2
+        exit 1
+        ;;
+esac
 if [ -z "$generation" ] || [ -z "$expires" ]; then
     printf 'ERROR: index has no generation/expires\n' >&2
     exit 1
@@ -183,31 +206,80 @@ if [ -z "$STATE_DIR" ]; then
 fi
 mkdir -p "$STATE_DIR" || { printf 'ERROR: cannot create state dir %s\n' "$STATE_DIR" >&2; exit 1; }
 # Keyed by the signing key, not the mirror URL: switching mirrors must not
-# reset the downgrade protection. One key per repository is assumed (a shared
-# key shares the generation floor); use a separate SPM_REPO_STATE_DIR for
-# unrelated repos signed by the same key until the index carries a repo id.
+# reset replay protection. One key per repository is assumed; use a separate
+# SPM_REPO_STATE_DIR for unrelated repos signed by the same key.
 PUBKEY_LINE="$(grep -v -e '^untrusted comment:' -e '^$' "$PUBKEY" | head -n1)"
 [ -n "$PUBKEY_LINE" ] || { printf 'ERROR: cannot read the public key from %s\n' "$PUBKEY" >&2; exit 1; }
-STATE_FILE="$STATE_DIR/$(printf '%s' "$PUBKEY_LINE" | sha256sum | cut -c1-16).generation"
-# Upgrading from the URL-keyed layout must not reset the floor: read the legacy
-# file too and keep the higher generation.
-LEGACY_STATE_FILE="$STATE_DIR/$(printf '%s' "$REPO_URL" | sha256sum | cut -c1-16).generation"
-last_generation=0
-for state_candidate in "$STATE_FILE" "$LEGACY_STATE_FILE"; do
+KEY_ID="$(printf '%s' "$PUBKEY_LINE" | sha256sum | cut -c1-16)"
+STATE_FILE="$STATE_DIR/$KEY_ID.state"
+LEGACY_STATE_FILE="$STATE_DIR/$KEY_ID.generation"
+LEGACY_URL_FILE="$STATE_DIR/$(printf '%s' "$REPO_URL" | sha256sum | cut -c1-16).generation"
+# Upgrading from the old integer-only generation files must not reset the
+# floor. They are kept as a monotonic generation floor for compatibility.
+legacy_floor=0
+for state_candidate in "$LEGACY_STATE_FILE" "$LEGACY_URL_FILE"; do
     [ -f "$state_candidate" ] || continue
     seen="$(cat "$state_candidate")"
     case "$seen" in
         ""|*[!0-9]*) printf 'ERROR: corrupt generation state %s\n' "$state_candidate" >&2; exit 1 ;;
     esac
-    [ "$seen" -gt "$last_generation" ] && last_generation="$seen"
+    [ "$seen" -gt "$legacy_floor" ] && legacy_floor="$seen"
 done
-if [ "$generation" -lt "$last_generation" ]; then
+index_sha256="$(sha256sum "$TMP/index.json" | cut -d' ' -f1)"
+seen_epoch=0; seen_gen=0; seen_sane=0; seen_sha=""
+if [ -f "$STATE_FILE" ]; then
+    while IFS= read -r state_line || [ -n "$state_line" ]; do
+        [ -n "$state_line" ] || { printf 'ERROR: corrupt replay state %s\n' "$STATE_FILE" >&2; exit 1; }
+        state_key="${state_line%%=*}"
+        state_val="${state_line#*=}"
+        [ "$state_key" != "$state_line" ] || { printf 'ERROR: corrupt replay state %s\n' "$STATE_FILE" >&2; exit 1; }
+        case "$state_key" in
+            epoch|generation|sane_generation)
+                case "$state_val" in ""|*[!0-9]*) printf 'ERROR: corrupt replay state %s\n' "$STATE_FILE" >&2; exit 1 ;; esac
+                ;;
+            index_sha256)
+                case "$state_val" in ""|*[!0-9a-f]*) printf 'ERROR: corrupt replay state %s\n' "$STATE_FILE" >&2; exit 1 ;; esac
+                ;;
+            *) printf 'ERROR: corrupt replay state %s\n' "$STATE_FILE" >&2; exit 1 ;;
+        esac
+        case "$state_key" in
+            epoch) seen_epoch="$state_val" ;;
+            generation) seen_gen="$state_val" ;;
+            sane_generation) seen_sane="$state_val" ;;
+            index_sha256) seen_sha="$state_val" ;;
+        esac
+    done < "$STATE_FILE"
+    [ -n "$seen_sha" ] || { printf 'ERROR: corrupt replay state %s\n' "$STATE_FILE" >&2; exit 1; }
+fi
+if [ "$generation" -lt "$legacy_floor" ]; then
     printf 'ERROR: possible rollback: index generation %s is older than last seen %s\n' \
-        "$generation" "$last_generation" >&2
+        "$generation" "$legacy_floor" >&2
     exit 1
 fi
-printf '%s\n' "$generation" > "$STATE_FILE.new"
+if [ -f "$STATE_FILE" ]; then
+    if [ "$epoch" -lt "$seen_epoch" ] || [ "$generation" -lt "$seen_gen" ]; then
+        printf 'ERROR: possible rollback: index epoch %s generation %s is older than last seen epoch %s generation %s\n' \
+            "$epoch" "$generation" "$seen_epoch" "$seen_gen" >&2
+        exit 1
+    fi
+    if [ "$generation" -eq "$seen_gen" ]; then
+        if [ "$epoch" != "$seen_epoch" ] || [ "$sane_generation" != "$seen_sane" ] || \
+           [ "$index_sha256" != "$seen_sha" ]; then
+            printf 'ERROR: possible rollback: index generation %s was already seen with different epoch/sane-base content\n' \
+                "$generation" >&2
+            exit 1
+        fi
+    fi
+fi
+{
+    printf 'epoch=%s\n' "$epoch"
+    printf 'generation=%s\n' "$generation"
+    printf 'sane_generation=%s\n' "$sane_generation"
+    printf 'index_sha256=%s\n' "$index_sha256"
+} > "$STATE_FILE.new" || { printf 'ERROR: cannot write replay state %s\n' "$STATE_FILE" >&2; exit 1; }
 mv -f "$STATE_FILE.new" "$STATE_FILE"
+printf '%s\n' "$generation" > "$LEGACY_STATE_FILE.new" || { printf 'ERROR: cannot write generation state %s\n' "$LEGACY_STATE_FILE" >&2; exit 1; }
+mv -f "$LEGACY_STATE_FILE.new" "$LEGACY_STATE_FILE"
 
 # 4. Download every package into private staging and verify it against the
 # signed index. Verified files are only exposed after the whole set is good,
@@ -247,12 +319,31 @@ if [ -n "$DEST_DIR" ]; then
     cp -f "$DL_DIR"/* "$DEST_DIR/"
 fi
 
-# 5. Optional install in dependency order (spm keeps doing its own checks).
+# 5. Optional install. A sane-base generation is applied through spm's
+# persisted planner (one lock, target plan, sane-base recorded last); ordinary
+# packages keep the dependency-first per-package path.
 if [ "$DO_INSTALL" -eq 1 ]; then
     command -v spm >/dev/null 2>&1 || { printf 'ERROR: spm not found in PATH\n' >&2; exit 1; }
+    has_sane_base=0
     while IFS="$(printf '\t')" read -r name file sha version; do
-        printf 'Installing %s %s\n' "$name" "$version"
-        spm install "$DL_DIR/$(basename "$file")"
+        if [ "$name" = "sane-base" ]; then has_sane_base=1; fi
     done < "$ORDER"
+    if [ "$has_sane_base" -eq 1 ]; then
+        printf 'Installing sane-base generation via persisted planner (%s package(s))\n' "$(wc -l < "$ORDER")"
+        set --
+        while IFS="$(printf '\t')" read -r name file sha version; do
+            set -- "$@" "$DL_DIR/$(basename "$file")"
+        done < "$ORDER"
+        if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
+            spm upgrade --index "$TMP/index.json" --allow-downgrade "$@"
+        else
+            spm upgrade --index "$TMP/index.json" "$@"
+        fi
+    else
+        while IFS="$(printf '\t')" read -r name file sha version; do
+            printf 'Installing %s %s\n' "$name" "$version"
+            spm install "$DL_DIR/$(basename "$file")"
+        done < "$ORDER"
+    fi
 fi
 printf 'Done: %d package(s) verified in %s\n' "$(wc -l < "$ORDER")" "${DEST_DIR:-private staging}"

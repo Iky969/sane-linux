@@ -289,7 +289,7 @@ run_boot_test() {
         fi
 
         if [ "$service_detected" -eq 0 ]; then
-            if grep -qiE "started sane-hello|started hello|started console|started firstboot|=== S\.A\.N\.E Linux first boot ===|Hello from S.A.N.E Linux" "$console_log" 2>/dev/null; then
+            if grep -qiE "started sane-hello|started hello|started console|started firstboot|started boot-success|=== S\.A\.N\.E Linux first boot ===|Hello from S.A.N.E Linux" "$console_log" 2>/dev/null; then
                 service_detected=1
                 service_ms=$(mark_elapsed)
             fi
@@ -341,7 +341,7 @@ run_boot_test() {
 
     if [ "$service_detected" -eq 1 ]; then
         local matched_svc
-        matched_svc=$(grep -oE "started sane-hello|started hello|started console|started firstboot|=== S\.A\.N\.E Linux first boot ===|Hello from S.A.N.E Linux" "$console_log" 2>/dev/null | head -n 1 || echo "service")
+        matched_svc=$(grep -oE "started sane-hello|started hello|started console|started firstboot|started boot-success|=== S\.A\.N\.E Linux first boot ===|Hello from S.A.N.E Linux" "$console_log" 2>/dev/null | head -n 1 || echo "service")
         printf '  [ OK ]   Execution of service verified: "%s" (%s ms)\n' "$matched_svc" "$service_ms"
     else
         printf '  [FAIL] Execution of hello service or console shell (NOT FOUND)\n'
@@ -471,7 +471,7 @@ archive_test_results() {
         bios_timings_md="- **switch_root to /dev/vda2**: ${bios_switch_root_ms}
 - **ninit PID 1 startup banner**: ${bios_banner_ms}
 - **ninit main loop ready**: ${bios_ready_ms}
-- **Service execution (sane-hello / console)**: ${bios_service_ms}
+- **Service execution (firstboot / console)**: ${bios_service_ms}
 - **Kernel panic check**: ${bios_panic}"
     fi
 
@@ -484,7 +484,7 @@ archive_test_results() {
         uefi_timings_md="- **switch_root to /dev/vda2**: ${uefi_switch_root_ms}
 - **ninit PID 1 startup banner**: ${uefi_banner_ms}
 - **ninit main loop ready**: ${uefi_ready_ms}
-- **Service execution (sane-hello / console)**: ${uefi_service_ms}
+- **Service execution (firstboot / console)**: ${uefi_service_ms}
 - **Kernel panic check**: ${uefi_panic}"
     fi
 

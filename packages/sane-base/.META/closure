@@ -1,0 +1,11 @@
+direct	busybox	1.36.1-1	shell-core	Static shell and core utilities
+direct	ca-certificates	20260816ubuntu0.26.04.2-1	network-download	Trusted CA bundle required for TLS verification
+direct	curl	8.11.0-1	network-download	HTTPS client required for repository updates
+direct	disk-tools	1.0.0-1	filesystem-recovery	GPT partitioning and ext4/FAT32 filesystem tools for install and recovery
+direct	doas	6.8.2-1	privilege	Privilege escalation utility for administrative login
+direct	kernel	6.6.134-1	boot	Linux kernel required to boot the installed system
+direct	limine-static	12.9.6-1	boot	Bootloader binaries used by installer and target boot path
+direct	musl	1.2.5-1	runtime	C library runtime for dynamically linked base components
+direct	ninit	1.2.0-2	boot	PID 1 init and service supervision
+direct	spm	1.3.0-2	package-management	Offline-first package manager and transaction recovery
+transitive	libressl	3.9.2-1	via=curl

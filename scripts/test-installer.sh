@@ -380,25 +380,35 @@ if grep -E -q "console:respawn:cttyhack (/bin/sh -i|/sbin/getty)" "$MNT_TMP/root
    ! grep -q "^firstboot:.*exec /bin/sh -i" "$MNT_TMP/root/etc/init.conf" && \
    grep -qF "spm-recover:once:/usr/bin/spm recover:requires=reliability:on_fail=rescue:timeout=0" "$MNT_TMP/root/etc/init.conf" && \
    grep -qF "recovery:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-account-recovery':requires=spm-recover:on_fail=rescue:timeout=0" "$MNT_TMP/root/etc/init.conf" && \
+   grep -qF "boot-success:once:/bin/sh -c 'mkdir -p /run; printf boot-success > /run/sane-boot-success; /usr/bin/spm status >/dev/null 2>&1 || true':requires=firstboot:on_fail=none:timeout=10" "$MNT_TMP/root/etc/init.conf" && \
    grep -Eq "^network:respawn:.*sane-net dhcp -f eth0.*:requires=firstboot$" "$MNT_TMP/root/etc/init.conf"; then
     pass "Rootfs /etc/init.conf configured cleanly (spm-recover gate, firstboot on_fail=rescue, supervised network)"
 else
     die "Rootfs /etc/init.conf failed wiring check"
 fi
 
-# Check SPM database records and sane-hello binary execution
+# Check SPM database records: sane-base generation closure, world root-only,
+# and the installed package manager executing inside the target rootfs.
 spm_installed="$(ls "$MNT_TMP/root/var/lib/spm/installed/" 2>/dev/null || true)"
-if echo "$spm_installed" | grep -q "ninit" && echo "$spm_installed" | grep -q "busybox" && echo "$spm_installed" | grep -q "sane-hello"; then
-    pass "SPM database verified (ninit, busybox, sane-hello, and base packages registered)"
+if echo "$spm_installed" | grep -q "^sane-base$" && \
+   echo "$spm_installed" | grep -q "^ninit$" && \
+   echo "$spm_installed" | grep -q "^busybox$" && \
+   grep -qx 'type=meta' "$MNT_TMP/root/var/lib/spm/installed/sane-base/package"; then
+    pass "SPM database verified (sane-base type=meta and generation closure registered)"
 else
-    die "SPM database missing base packages: $spm_installed"
+    die "SPM database missing sane-base generation packages: $spm_installed"
 fi
-[ -x "$MNT_TMP/root/usr/bin/sane-hello" ] || die "Rootfs missing /usr/bin/sane-hello"
-hello_out="$(chroot "$MNT_TMP/root" /usr/bin/sane-hello 2>&1 || true)"
-if echo "$hello_out" | grep -q "Hello from S.A.N.E Linux!"; then
-    pass "Installed sane-hello binary executes cleanly inside target rootfs"
+if [ "$(cat "$MNT_TMP/root/var/lib/spm/world" 2>/dev/null)" = "sane-base" ]; then
+    pass "Installed world contains only sane-base"
 else
-    die "Installed sane-hello failed inside target rootfs: $hello_out"
+    die "Installed world is not root-only: $(cat "$MNT_TMP/root/var/lib/spm/world" 2>/dev/null)"
+fi
+[ -x "$MNT_TMP/root/usr/bin/spm" ] || die "Rootfs missing /usr/bin/spm"
+spm_out="$(chroot "$MNT_TMP/root" /usr/bin/spm --version 2>&1 || true)"
+if echo "$spm_out" | grep -q "^spm 1\."; then
+    pass "Installed spm executes cleanly inside target rootfs"
+else
+    die "Installed spm failed inside target rootfs: $spm_out"
 fi
 
 umount "$MNT_TMP/boot"
@@ -463,7 +473,7 @@ else
                 if grep -qiE "main loop ready|ninit.*ready" "$log_file"; then
                     ninit_ok=1
                 fi
-                if grep -qiE "started firstboot|=== S\.A\.N\.E Linux first boot ===|started console|started sane-hello|Hello from S.A.N.E Linux" "$log_file"; then
+                if grep -qiE "started firstboot|started boot-success|=== S\.A\.N\.E Linux first boot ===|started console|started sane-hello|Hello from S.A.N.E Linux" "$log_file"; then
                     service_ok=1
                 fi
                 if [ "$switch_root_ok" -eq 1 ] && [ "$ninit_ok" -eq 1 ] && [ "$service_ok" -eq 1 ]; then

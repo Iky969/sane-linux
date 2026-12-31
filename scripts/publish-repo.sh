@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
 # Publish distro/packages/*.spm.tar.xz into the SANE package repository.
 #
-# Always builds and signs the index locally into a staging directory; uploads
-# to S3 only when --s3 is given. Publish order is packages first, index last,
-# and the index is switched in with an atomic S3 copy (or rename locally).
+# Schema 2 index: versioned constraints, package epoch/type and a paired
+# epoch/generation replay identity plus sane_generation (the sane-base
+# generation, or 0 when no sane-base package is in the set).
+#
+# Publish order: immutable package objects first, signed index last.  The
+# signing key never enters the repository.
 #
 # Usage:
-#   scripts/publish-repo.sh [--packages DIR] [--out DIR] [--s3 s3://bucket[/prefix]]
-#                           [--channel stable] [--generation N] [--expires-days 90]
+#   scripts/publish-repo.sh [--packages DIR] [--out DIR] [--manifest FILE]
+#                           [--s3 s3://bucket[/prefix]]... [--channel stable]
+#                           [--epoch N] [--generation N] [--expires-days 90]
 #                           [--key ~/.config/sane/minisign.key]
 #                           [--pubkey scripts/repo/minisign.pub]
 #
-# The signing key never enters the repository. The matching public key is
-# scripts/repo/minisign.pub and is what fetch-repo.sh trusts.
+# --s3 is repeatable so both configured SPM buckets can be updated in one
+# publication.  Remote generation rollback is deliberately unsupported in v1:
+# rollback uses a caller-retained local snapshot of the generation archives.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 PACKAGES_DIR="$REPO_ROOT/distro/packages"
 OUT_DIR="$REPO_ROOT/distro/repo"
-S3_TARGET=""
+MANIFEST_FILE="$REPO_ROOT/packages/sane-base/sane-base.manifest"
+S3_TARGETS=()
 CHANNEL="stable"
 GENERATION=""
+EPOCH=""
 EXPIRES_DAYS=90
 SIGNING_KEY="${SIGNING_KEY:-$HOME/.config/sane/minisign.key}"
 PUBKEY="$REPO_ROOT/scripts/repo/minisign.pub"
@@ -29,13 +36,15 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --packages) PACKAGES_DIR="$2"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
-        --s3) S3_TARGET="$2"; shift 2 ;;
+        --manifest) MANIFEST_FILE="$2"; shift 2 ;;
+        --s3) S3_TARGETS+=("$2"); shift 2 ;;
         --channel) CHANNEL="$2"; shift 2 ;;
+        --epoch) EPOCH="$2"; shift 2 ;;
         --generation) GENERATION="$2"; shift 2 ;;
         --expires-days) EXPIRES_DAYS="$2"; shift 2 ;;
         --key) SIGNING_KEY="$2"; shift 2 ;;
         --pubkey) PUBKEY="$2"; shift 2 ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
         *) printf 'ERROR: unknown argument: %s\n' "$1" >&2; exit 1 ;;
     esac
 done
@@ -43,203 +52,490 @@ done
 case "$CHANNEL" in
     ""|*[!a-z0-9-]*) printf 'ERROR: invalid channel: %s\n' "$CHANNEL" >&2; exit 1 ;;
 esac
-
-bucket=""
-key_prefix=""
-if [ -n "$S3_TARGET" ]; then
-    s3_target="${S3_TARGET%/}"
-    s3_path="${s3_target#s3://}"
-    bucket="${s3_path%%/*}"
-    [ "$s3_path" != "$bucket" ] && key_prefix="${s3_path#*/}/"
-    [ -n "$bucket" ] || { printf 'ERROR: invalid --s3 target: %s\n' "$S3_TARGET" >&2; exit 1; }
-fi
+for n in "$GENERATION" "$EPOCH"; do
+    case "$n" in
+        ""|0|*[!0-9]*) [ -n "$n" ] && { printf 'ERROR: generation/epoch must be a positive integer\n' >&2; exit 1; } ;;
+    esac
+done
+case "$EXPIRES_DAYS" in
+    ""|0|*[!0-9]*) printf 'ERROR: --expires-days must be a positive integer\n' >&2; exit 1 ;;
+esac
 
 command -v minisign >/dev/null 2>&1 || { printf 'ERROR: minisign is required\n' >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { printf 'ERROR: tar is required\n' >&2; exit 1; }
 [ -f "$SIGNING_KEY" ] || { printf 'ERROR: signing key not found: %s\n' "$SIGNING_KEY" >&2; exit 1; }
 [ -d "$PACKAGES_DIR" ] || { printf 'ERROR: packages dir not found: %s\n' "$PACKAGES_DIR" >&2; exit 1; }
+if [ "${#S3_TARGETS[@]}" -gt 0 ]; then
+    command -v aws >/dev/null 2>&1 || { printf 'ERROR: aws CLI is required for --s3\n' >&2; exit 1; }
+fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/packages"
 
-# 1. Collect and validate package metadata from private staged copies: hash
-#    and inspect the same bytes that get published, never the live input path.
-declare -A entry_line=() entry_canon=() entry_name=()
-for archive in "$PACKAGES_DIR"/*.spm.tar.xz; do
-    [ -e "$archive" ] || continue
+# Resolver helper: same grammar/comparator as spm and sane-base-gen.
+RESOLVE_HELPER=""
+if [ -n "${SPM_RESOLVE_HELPER:-}" ] && [ -x "$SPM_RESOLVE_HELPER" ]; then
+    RESOLVE_HELPER="$SPM_RESOLVE_HELPER"
+elif [ -x "$REPO_ROOT/packages/spm/x/usr/libexec/spm-resolve" ]; then
+    RESOLVE_HELPER="$REPO_ROOT/packages/spm/x/usr/libexec/spm-resolve"
+elif [ -f "$REPO_ROOT/packages/spm/spm-resolve.c" ] && command -v "${CC:-cc}" >/dev/null 2>&1; then
+    RESOLVE_HELPER="$STAGE/spm-resolve"
+    "${CC:-cc}" -O2 -Wall -Wextra -Werror -std=c11 \
+        "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$RESOLVE_HELPER" || {
+        printf 'ERROR: cannot build spm-resolve helper for publication checks\n' >&2; exit 1; }
+else
+    printf 'ERROR: spm-resolve helper required for publication checks\n' >&2; exit 1
+fi
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+# S3 target decomposition (bucket/prefix per target).
+S3_BUCKETS=(); S3_PREFIXES=()
+for target in "${S3_TARGETS[@]}"; do
+    t="${target%/}"
+    p="${t#s3://}"
+    b="${p%%/*}"
+    [ "$b" != "$t" ] && [ -n "$b" ] || die "invalid --s3 target: $target"
+    case "$t" in s3://*) ;; *) die "invalid --s3 target: $target" ;; esac
+    if [ "$p" = "$b" ]; then pref=""; else pref="${p#*/}/"; fi
+    S3_BUCKETS+=("$b"); S3_PREFIXES+=("$pref")
+done
+
+# Read a previous index document into shell-friendly key=value facts.
+# Prints HEADER (schema, epoch, generation, sane_generation) and PACKAGE lines:
+#   PACKAGE<TAB>name<TAB>epoch<TAB>version-release<TAB>arch<TAB>sha256<TAB>depends
+parse_index_summary() {
+    awk '
+    function val(body,key, re,s) {
+        re = "\"" key "\":\"[^\"]*\""
+        if (!match(body,re)) return ""
+        s=substr(body,RSTART,RLENGTH); sub("^\"" key "\":\"","",s); sub("\"$","",s); return s
+    }
+    NR==1 { next }
+    /^"schema":/ { s=$0; sub(/^"schema":/,"",s); sub(/,$/,"",s); schema=s+0 }
+    /^"epoch":/ { s=$0; sub(/^"epoch":/,"",s); sub(/,$/,"",s); epoch=s+0 }
+    /^"generation":/ { s=$0; sub(/^"generation":/,"",s); sub(/,$/,"",s); gener=s+0 }
+    /^"sane_generation":/ { s=$0; sub(/^"sane_generation":/,"",s); sub(/,$/,"",s); sgen=s+0 }
+    /^\{/ {
+        line=$0; sub(/},?$/,"",line); body=substr(line,2)
+        n=val(body,"name"); if (n=="") next
+        v=val(body,"version"); r=val(body,"release"); e=val(body,"epoch")
+        if (e=="") e="0"
+        a=val(body,"arch"); sha=val(body,"sha256"); dep=val(body,"depends")
+        print "PACKAGE\t" n "\t" e "\t" v "-" r "\t" a "\t" sha "\t" dep
+    }
+    END { printf "HEADER\t%d\t%d\t%d\t%d\n", schema+0, epoch+0, gener+0, sgen+0 }
+    ' "$1"
+}
+
+prev_index=""
+prev_gen=0; prev_epoch=0; prev_schema=0; prev_sane_gen=0
+# Gather a previous index from local output and every S3 target.  The highest
+# previous replay generation is the floor; reading all targets keeps the two
+# buckets from diverging in generation.
+PREV_CANDIDATES=()
+if [ -f "$OUT_DIR/index.json" ]; then PREV_CANDIDATES+=("$OUT_DIR/index.json"); fi
+for i in "${!S3_BUCKETS[@]}"; do
+    b="${S3_BUCKETS[$i]}"; pref="${S3_PREFIXES[$i]}"
+    prev_file="$STAGE/prev-s3-$i.json"
+    if aws s3 cp "s3://$b/${pref}index.json" "$prev_file" --only-show-errors 2>/dev/null; then
+        PREV_CANDIDATES+=("$prev_file")
+    fi
+done
+for prev in "${PREV_CANDIDATES[@]}"; do
+    summary="$(parse_index_summary "$prev" 2>/dev/null || true)"
+    hdr="$(printf '%s\n' "$summary" | awk -F'\t' '$1=="HEADER" {print $4" "$3" "$2" "$5}')"
+    [ -n "$hdr" ] || continue
+    read -r pg pe psch psg <<< "$hdr"
+    if [ "$pg" -gt "$prev_gen" ] || { [ "$pg" -eq "$prev_gen" ] && [ "$pe" -gt "$prev_epoch" ]; }; then
+        prev_gen="$pg"; prev_epoch="$pe"; prev_schema="$psch"; prev_index="$prev"; prev_sane_gen="$psg"
+    fi
+done
+# Local publisher state is an extra guard against reusing a generation after
+# the live index was removed or rolled back on disk.
+STATE_FILE="$OUT_DIR/.publish-state"
+state_gen=0; state_epoch=0; state_sane_gen=0
+state_prev_non_sane=""; state_prev_sane_sha=""
+if [ -f "$STATE_FILE" ]; then
+    state_gen="$(sed -n 's/^generation=//p' "$STATE_FILE" | head -n1)"; state_gen="${state_gen:-0}"
+    state_epoch="$(sed -n 's/^epoch=//p' "$STATE_FILE" | head -n1)"; state_epoch="${state_epoch:-0}"
+    state_sane_gen="$(sed -n 's/^sane_generation=//p' "$STATE_FILE" | head -n1)"; state_sane_gen="${state_sane_gen:-0}"
+    state_prev_non_sane="$(sed -n 's/^component=//p' "$STATE_FILE" | LC_ALL=C sort)"
+    state_prev_sane_sha="$(sed -n 's/^sane_base_sha256=//p' "$STATE_FILE" | head -n1)"
+    if [ "$state_gen" -gt "$prev_gen" ] || { [ "$state_gen" -eq "$prev_gen" ] && [ "$state_epoch" -gt "$prev_epoch" ]; }; then
+        prev_gen="$state_gen"; prev_epoch="$state_epoch"; prev_sane_gen="$state_sane_gen"; prev_index=""
+    fi
+fi
+
+# 1. Collect and validate package metadata from private staged copies.
+declare -A entry_line=() entry_canon=() entry_name=() entry_sha=()
+declare -A m_name=() m_version=() m_release=() m_epoch=() m_arch=() m_base=() m_type=() m_depends=() m_generation=()
+shopt -s nullglob
+archives=("$PACKAGES_DIR"/*.spm.tar.xz)
+shopt -u nullglob
+[ "${#archives[@]}" -gt 0 ] || die "no .spm.tar.xz packages in $PACKAGES_DIR"
+
+for archive in "${archives[@]}"; do
+    [ -f "$archive" ] || continue
     archive_name="$(basename "$archive")"
+    case "$archive_name" in *$'\t'*|*$'\n'*|*$'\r'*) die "unsafe archive filename: $archive_name" ;; esac
     staged="$STAGE/incoming-$archive_name"
-    cp "$archive" "$staged"
+    cp "$archive" "$staged" || die "cannot copy $archive"
     archive_sha256="$(sha256sum "$staged" | cut -d' ' -f1)"
-    meta="$(tar -xOf "$staged" ./.META/package 2>/dev/null)" || {
-        printf 'ERROR: cannot read .META/package from %s\n' "$archive" >&2; exit 1; }
-    get() { printf '%s\n' "$meta" | sed -n "s/^$1=//p" | head -n1; }
-    name="$(get name)"; version="$(get version)"; release="$(get release)"
-    arch="$(get arch)"; base="$(get base)"
-    # Normalize dependency lines the way the builder and spm do (trim, drop empties).
-    depends="$(tar -xOf "$staged" ./.META/depends 2>/dev/null | tr -d '\r' \
-        | awk '{ gsub(/^[ \t]+|[ \t]+$/, ""); if ($0 != "") print }' \
-        | tr '\n' ',' | sed 's/,$//')" || true
-    base="${base:-false}"
-    for value in "$name" "$version" "$release" "$arch" "$base"; do
+    tar -xOf "$staged" ./.META/package > "$STAGE/meta" 2>/dev/null || die "cannot read .META/package from $archive"
+    "$RESOLVE_HELPER" validate-manifest "$STAGE/meta" >/dev/null 2>&1 || die "invalid .META/package in $archive"
+    get() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n1 | tr -d '\r'; }
+    meta_content="$(cat "$STAGE/meta")"
+    name="$(get "$meta_content" name)"
+    raw_version="$(get "$meta_content" version)"
+    release="$(get "$meta_content" release)"; release="${release:-1}"
+    epoch_field="$(get "$meta_content" epoch)"
+    arch="$(get "$meta_content" arch)"
+    base="$(get "$meta_content" base)"; base="${base:-false}"
+    type="$(get "$meta_content" type)"; type="${type:-package}"
+    generation_field="$(get "$meta_content" generation)"
+
+    identity="$("$RESOLVE_HELPER" package-identity "$raw_version" "$release" "$epoch_field" 2>/dev/null)" || \
+        die "invalid package version identity in $archive"
+    IFS="$(printf '\t')" read -r epoch version release _ <<< "$identity"
+
+    tar -xOf "$staged" ./.META/depends > "$STAGE/raw.depends" 2>/dev/null || : > "$STAGE/raw.depends"
+    if [ -e "$STAGE/raw.depends" ]; then
+        "$RESOLVE_HELPER" validate-install-depends "$STAGE/raw.depends" >/dev/null 2>&1 || \
+            die "invalid .META/depends in $archive"
+    fi
+    "$RESOLVE_HELPER" normalize-dependencies "$STAGE/raw.depends" > "$STAGE/depends.norm" || \
+        die "cannot normalize .META/depends in $archive"
+    "$RESOLVE_HELPER" manifest-dependencies "$STAGE/meta" > "$STAGE/depends.manifest" || \
+        die "cannot parse manifest dependencies in $archive"
+    if [ -s "$STAGE/depends.norm" ] && [ -s "$STAGE/depends.manifest" ]; then
+        cmp -s "$STAGE/depends.norm" "$STAGE/depends.manifest" || \
+            die "dependency mismatch between .META/package and .META/depends in $archive"
+        cp "$STAGE/depends.norm" "$STAGE/depends.effective"
+    elif [ -s "$STAGE/depends.norm" ]; then
+        cp "$STAGE/depends.norm" "$STAGE/depends.effective"
+    elif [ -s "$STAGE/depends.manifest" ]; then
+        cp "$STAGE/depends.manifest" "$STAGE/depends.effective"
+    else
+        : > "$STAGE/depends.effective"
+    fi
+    depends="$(awk 'NF { out = (out ? out "," $0 : $0) } END { print out }' "$STAGE/depends.effective")"
+
+    for value in "$name" "$version" "$release" "$epoch" "$arch" "$base" "$type"; do
         case "$value" in
-            ""|*[!A-Za-z0-9._+-]*) printf 'ERROR: unsafe/empty metadata value %q in %s\n' "$value" "$archive" >&2; exit 1 ;;
+            ""|*[!A-Za-z0-9._+-]*) die "unsafe/empty metadata value in $archive" ;;
         esac
     done
-    case "$depends" in
-        *[!A-Za-z0-9._,+-]*) printf 'ERROR: unsafe depends value %q in %s\n' "$depends" "$archive" >&2; exit 1 ;;
-    esac
+    [ "$arch" = "x86_64" ] || [ "$arch" = "all" ] || die "invalid arch in $archive"
+    [ "$base" = "true" ] || [ "$base" = "false" ] || die "invalid base flag in $archive"
+    [ "$type" = "package" ] || [ "$type" = "meta" ] || die "invalid package type in $archive"
+    if printf '%s' "$depends" | LC_ALL=C grep -q '[^A-Za-z0-9._,+~:=<>-]'; then
+        die "unsafe depends value in $archive"
+    fi
+
     canonical="$name-$version-$release-$arch.spm.tar.xz"
     is_canon=0
     [ "$archive_name" = "$canonical" ] && is_canon=1
-    if [ -n "${entry_line[$archive_sha256]:-}" ]; then
-        # Same payload under another name (distro/packages keeps version-less
-        # aliases). Keep the canonical name-version-release-arch archive,
-        # decided explicitly instead of relying on glob order.
+    if [ -n "${entry_sha[$archive_sha256]:-}" ]; then
+        # Same bytes under an alias (distro/packages keeps version-less names).
         if [ "$is_canon" -eq 1 ] && [ "${entry_canon[$archive_sha256]}" -eq 0 ]; then
-            rm -f "$STAGE/packages/${entry_name[$archive_sha256]}"
+            old_name="${entry_name[$archive_sha256]}"
+            rm -f "$STAGE/packages/$old_name"
         else
             rm -f "$staged"
             continue
         fi
     fi
-    entry_line[$archive_sha256]="{\"name\":\"$name\",\"version\":\"$version\",\"release\":\"$release\",\"arch\":\"$arch\",\"base\":\"$base\",\"depends\":\"$depends\",\"sha256\":\"$archive_sha256\",\"file\":\"packages/$archive_name\"}"
+    entry_sha[$archive_sha256]="$archive_sha256"
     entry_canon[$archive_sha256]="$is_canon"
     entry_name[$archive_sha256]="$archive_name"
+    m_name[$archive_sha256]="$name"; m_version[$archive_sha256]="$version"
+    m_release[$archive_sha256]="$release"; m_epoch[$archive_sha256]="$epoch"
+    m_arch[$archive_sha256]="$arch"; m_base[$archive_sha256]="$base"
+    m_type[$archive_sha256]="$type"; m_depends[$archive_sha256]="$depends"
+    m_generation[$archive_sha256]="$generation_field"
+    entry_line[$archive_sha256]="{\"name\":\"$name\",\"version\":\"$version\",\"release\":\"$release\",\"epoch\":\"$epoch\",\"arch\":\"$arch\",\"base\":\"$base\",\"type\":\"$type\",\"depends\":\"$depends\",\"sha256\":\"$archive_sha256\",\"file\":\"packages/$archive_name\"}"
     cp "$staged" "$STAGE/packages/$archive_name"
     rm -f "$staged"
 done
+
 count="${#entry_line[@]}"
-[ "$count" -gt 0 ] || { printf 'ERROR: no .spm.tar.xz packages in %s\n' "$PACKAGES_DIR" >&2; exit 1; }
+[ "$count" -gt 0 ] || die "no packages collected"
 entries="$(for sha256 in "${!entry_line[@]}"; do printf '%s\n' "${entry_line[$sha256]}"; done | sort)"
 
-# 2. Reject duplicate names/versions: the resolver expects exactly one entry per name.
+# 2. Single version per name (v1 index); duplicate names are rejected.
 duplicates="$(printf '%s' "$entries" | grep -o '"name":"[^"]*"' | sort | uniq -d)"
-if [ -n "$duplicates" ]; then
-    printf 'ERROR: duplicate package names in repository: %s\n' "$duplicates" >&2
-    exit 1
+[ -z "$duplicates" ] || die "duplicate package names in repository: $duplicates"
+
+# 3. Sane-base generated metadata and publication gates.
+sane_sha=""; sane_gen=0; sane_closure=""
+candidate_non_sane=""
+for sha256 in "${!entry_line[@]}"; do
+    if [ "${m_name[$sha256]}" = "sane-base" ]; then
+        sane_sha="$sha256"
+        sane_gen="${m_generation[$sha256]}"
+        sane_closure="${m_depends[$sha256]}"
+    else
+        candidate_non_sane="$candidate_non_sane${m_name[$sha256]}=${m_epoch[$sha256]}:${m_version[$sha256]}-${m_release[$sha256]}/${m_arch[$sha256]}/$sha256
+"
+    fi
+done
+candidate_non_sane="$(printf '%s' "$candidate_non_sane" | sort)"
+if [ -n "$sane_sha" ]; then
+    [ "${m_type[$sane_sha]}" = "meta" ] || die "sane-base must be type=meta"
+    [ "${m_base[$sane_sha]}" = "true" ] || die "sane-base must be base=true"
+    [ "${m_arch[$sane_sha]}" = "x86_64" ] || die "sane-base must be arch=x86_64"
+    case "$sane_gen" in ""|0|*[!0-9]*) die "sane-base manifest missing positive generation=" ;; esac
+    [ "${m_version[$sane_sha]}" = "$sane_gen" ] && [ "${m_release[$sane_sha]}" = "1" ] && [ "${m_epoch[$sane_sha]}" = "0" ] || \
+        die "sane-base version must be generation=$sane_gen (release 1, epoch 0)"
+    sane_stage="$STAGE/sane-inspect"
+    rm -rf "$sane_stage"; mkdir -p "$sane_stage"
+    sane_archive="$STAGE/packages/${entry_name[$sane_sha]}"
+    tar -xOf "$sane_archive" ./.META/manifest > "$sane_stage/manifest" 2>/dev/null || \
+        die "sane-base archive missing .META/manifest (stale generated metadata; run scripts/sane-base-gen.sh)"
+    tar -xOf "$sane_archive" ./.META/manifest.sha256 > "$sane_stage/manifest.sha256" 2>/dev/null || \
+        die "sane-base archive missing .META/manifest.sha256"
+    embedded_sha="$(awk 'NR==1 {print $1}' "$sane_stage/manifest.sha256")"
+    actual_manifest_sha="$(sha256sum "$sane_stage/manifest" | cut -d' ' -f1)"
+    [ "$embedded_sha" = "$actual_manifest_sha" ] || die "sane-base embedded manifest checksum mismatch (stale metadata)"
+    if [ -f "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
+        cmp -s "$MANIFEST_FILE" "$sane_stage/manifest" || \
+            die "sane-base archive .META/manifest is stale relative to $MANIFEST_FILE (run scripts/sane-base-gen.sh)"
+    fi
+    manifest_gen="$(sed -n 's/^generation=//p' "$sane_stage/manifest" | head -n1 | tr -d '\r')"
+    [ "$manifest_gen" = "$sane_gen" ] || die "sane-base manifest generation ($manifest_gen) differs from package generation ($sane_gen)"
+    # Validate manifest direct member rows and collect exact pins.
+    : > "$sane_stage/direct.pins"
+    awk -F'|' '
+        BEGIN { ok=1 }
+        /^#/ || /^$/ { next }
+        /^generation=/ { next }
+        /^arch=/ { next }
+        $1=="member" {
+            if (NF != 5) { print "bad member row" > "/dev/stderr"; ok=0; exit 1 }
+            if ($2 !~ /^[a-z0-9][a-z0-9-]*$/ || $3 !~ /^[A-Za-z0-9.+_~:-]+$/ || $4=="" || $5=="") {
+                print "invalid member row" > "/dev/stderr"; ok=0; exit 1
+            }
+            if (seen[$2]++) { print "duplicate member " $2 > "/dev/stderr"; ok=0; exit 1 }
+            print $2 "=" $3
+            next
+        }
+        { print "unexpected manifest line" > "/dev/stderr"; ok=0; exit 1 }
+        END { if (!ok) exit 1 }
+    ' "$sane_stage/manifest" > "$sane_stage/direct.pins" || die "invalid sane-base manifest embedded in archive"
+    # Archived depends must be a strictly flattened exact-pin closure.
+    if [ -s "$STAGE/depends.norm" ] && [ -n "$sane_sha" ]; then :; fi
+    # Re-read this archive's normalized depends into a per-sha file.
+    raw_dep_file="$STAGE/sane-inspect/depends.norm"
+    # Use the already-normalized value saved for this archive.
+    tar -xOf "$sane_archive" ./.META/depends > "$raw_dep_file" 2>/dev/null || : > "$raw_dep_file"
+    "$RESOLVE_HELPER" normalize-dependencies "$raw_dep_file" > "$STAGE/sane-inspect/depends.canon" || \
+        die "invalid sane-base .META/depends"
+    awk -F'=' '
+        NF != 2 || $1 !~ /^[a-z0-9][a-z0-9-]*$/ || $2 !~ /^[A-Za-z0-9.+_~:-]+$/ || index($2,":") > 1 && 0 { bad=1 }
+        $2 !~ /^([1-9][0-9]*:)?[A-Za-z0-9.+_~-]+-[0-9]+$/ { bad=1 }
+        { if (seen[$1]++) bad=1; print }
+        END { if (bad) exit 1 }
+    ' "$STAGE/sane-inspect/depends.canon" > "$sane_stage/closure.pins" || \
+        die "sane-base .META/depends must contain only flattened exact version-release pins"
+    # Every direct pin must appear verbatim in the flattened closure.
+    while IFS= read -r pin; do
+        [ -n "$pin" ] || continue
+        grep -qxF "$pin" "$sane_stage/closure.pins" || die "sane-base direct member pin '$pin' missing from flattened depends"
+    done < "$sane_stage/direct.pins"
+    # Resolver closure from direct manifest pins must equal the flattened closure.
+    {
+        printf 'arch\tx86_64\npolicy\tinstall\n'
+        while IFS= read -r pin; do [ -n "$pin" ] && printf 'request\t%s\n' "$pin"; done < "$sane_stage/direct.pins"
+        for s in "${!entry_line[@]}"; do
+            printf 'candidate\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tok\n' \
+                "${m_name[$s]}" "${m_epoch[$s]}" "${m_version[$s]}" "${m_release[$s]}" "${m_arch[$s]}" "$s" "$s"
+            printf '%s\n' "${m_depends[$s]}" | tr ',' '\n' | while IFS= read -r d; do
+                [ -n "$d" ] || continue
+                printf 'cdep\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                    "${m_name[$s]}" "${m_epoch[$s]}" "${m_version[$s]}" "${m_release[$s]}" "${m_arch[$s]}" "$d"
+            done
+        done
+    } > "$STAGE/sane-resolve.in"
+    "$RESOLVE_HELPER" resolve < "$STAGE/sane-resolve.in" > "$STAGE/sane-plan.txt" 2> "$STAGE/sane-resolve.err" || {
+        cat "$STAGE/sane-resolve.err" >&2 || true
+        die "sane-base closure cannot be resolved from repository candidates"
+    }
+    awk -F'\t' '$1=="install" || $1=="keep" || $1=="upgrade" || $1=="downgrade" {
+        v=($3=="0" ? $4 "-" $5 : $3 ":" $4 "-" $5)
+        print $2 "=" v
+    }' "$STAGE/sane-plan.txt" | LC_ALL=C sort -u > "$STAGE/sane-inspect/computed.closure"
+    LC_ALL=C sort -u "$sane_stage/closure.pins" > "$STAGE/sane-inspect/declared.closure"
+    cmp -s "$STAGE/sane-inspect/computed.closure" "$STAGE/sane-inspect/declared.closure" || \
+        die "sane-base generated .META/depends is stale: flattened closure differs from manifest/package closure (run scripts/sane-base-gen.sh)"
+else
+    [ -z "${sane_sha:-}" ] || true
+fi
+# Reject non-exact pins in any sane-base depends (done above); capture closure hash.
+sane_closure_hash=""
+if [ -n "$sane_sha" ]; then
+    sane_closure_hash="$(printf '%s\n' "$sane_closure" | tr ',' '\n' | LC_ALL=C sort -u | sha256sum | cut -d' ' -f1)"
 fi
 
-# 2b. Monotonic generation + expiry: the client refuses an older generation than
-#     the last one it saw, so a compromised mirror cannot serve a stale (still
-#     correctly signed) index, and an abandoned mirror stops being trusted.
-previous_generation=0
-if [ -n "$S3_TARGET" ]; then
-    command -v aws >/dev/null 2>&1 || { printf 'ERROR: aws CLI is required for --s3\n' >&2; exit 1; }
-    if aws s3 cp "s3://$bucket/${key_prefix}index.json" "$STAGE/previous-index.json" --only-show-errors 2>/dev/null; then
-        previous_generation="$(sed -n 's/^"generation":\([0-9][0-9]*\),$/\1/p' "$STAGE/previous-index.json" | head -n1)"
-        previous_generation="${previous_generation:-0}"
-    fi
-elif [ -f "$OUT_DIR/index.json" ]; then
-    previous_generation="$(sed -n 's/^"generation":\([0-9][0-9]*\),$/\1/p' "$OUT_DIR/index.json" | head -n1)"
-    previous_generation="${previous_generation:-0}"
+# 3b. Compare with previous publication: no component change without a
+#     sane-base generation bump, and no reuse of a generation pair.
+prev_non_sane=""; prev_sane_sha=""
+if [ -n "$prev_index" ]; then
+    prev_summary="$(parse_index_summary "$prev_index")"
+    prev_non_sane="$(printf '%s\n' "$prev_summary" | awk -F'\t' '
+        $1=="PACKAGE" && $2!="sane-base" { print $2 "=" $3 ":" $4 "/" $5 "/" $6 }
+    ' | LC_ALL=C sort)"
+    prev_sane_sha="$(printf '%s\n' "$prev_summary" | awk -F'\t' '$1=="PACKAGE" && $2=="sane-base" { print $6; exit }')"
+else
+    prev_non_sane="$state_prev_non_sane"
+    prev_sane_sha="$state_prev_sane_sha"
 fi
-if [ -n "$GENERATION" ]; then
-    case "$GENERATION" in
-        ""|*[!0-9]*) printf 'ERROR: --generation must be a positive integer\n' >&2; exit 1 ;;
-    esac
-    if [ "$GENERATION" -le "$previous_generation" ]; then
-        printf 'ERROR: --generation %s must be greater than the published %s\n' "$GENERATION" "$previous_generation" >&2
-        exit 1
+if [ "$sane_gen" -gt 0 ] || [ "$prev_sane_gen" -gt 0 ]; then
+    if [ "$sane_gen" -eq 0 ] && [ "$prev_sane_gen" -gt 0 ]; then
+        die "sane-base package missing from candidate while previous index had generation $prev_sane_gen"
+    fi
+    if [ "$sane_gen" -lt "$prev_sane_gen" ]; then
+        die "sane-base generation regressed: candidate $sane_gen is lower than published $prev_sane_gen"
+    fi
+    if [ "$sane_gen" -eq "$prev_sane_gen" ]; then
+        if [ -n "$prev_non_sane" ] && [ "$candidate_non_sane" != "$prev_non_sane" ]; then
+            die "component set changed without a sane-base generation bump (generation=$sane_gen); bump sane-base generation and publish a new index"
+        fi
+        if [ -n "$prev_sane_sha" ] && [ "$prev_sane_sha" != "$sane_sha" ]; then
+            die "sane-base content changed without bumping generation=$sane_gen"
+        fi
+    fi
+fi
+
+# Resolve requested generation/epoch pair.
+if [ -z "$GENERATION" ]; then
+    GENERATION=$((prev_gen + 1))
+else
+    GENERATION=$((10#$GENERATION))
+    [ "$GENERATION" -gt "$prev_gen" ] || die "--generation $GENERATION must be greater than the published $prev_gen (same generation may not be reused)"
+fi
+sane_changed=0
+if [ "$sane_gen" -gt "$prev_sane_gen" ]; then sane_changed=1; fi
+if [ -z "$EPOCH" ]; then
+    if [ "$prev_epoch" -gt 0 ]; then
+        if [ "$sane_changed" -eq 1 ]; then EPOCH=$((prev_epoch + 1)); else EPOCH="$prev_epoch"; fi
+    else
+        EPOCH=1
     fi
 else
-    GENERATION=$((10#$previous_generation + 1))
+    EPOCH=$((10#$EPOCH))
+    if [ "$prev_schema" -eq 2 ]; then
+        if [ "$sane_changed" -eq 1 ] && [ "$prev_sane_gen" -gt 0 ] && [ "$EPOCH" -le "$prev_epoch" ]; then
+            die "new sane-base generation $sane_gen requires index epoch higher than published $prev_epoch (use --epoch)"
+        fi
+        if [ "$EPOCH" -lt "$prev_epoch" ] || { [ "$EPOCH" -eq "$prev_epoch" ] && [ "$GENERATION" -le "$prev_gen" ]; }; then
+            die "index epoch/generation pair must increase monotonically"
+        fi
+    fi
 fi
-case "$EXPIRES_DAYS" in
-    ""|0|*[!0-9]*) printf 'ERROR: --expires-days must be a positive integer\n' >&2; exit 1 ;;
-esac
-expires="$(date -u -d "+$EXPIRES_DAYS days" +%Y-%m-%dT%H:%M:%SZ)"
 
-# 3. Write the canonical index (one package object per line, fixed key order:
-#    fetch-repo.sh parses it in the field with awk, so keep the shape stable).
+expires="$(date -u -d "+$EXPIRES_DAYS days" +%Y-%m-%dT%H:%M:%SZ)"
 generated="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# 4. Write schema 2 index and validate exact bytes with client validator.
 {
     printf '{\n'
-    printf '"schema":1,\n'
+    printf '"schema":2,\n'
     printf '"channel":"%s",\n' "$CHANNEL"
+    printf '"epoch":%s,\n' "$EPOCH"
     printf '"generation":%s,\n' "$GENERATION"
+    printf '"sane_generation":%s,\n' "$sane_gen"
     printf '"expires":"%s",\n' "$expires"
     printf '"generated":"%s",\n' "$generated"
     printf '"packages":[\n'
-    # Commas between array elements only (each entry ends with a newline).
     printf '%s\n' "$entries" | sed '$! s/}$/},/'
     printf ']\n}\n'
 } > "$STAGE/index.json"
 
-# 3b. Validate the exact bytes the client will parse before signing them.
 all_names="$(printf '%s' "$entries" | grep -o '"name":"[^"]*"' | cut -d'"' -f4 | tr '\n' ' ')"
 awk -v roots="$all_names" -v expected_channel="$CHANNEL" \
-    -f "$REPO_ROOT/scripts/repo/index-validate.awk" "$STAGE/index.json" >/dev/null || {
-    printf 'ERROR: generated index does not pass the client validator\n' >&2; exit 1; }
+    -f "$REPO_ROOT/scripts/repo/index-validate.awk" "$STAGE/index.json" > "$STAGE/resolved.tsv" || \
+    die "generated index does not pass the client validator (missing exact dependency, constraint mismatch, cycle or arch error)"
+[ -s "$STAGE/resolved.tsv" ] || die "generated index resolved to an empty closure"
 
-# 4. Sign the index (signature over the exact bytes that get published).
+# 5. Sign and self-verify before publication.
 minisign -S -s "$SIGNING_KEY" -m "$STAGE/index.json" -x "$STAGE/index.json.sig" >/dev/null
+minisign -V -m "$STAGE/index.json" -x "$STAGE/index.json.sig" -p "$PUBKEY" >/dev/null || \
+    die "self-verification of index signature failed"
 
-# 5. Verify our own output before publishing it.
-minisign -V -m "$STAGE/index.json" -x "$STAGE/index.json.sig" -p "$PUBKEY" >/dev/null || {
-    printf 'ERROR: self-verification of index signature failed\n' >&2; exit 1; }
-
-# 6. Local output (always done: usable for tests and inspection).
+# Record the local publisher state for generation-reuse/component checks.
+idx_sha="$(sha256sum "$STAGE/index.json" | cut -d' ' -f1)"
 mkdir -p "$OUT_DIR/packages"
+{
+    printf 'epoch=%s\n' "$EPOCH"
+    printf 'generation=%s\n' "$GENERATION"
+    printf 'sane_generation=%s\n' "$sane_gen"
+    printf 'index_sha256=%s\n' "$idx_sha"
+    printf 'sane_closure_sha256=%s\n' "$sane_closure_hash"
+    printf 'sane_base_sha256=%s\n' "$sane_sha"
+    printf '%s\n' "$candidate_non_sane" | awk 'NF { print "component=" $0 }'
+    printf '%s\n' "$entries" | while IFS= read -r line; do
+        printf 'package_sha256=%s\n' "$(printf '%s' "$line" | sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p')"
+    done
+} > "$STATE_FILE.tmp"
+mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+
+# Local output: objects first, index last.
 cp -f "$STAGE"/packages/* "$OUT_DIR/packages/"
 cp "$STAGE/index.json" "$OUT_DIR/index.json.new"
 cp "$STAGE/index.json.sig" "$OUT_DIR/index.json.sig.new"
 mv -f "$OUT_DIR/index.json.new" "$OUT_DIR/index.json"
 mv -f "$OUT_DIR/index.json.sig.new" "$OUT_DIR/index.json.sig"
-printf 'Published %d package(s) to %s (channel %s)\n' "$count" "$OUT_DIR" "$CHANNEL"
+printf 'Published %d package(s) to %s (channel %s epoch %s generation %s sane_generation %s)\n' \
+    "$count" "$OUT_DIR" "$CHANNEL" "$EPOCH" "$GENERATION" "$sane_gen"
 
-# 7. Optional S3 upload: packages first, then index+sig as a verified pair.
-if [ -n "$S3_TARGET" ]; then
-    command -v aws >/dev/null 2>&1 || { printf 'ERROR: aws CLI is required for --s3\n' >&2; exit 1; }
-    verify_remote_pair() {
-        verify_dir="$STAGE/verify"
-        rm -rf "$verify_dir"
-        mkdir -p "$verify_dir"
-        aws s3 cp "s3://$bucket/${key_prefix}index.json" "$verify_dir/index.json" --only-show-errors || return 1
-        aws s3 cp "s3://$bucket/${key_prefix}index.json.sig" "$verify_dir/index.json.sig" --only-show-errors || return 1
-        minisign -V -m "$verify_dir/index.json" -x "$verify_dir/index.json.sig" -p "$PUBKEY" >/dev/null 2>&1
-    }
-
-    # 7a. Immutable package objects: an existing object is kept only when its
-    # content is identical; a rebuilt package must bump version/release.
-    for pkg in "$STAGE"/packages/*; do
-        key="$(basename "$pkg")"
-        if aws s3api head-object --bucket "$bucket" --key "${key_prefix}packages/$key" >/dev/null 2>&1; then
-            remote="$STAGE/remote-$key"
-            aws s3 cp "s3://$bucket/${key_prefix}packages/$key" "$remote" --only-show-errors
-            remote_sha256="$(sha256sum "$remote" | cut -d' ' -f1)"
-            local_sha256="$(sha256sum "$pkg" | cut -d' ' -f1)"
-            rm -f "$remote"
-            if [ "$remote_sha256" != "$local_sha256" ]; then
-                printf 'ERROR: packages/%s already exists in S3 with different content\n' "$key" >&2
-                printf '       remote sha256: %s\n       local  sha256: %s\n' "$remote_sha256" "$local_sha256" >&2
-                printf '       bump version/release instead of overwriting an immutable package\n' >&2
-                exit 1
+# 6. Optional S3 upload to one or more buckets: upload every package object
+#    first, then switch signed index+sig and verify the live pair.
+if [ "${#S3_TARGETS[@]}" -gt 0 ]; then
+    for i in "${!S3_BUCKETS[@]}"; do
+        bucket="${S3_BUCKETS[$i]}"; key_prefix="${S3_PREFIXES[$i]}"
+        for pkg in "$STAGE"/packages/*; do
+            key="$(basename "$pkg")"
+            if aws s3api head-object --bucket "$bucket" --key "${key_prefix}packages/$key" >/dev/null 2>&1; then
+                remote="$STAGE/remote-$key"
+                aws s3 cp "s3://$bucket/${key_prefix}packages/$key" "$remote" --only-show-errors
+                remote_sha="$(sha256sum "$remote" | cut -d' ' -f1)"
+                local_sha="$(sha256sum "$pkg" | cut -d' ' -f1)"
+                rm -f "$remote"
+                if [ "$remote_sha" != "$local_sha" ]; then
+                    die "packages/$key already exists in S3 with different content (bucket $bucket); bump version/release"
+                fi
+                printf '  packages/%s already exists in %s with identical content, keeping it\n' "$key" "$bucket"
+            else
+                aws s3 cp "$pkg" "s3://$bucket/${key_prefix}packages/$key" --only-show-errors
             fi
-            printf '  packages/%s already exists with identical content, keeping it\n' "$key"
-        else
-            aws s3 cp "$pkg" "s3://$bucket/${key_prefix}packages/$key" --only-show-errors
-        fi
+        done
     done
-    # 7b. Switch the index first, then the signature, then verify the live pair.
-    # Clients can briefly see a mismatched pair (fetch-repo.sh retries), and a
-    # failed publish is retried here instead of leaving a broken repo behind.
-    aws s3 cp "$STAGE/index.json" "s3://$bucket/${key_prefix}index.json.tmp" --only-show-errors
-    aws s3api copy-object --bucket "$bucket" \
-        --copy-source "$bucket/${key_prefix}index.json.tmp" --key "${key_prefix}index.json" >/dev/null
-    aws s3 rm "s3://$bucket/${key_prefix}index.json.tmp" --only-show-errors
-    attempts=0
-    while :; do
-        attempts=$((attempts + 1))
-        aws s3 cp "$STAGE/index.json.sig" "s3://$bucket/${key_prefix}index.json.sig" --only-show-errors
-        verify_remote_pair && break
-        if [ "$attempts" -ge 3 ]; then
-            printf 'ERROR: published index/signature pair does not verify after %d attempts\n' "$attempts" >&2
-            exit 1
-        fi
-        printf '  published pair failed verification, retrying (%d/3)\n' "$attempts"
-        sleep 2
+    for i in "${!S3_BUCKETS[@]}"; do
+        bucket="${S3_BUCKETS[$i]}"; key_prefix="${S3_PREFIXES[$i]}"
+        verify_remote_pair() {
+            verify_dir="$STAGE/verify-$i"
+            rm -rf "$verify_dir"; mkdir -p "$verify_dir"
+            aws s3 cp "s3://$bucket/${key_prefix}index.json" "$verify_dir/index.json" --only-show-errors || return 1
+            aws s3 cp "s3://$bucket/${key_prefix}index.json.sig" "$verify_dir/index.json.sig" --only-show-errors || return 1
+            minisign -V -m "$verify_dir/index.json" -x "$verify_dir/index.json.sig" -p "$PUBKEY" >/dev/null 2>&1
+        }
+        aws s3 cp "$STAGE/index.json" "s3://$bucket/${key_prefix}index.json.tmp" --only-show-errors
+        aws s3api copy-object --bucket "$bucket" \
+            --copy-source "$bucket/${key_prefix}index.json.tmp" --key "${key_prefix}index.json" >/dev/null
+        aws s3 rm "s3://$bucket/${key_prefix}index.json.tmp" --only-show-errors
+        attempts=0
+        while :; do
+            attempts=$((attempts + 1))
+            aws s3 cp "$STAGE/index.json.sig" "s3://$bucket/${key_prefix}index.json.sig" --only-show-errors
+            verify_remote_pair && break
+            if [ "$attempts" -ge 3 ]; then
+                die "published index/signature pair in $bucket does not verify after $attempts attempts"
+            fi
+            printf '  published pair in %s failed verification, retrying (%d/3)\n' "$bucket" "$attempts"
+            sleep 2
+        done
     done
-    printf 'Uploaded index and %d package(s) to %s\n' "$count" "$S3_TARGET"
+    printf 'Uploaded index and %d package(s) to %s\n' "$count" "${S3_TARGETS[*]}"
 fi

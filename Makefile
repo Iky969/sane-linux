@@ -206,6 +206,9 @@ test-spm-deps:
 test-repo:
 	sh ./scripts/test-repo.sh
 
+test-sane-base:
+	bash ./scripts/test-sane-base.sh
+
 image: packages
 	sudo bash ./scripts/make-image.sh
 
@@ -231,4 +234,4 @@ test-lifecycle:
 test-installer installer-test: packages
 	sudo bash ./scripts/test-installer.sh
 
-.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm test-spm-deps test-repo image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan static-pie
+.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm test-spm-deps test-repo test-sane-base image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan static-pie

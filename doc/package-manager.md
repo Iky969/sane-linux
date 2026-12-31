@@ -45,6 +45,14 @@ The `spm` database resides at `/var/lib/spm/` (or `<root>/var/lib/spm/` when inv
 ├── rdeps/                              # Reverse dependency tracking: <dependency>\t<dependent>
 │   └── busybox                         # Lists packages dependent on busybox (e.g. sane-hello)
 ├── world                               # Set of explicitly requested packages (sorted, unique)
+├── plan/                               # Persisted sane-base upgrade plan (#122)
+│   ├── state                           # phase, old/target sane-base, index epoch/generation, reboot flag
+│   ├── actions.tsv                     # dependency-first actions, exact versions, hashes, metadata refs
+│   ├── target-closure.tsv              # full target closure with exact versions and archive hashes
+│   ├── removed.tsv                     # removed-from-generation classification (retained/orphan-candidate)
+│   ├── archives/                       # private verified copies of target archives
+│   └── meta/                           # staged manifests and effective depends per target member
+├── reboot-required                     # Persistent pkg/version/boot-id entries pending reboot
 ├── staging/                            # Scratch directory for ephemeral staging transactions
 └── spm.lock                            # Persistent flock(2) lock target (never unlinked/replaced)
 ```
@@ -56,11 +64,13 @@ The `spm` database resides at `/var/lib/spm/` (or `<root>/var/lib/spm/` when inv
 | `installed/<name>/package` | `key=value` pairs | Immutable record of the installed package manifest. |
 | `installed/<name>/files.list` | Normalized absolute paths | Sorted list of all installed files, symlinks, and directories. |
 | `installed/<name>/sha256` | `<hash>  <relpath>` | Checksums recorded at package build time. |
-| `installed/<name>/depends` | One package name per line | Direct dependencies declared by this package. |
+| `installed/<name>/depends` | One canonical constraint per line | Direct dependency constraints declared by this package (authoritative for remove/plan checks). |
 | `installed/<name>/version` | `<version>-<release>` | Package release version for fast O(1) query. |
 | `providers` | `<path>\t<pkg-name>` | Sorted unique tab-separated reverse path index for conflict detection and `query`. |
-| `rdeps/<dep-name>` | `<dep>\t<pkg>` | Reverse dependency tracking preventing premature removal of required packages. |
-| `world` | One package name per line | Canonical set of user-installed packages. |
+| `rdeps/<dep-name>` | `<dep>\t<pkg>` | Reverse dependency lookup index; not authoritative for remove/upgrade decisions. |
+| `world` | One package name per line | Canonical set of explicitly installed roots. A fresh sane-base install contains only `sane-base`; existing user entries are preserved, never silently pruned. |
+| `plan/` | Persisted plan files | Target/closure/actions/hashes for crash-safe resume and mixed-generation reporting. Removed after finalization. |
+| `reboot-required` | `<pkg>\t<full-version>\t<boot-id>` | Pending reboot entries; cleared only after boot ID changes and the boot-success marker exists. |
 | `staging/` | Ephemeral scratch directory | Holds `tx-<pkg>-<pid>` trees during verification and commit. Purged upon completion. |
 | `spm.lock` | Empty persistent lockfile | Target for `flock(2)` via `flock(1)`; one stable inode, never unlinked or replaced. |
 
@@ -82,10 +92,16 @@ fallback to unlocked operation.
 | `install` | Exclusive (`flock -x`) | `cmd_install` after archive path validation, before DB bootstrap, archive checks and the transaction | `cmd_install` after committed cleanup and the final staging-parent durability barrier (EXIT trap fallback) | Held through recovery scan, helper pin, transaction, cleanup and final barrier |
 | `remove` | Exclusive (`flock -x`) | `cmd_remove` after argument/name validation, before DB checks and the transaction | `cmd_remove` after committed cleanup, directory prune barrier and final staging-parent barrier | Same lifetime as install |
 | `recover` | Exclusive (`flock -x`) | `cmd_recover` before the recovery scan | `cmd_recover` after recovery and temporary-file cleanup | Reports failures after release; EXIT trap fallback |
+| `plan` | Exclusive (`flock -x`) | `cmd_plan` before read-only target preview | End of `cmd_plan` | Never mutates the target DB or persists a plan |
+| `upgrade` | Exclusive (`flock -x`) | `cmd_upgrade` before plan build/resume/apply | End of `cmd_upgrade` after finalization or resume | Persists/reads `/var/lib/spm/plan/`; applies members then sane-base last |
+| `status` | Exclusive (`flock -x`) | `cmd_status` before reboot-state reconciliation and reporting | End of `cmd_status` | May clear resolved `reboot-required`; reports plan/mixed generation, world and orphan candidates |
+| `world list/report` | Shared (`flock -s`) | `cmd_world` before DB read | End of `cmd_world` | Read-only; refuses if a transaction is pending |
+| `world add/remove` | Exclusive (`flock -x`) | `cmd_world` before world update | End of `cmd_world` | Explicit world edits; refused while an upgrade plan is unfinished |
 | `list` | Shared (`flock -s`) | `cmd_list` before pending-transaction check and DB read | End of `cmd_list` | Never runs recovery; refuses if a transaction is pending |
 | `info` | Shared (`flock -s`) | `cmd_info` after argument/name validation, before DB read | End of `cmd_info` | Never runs recovery; refuses if a transaction is pending |
 | `query` | Shared (`flock -s`) | `cmd_query` after path normalization, before `providers` read | Before every return/error path in `cmd_query` | Reads the target DB, so it is a reader; never runs recovery; refuses if a transaction is pending |
 | `validate-source` | None | — | — | Source/archive policy only; does not read the target DB, create the target root, or touch lock state |
+| `snapshot-archives` | None | — | — | Read-only selection of the sane-base closure from a local snapshot; does not touch target DB or lock |
 | `check-helper` | None | — | — | Host preflight for `flock(1)` usability and the durability helper; takes no `--root` action and creates no target DB/lock state |
 
 `--help`/`--version` also take no lock. The order for a locking subcommand is:
@@ -345,8 +361,9 @@ spm install ./app-1.0-1-x86_64.spm.tar.xz ./lib-1.0-1-x86_64.spm.tar.xz --root <
    - Audits payload paths against `/var/lib/spm/providers`:
      - If a path is already owned by another package: **ABORT (Conflict)**.
      - If a path exists on disk but is unrecorded in `providers`:
-       - If `base=true`: allowed to claim unowned file (rootfs bootstrap).
+       - If `base=true`: allowed only as a strict bootstrap claim when type, mode, symlink target and content/SHA-256 match the validated payload exactly; any mismatch aborts before mutation. The claim is journaled and recorded in `providers`.
        - If `base=false`: **ABORT (Unowned file collision)**.
+     - If a path is owned by another package: **ABORT (File collision)**, regardless of `base=true`.
      - If a path is owned by the same package: allowed (idempotent self-upgrade).
 4. **Staging Extraction, Parity & Checksum Verification**:
    - Extracts archive to scratch directory `/var/lib/spm/staging/tx-<pkg>-<pid>/`.
@@ -362,7 +379,7 @@ spm install ./app-1.0-1-x86_64.spm.tar.xz ./lib-1.0-1-x86_64.spm.tar.xz --root <
 6. **Database Commit & Journal Cleanup**:
    - Updates `installed/<pkg>/` (`package`, `sha256`, `depends`, `version`, `files.list`).
    - Updates `providers` index: removes all old package entries and registers new payload files.
-   - Updates `rdeps/` reverse dependency index and `world` manifest.
+   - Updates `rdeps/` reverse dependency index. `world` is updated only when the package is an explicit root request; in a sane-base plan only `sane-base` is a root, so dependency-only closure members are not added to world and pre-existing explicit world entries are preserved.
    - Atomically completes transaction, cleans up staging scratch directory, and releases lock.
    - Every commit point above is flushed through `spm-fsync` in dependency order; see §9 for the audit table and durability limits.
 
@@ -515,6 +532,21 @@ remove/upgrade decisions parse `installed/<pkg>/depends`. Legacy name-only
 packages and old installed records without constraints are treated as
 any-version; old `spm` fails closed on new constraint syntax.
 
+### 4.10 `spm plan [--index FILE] [--allow-downgrade] <archives...>`
+Previews a sane-base generation plan without persisting it or mutating the target. The archive set must contain exactly one `sane-base` archive plus every member of its flattened exact closure. The planner validates the target closure, checks target exact pins and architecture (`arch=all` allowed), computes the diff against installed state, reports removed members as `retained` (world or still required) or `orphan-candidate`, checks file-ownership collisions against `providers`, and rejects upgrades of `spm`, `busybox`, `musl` or `ninit` under the `#108` gate until a safe self-upgrade mechanism exists. If `--index FILE` is supplied, the schema-2 header must match the target `sane-generation`.
+
+### 4.11 `spm upgrade [--resume] [--allow-downgrade] [--index FILE] <archives...>`
+Creates and applies a **persisted** target plan under `/var/lib/spm/plan/`, or resumes the saved target with `--resume`. Any subsequent `spm upgrade` invocation that finds an unfinished plan automatically resumes that saved target (it never silently resolves a newer index/target); `--resume` is the explicit form. State records old/target sane-base identity and generation, index epoch/generation/sane-generation, full target closure, archive hashes, dependency-first actions and apply phase. Old `sane-base` installed constraints are superseded only within this active plan; other installed packages' constraints still apply. Members are applied first and `sane-base` is written last as the generation commit marker. A crash mid-plan leaves phase `applying` and a mixed-generation state; the next invocation refuses unrelated mutations and `spm upgrade`/`--resume` converges to the same stored target without reinstalling exact packages. A crash after the new `sane-base` record is finalized idempotently. `--allow-downgrade` is required when the explicit target contains lower versions than installed. Existing explicit world entries are preserved; removed generation members are not auto-removed.
+
+### 4.12 `spm status`
+Reports the installed sane-base generation, pending plan phase and target, index/plan metadata, an explicit `MIXED GENERATION` warning while a target is incomplete, `reboot-required` entries, world entries and orphan candidates. Before reporting it reconciles `reboot-required`: an entry clears only when the boot ID changed and `<root>/run/sane-boot-success` exists; otherwise it is retained and explained.
+
+### 4.13 `spm world [list|add <pkg>|remove <pkg>|report]`
+`list` prints `/var/lib/spm/world`; `add` and `remove` explicitly edit user intent (refused while a plan is unfinished); `remove` does not uninstall the package. `report` prints world entries and orphan candidates. An orphan candidate is an installed package that is not in world, not required by another installed package, not reachable from world roots, and not in the active target closure. v1 only reports orphans; there is no `autoremove`.
+
+### 4.14 `spm snapshot-archives [--sane-base FILE] <packages-dir>`
+Read-only selection of the sane-base generation closure from a local snapshot directory. It selects the highest-generation `type=meta`/`base=true` `sane-base` archive (or the archive given with `--sane-base`), verifies its flattened exact pins against available archive manifests (including `arch=all`), and prints one archive path per line with `sane-base` last. Installer and image builder use this instead of installing every archive in a directory. A tie for the highest generation is rejected as ambiguous and requires `--sane-base`; legacy archives outside the selected closure may remain in the directory without being installed.
+
 ---
 
 ## 5. Declarative Service Snippet Integration (`ninit`)
@@ -620,10 +652,33 @@ flowchart TD
     F -->|base=false| H["ABORT: Collision with unowned system file"]
 ```
 
-- **`base=true`**: Reserved for foundational distro components (`busybox`, `ninit`, `kernel`, `limine-static`). During appliance image generation or bootstrap, base packages are authorized to claim pre-existing unowned files on disk.
-- **`base=false`**: Standard user-space packages. User packages must never overwrite pre-existing unmanaged system files or collide with files owned by other packages.
+- **`base=true`**: Foundational distro components. It grants exactly two things:
+  1. `spm remove` refuses removal without `--force`.
+  2. During bootstrap/provisioning, the package may claim a pre-existing **unowned** file on disk only when type, mode, symlink target and content/SHA-256 match the package payload exactly. A mismatch fails before mutation. It never authorizes overwriting a file owned by another package (provider collision stays an error), and the claim is recorded in the rollback journal and `providers`.
+- **`base=false`**: Standard user-space packages. They can neither overwrite owned/unowned pre-existing files nor claim unowned files.
+- **Sane-base member**: A package selected into the supported `sane-base` generation. Membership is separate from `base=true` (though critical members should also be `base=true` so they remain protected if `sane-base` is force-removed). `sane-base` itself is `type=meta`, `base=true`, with no payload paths to claim.
 
 ---
+
+## 6.1 Sane-base Generation, World, Upgrade and Rollback Model
+
+**Single source of truth.** `packages/sane-base/sane-base.manifest` lists only direct members with exact `version-release` pins, category and reason. `scripts/sane-base-gen.sh` computes the full transitive closure with the resolver and generates `.META/package`, `.META/depends` (flattened exact pins for every direct and transitive member), `.META/closure` (direct/transitive provenance), `.META/manifest` and hashes. `--check` fails on duplicates, unknown packages, missing exact versions, cycles, arch mismatch (except declared `arch=all`), missing reasons, stale metadata, or closure/provenance changes without a generation bump. The chosen v1 mechanism is **flattened exact closure**, not an index closure snapshot; it works for local snapshots directly. `sane-base` is a true meta-package: `type=meta`, empty `./x/`, `.META/files` and `.META/sha256`; a regular empty package is rejected.
+
+**World is root-only.** A fresh sane-base install adds only `sane-base` to `/var/lib/spm/world`. Dependency-only closure members are installed without becoming world roots. Existing explicit user world entries are preserved; a polluted existing world is reported with `spm world report` and can be edited only via explicit `spm world add/remove`, never pruned silently during adoption. `install` and `upgrade` journal the intended origin-aware world action, so crash recovery keeps the same semantics.
+
+**Upgrade generations** use the persisted plan in §4.11: new members are installed, changed members move exact versions, removed members stay installed and are classified (`retained` if still in world or required by another installed package; otherwise `orphan-candidate`). Old `sane-base` pins are superseded only inside the active target plan; the old sane-base record stays until the final apply step. Intermediate state is visibly **mixed generation**, not claimed as a consistent set. File-ownership collisions with installed or other target packages fail during planning before mutation.
+
+**Rollback** in v1 is **local-snapshot only**: an operator explicitly installs an older generation from a retained local archive snapshot (with `--allow-downgrade` when the target version is lower). Remote index retention and replay-safe rollback of old signed indexes are not implemented; an old index rejected by replay protection is not a valid rollback mechanism. Boot fallback entries belong to separate boot-issue work.
+
+**Reboot-required.** When a boot/runtime package (`kernel`, `ninit`, `musl`, `busybox`, `spm`, `limine-static`, `disk-tools`) changes, `<root>/var/lib/spm/reboot-required` records package, version and current boot ID. It is reported at the end of every mutating command and retained across boot-ID changes until the boot success marker `<root>/run/sane-boot-success` exists.
+
+**Self-upgrade gate (#108).** Until a safe mechanism exists, the planner rejects upgrades touching `spm`, `busybox`, `musl` or `ninit`. Boot-member safety gates (#125, #113) remain separate; #111 force-remove testing is separate from the #124 install/boot/upgrade/boot QEMU gate.
+
+**Related work and limits.** `#121` owns the schema-2 signed index/update replay protocol (implemented here as epoch/generation + sane_generation pairing); `#122` owns the persisted planner/apply/resume/reboot state used by `sane-base`; `#108` gates self-upgrade of `spm`/`busybox`/`musl`/`ninit`; `#125` and `#113` gate boot-file versioning/retention/fallback and boot-success finalization; `#116` audits component metadata/base flags; `#111` covers real-rootfs force-remove testing; `#115` covers the live hybrid ISO. Remote index rollback and automatic orphan removal are deliberately not claimed in v1.
+
+---
+
+## 7. Security & Hardening Matrix
 
 ## 7. Security & Hardening Matrix
 
@@ -704,14 +759,21 @@ sh scripts/fetch-repo.sh --install nano     # resolve + download + spm install
 bash scripts/publish-repo.sh --s3 s3://spm-repo-sane
 ```
 
-Client order is fixed: download index + signature, verify the signature with the minisign public key shipped with the client (`scripts/repo/minisign.pub`), only then parse/validate the index, then download packages and check each SHA-256 against the signed index. The installer additionally refuses expired indexes and generations older than the last one it accepted. Without `minisign` the client refuses to run rather than proceeding unverified.
+Client order is fixed: download index + signature, verify the signature with the minisign public key shipped with the client (`scripts/repo/minisign.pub`), only then parse/validate the index, then download packages and check each SHA-256 against the signed index. The installer additionally refuses expired indexes and enforces replay protection on the recorded `(epoch, generation, sane_generation, index SHA-256)` state; an older epoch/generation or a reused generation with different content is rejected. Without `minisign` the client refuses to run rather than proceeding unverified.
+
+**Schema 2 and publish protocol.** The publisher emits `schema:2` with header `epoch`, `generation`, `sane_generation`, `expires`, `generated`; package entries carry `epoch` and `type`. Publication is ordered: (1) build and verify all exact members; (2) upload immutable package objects to every target bucket; (3) validate that the candidate signed index resolves the complete sane-base closure with exact pins, matching arch and no file collisions; (4) sign and self-verify; (5) switch `index.json` + signature last, atomically per bucket. `--s3` is repeatable to update both SPM buckets. Publication rejects a component change without a sane-base generation bump, a changed/reused `sane-base` generation without bumping the index epoch/generation pair, stale generated metadata, missing exact components, duplicate names, or a candidate index that cannot resolve the complete closure. Publisher state and the signed index record the paired index epoch/generation and the sane-base generation it points to; the same index generation can never be reused for a different package/sane-base set.
+
+`fetch-repo.sh --install` passes a downloaded `sane-base` generation to `spm upgrade --index <verified index>` as one verified archive set; ordinary packages keep the dependency-first per-package install path. Without `--install` it only downloads and verifies.
 
 ### 8.3 What `spm` does not do (yet)
 
 - No repository client inside `spm` itself (`spm install <name>` from a repo is the companion script's job).
 - No post-install file integrity monitoring: recorded digests are verified at install time, not on later runs.
-- No SAT-grade dependency resolution, delta updates or multi-architecture support.
+- No delta updates or multi-architecture support beyond `x86_64`/`all`.
 - No PGP keyring: trust is a single minisign public key.
+- No remote generation rollback or multi-version index retention in v1: rollback generation requires a caller-retained local snapshot and explicit `--allow-downgrade` when lower.
+- No automatic removal of orphan candidates (`autoremove` is deliberately out of scope).
+- No safe self-upgrade of `spm`, `busybox`, `musl` or `ninit` yet (`#108` gate). Boot-file versioning/retention/boot-success finalization (`#125`/`#113`), live hybrid ISO (`#115`), component metadata audit (`#116`) and real-rootfs force-remove testing (`#111`) remain separate issues.
 
 ---
 

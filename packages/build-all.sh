@@ -37,5 +37,13 @@ for pkg in "${PACKAGES[@]}"; do
     printf '<<< Completed package: %s\n\n' "$pkg"
 done
 
-printf '=== All %d packages built successfully ===\n' "${#PACKAGES[@]}"
+# Generate sane-base's exact flattened closure from its single manifest against
+# the freshly built member archives, then package it last.
+printf '>>> Generating sane-base metadata from manifest\n'
+"$REPO_ROOT/scripts/sane-base-gen.sh" --packages "$OUT_DIR" --out "$PACKAGES_DIR/sane-base/.META"
+printf '>>> Building package: sane-base\n'
+"$PACKAGES_DIR/sane-base/build.sh" "$OUT_DIR"
+printf '<<< Completed package: sane-base\n\n'
+
+printf '=== All %d packages built successfully ===\n' "$(( ${#PACKAGES[@]} + 1 ))"
 ls -lh "$OUT_DIR"/*.spm.tar.xz
