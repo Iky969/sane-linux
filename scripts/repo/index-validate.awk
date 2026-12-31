@@ -330,7 +330,7 @@ $0 == "}" { closed = 1; next }
     if (base != "true" && base != "false") fail("invalid base flag for " name)
     if (length(sha) != 64 || sha ~ /[^0-9a-f]/) fail("invalid sha256 for " name)
     if (file !~ /^packages\/[A-Za-z0-9._+-]+\.spm\.tar\.(xz|gz)$/) fail("invalid file path for " name)
-    if (depends != "" && depends !~ /^[A-Za-z0-9._+<>=,-]+(,[A-Za-z0-9._+<>=,-]+)*$/) fail("invalid depends for " name)
+    if (depends != "" && depends !~ /^[A-Za-z0-9._+~:<>=,-]+(,[A-Za-z0-9._+~:<>=,-]+)*$/) fail("invalid depends for " name)
     if (name in pkgfile) fail("duplicate package name (version conflict): " name)
     # validate every constraint syntactically now
     if (depends != "") {

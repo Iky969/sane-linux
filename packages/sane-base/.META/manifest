@@ -6,7 +6,7 @@
 #   member|<name>|<exact-version-release>|<category>|<reason>
 # Only direct roots are listed here; the transitive closure is computed from
 # package metadata by scripts/sane-base-gen.sh and flattened into .META/depends.
-generation=1
+generation=2
 arch=x86_64
 
 member|kernel|6.6.134-1|boot|Linux kernel required to boot the installed system
@@ -19,3 +19,4 @@ member|spm|1.3.0-2|package-management|Offline-first package manager and transact
 member|doas|6.8.2-1|privilege|Privilege escalation utility for administrative login
 member|curl|8.11.0-1|network-download|HTTPS client required for repository updates
 member|ca-certificates|20260816ubuntu0.26.04.2-1|network-download|Trusted CA bundle required for TLS verification
+member|wpa-supplicant|2.10-1|network-wifi|Wi-Fi supplicant required by sane-net wifi on wireless appliances

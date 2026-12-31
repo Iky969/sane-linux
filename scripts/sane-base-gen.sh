@@ -83,6 +83,9 @@ while IFS= read -r line || [ -n "$line" ]; do
             BASE_ARCH="${line#arch=}"
             ;;
         member\|*)
+            # Exactly five fields: a trailing empty sixth field is also invalid.
+            pipes="${line//[^|]/}"
+            [ "${#pipes}" -eq 4 ] || die "manifest line $line_no: member row must have 5 fields: member|name|version-release|category|reason"
             m_kind=""; m_name=""; m_ver=""; m_cat=""; m_reason=""; m_extra=""
             IFS='|' read -r m_kind m_name m_ver m_cat m_reason m_extra <<EOF
 $line
@@ -145,7 +148,11 @@ for archive in "${archives[@]}"; do
     ident="$("$RESOLVE_HELPER" package-identity "$c_version" "$c_release" "$c_epoch" 2>/dev/null)" || die "invalid version identity in $archive"
     IFS="$(printf '\t')" read -r c_epoch c_up c_release c_full <<< "$ident"
 
-    if tar -tf "$archive" 2>/dev/null | grep -qxF './.META/depends'; then
+    # Save the complete listing first: a `tar -tf | grep -q` pipeline exits
+    # early and, with pipefail, reports failure after grep finds the member,
+    # which would silently discard a valid .META/depends.
+    tar -tf "$archive" > "$TMP/tarlist" 2>/dev/null || die "cannot read archive listing: $archive"
+    if grep -qxF './.META/depends' "$TMP/tarlist"; then
         tar -xOf "$archive" ./.META/depends > "$dep_file" 2>/dev/null || die "cannot read .META/depends from $archive"
     else
         : > "$dep_file"
@@ -183,7 +190,7 @@ rm -f "$TMP/meta.$$.tmp" "$TMP/deps.$$.tmp" "$TMP/deps.norm" "$TMP/deps.mf" "$TM
 # Every direct member must have its exact version present in the target set.
 while IFS=$'\t' read -r d_name d_ver d_cat d_reason; do
     found=0
-    while IFS=$'\t' read -r c_name c_epoch c_up c_rel c_arch c_src c_sha c_deps; do
+    while IFS=$'\t' read -r c_name c_epoch c_up c_rel c_arch _c_src _c_sha _c_deps; do
         [ "$c_name" = "$d_name" ] || continue
         if [ "$c_epoch" = "0" ]; then c_full="$c_up-$c_rel"; else c_full="$c_epoch:$c_up-$c_rel"; fi
         [ "$c_full" = "$d_ver" ] || continue
@@ -202,7 +209,7 @@ done < "$TMP/direct.tsv"
     while IFS=$'\t' read -r d_name d_ver d_cat d_reason; do
         printf 'request\t%s=%s\n' "$d_name" "$d_ver"
     done < "$TMP/direct.tsv"
-    while IFS=$'\t' read -r c_name c_epoch c_up c_rel c_arch c_src c_sha c_deps; do
+    while IFS=$'\t' read -r c_name c_epoch c_up c_rel c_arch c_src c_sha _c_deps; do
         printf 'candidate\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tok\n' \
             "$c_name" "$c_epoch" "$c_up" "$c_rel" "$c_arch" "$c_src" "$c_sha"
         dep_path="$TMP/cdeps.$c_name.$c_epoch.$c_up.$c_rel.$c_arch"
@@ -237,16 +244,27 @@ LC_ALL=C sort -u "$TMP/depends.candidate" -o "$TMP/depends.candidate"
 
 # Provenance of each closure member: direct rows come from the manifest
 # (category + reason); transitive members are attributed to the selected
-# closure packages that require them.
+# closure packages that require them. Edges are collected only from the
+# identities the resolver actually selected, so an unused archive of another
+# version cannot change the recorded via= parents.
 : > "$TMP/edges.tsv"
-while IFS=$'\t' read -r c_name c_epoch c_up c_rel c_arch c_src c_sha c_deps; do
+while IFS=$'\t' read -r p_action p_name p_epoch p_up p_rel p_arch _p_rest; do
+    [ -n "$p_action" ] || continue
+    c_row="$(awk -F'\t' -v n="$p_name" -v e="$p_epoch" -v u="$p_up" -v r="$p_rel" -v a="$p_arch" \
+        '$1==n && $2==e && $3==u && $4==r && $5==a {print; exit}' "$TMP/candidates.tsv")"
+    [ -n "$c_row" ] || die "resolver selected unknown candidate identity $p_name=$p_epoch:$p_up-$p_rel/$p_arch"
+    {
+        IFS=$'\t' read -r _s_name _s_epoch _s_up _s_rel _s_arch _s_src _s_sha s_deps
+    } <<EOF
+$c_row
+EOF
     while IFS= read -r dep || [ -n "$dep" ]; do
         [ -n "$dep" ] || continue
         dep_name="$(printf '%s' "$dep" | sed 's/[<>=].*$//')"
         [ -n "$dep_name" ] || continue
-        printf '%s\t%s\n' "$c_name" "$dep_name" >> "$TMP/edges.tsv"
-    done < "$c_deps"
-done < "$TMP/candidates.tsv"
+        printf '%s\t%s\n' "$p_name" "$dep_name" >> "$TMP/edges.tsv"
+    done < "$s_deps"
+done < "$TMP/plan.txt"
 : > "$TMP/closure"
 while IFS=$'\t' read -r action p_name p_epoch p_up p_rel _ _ _ _; do
     [ -n "$action" ] || continue

@@ -167,7 +167,8 @@ lint-shell:
 		scripts/build-package.sh scripts/build-rootfs.sh scripts/make-image.sh \
 		scripts/provision-accounts.sh scripts/run-qemu.sh scripts/sane-account-recovery \
 		scripts/sane-accounts scripts/sane-firstboot scripts/sane-install.sh \
-		scripts/sane-reliability scripts/spm \
+		scripts/sane-reliability scripts/sane-base-gen.sh scripts/spm \
+		scripts/publish-repo.sh \
 		packages/ninit/x/usr/bin/sane-net packages/ninit/x/usr/bin/sane-ctl
 
 prebuilt:

@@ -336,6 +336,55 @@ if [ "$tgt_bytes" -le 0 ] || [ "$tgt_bytes" -lt "$MIN_DISK_BYTES" ]; then
     die "Target disk $TARGET size is invalid or too small ($((tgt_bytes / 1024 / 1024))MB). Minimum required: 256MB ($MIN_DISK_BYTES bytes)"
 fi
 
+# Track staging directories and temp files for clean exit / failure cleanup.
+# The trap is registered before the first preflight temp file is created so a
+# preflight failure cannot leak /tmp files.
+CLEANUP_MOUNTS=""
+CLEANUP_DIRS=""
+CLEANUP_FILES=""
+FLOCK_PROBE_DIR=""
+cleanup() {
+    set +e
+    if [ -n "$FLOCK_PROBE_DIR" ] && [ -d "$FLOCK_PROBE_DIR" ]; then
+        rm -rf "$FLOCK_PROBE_DIR" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+    fi
+    if [ -n "$CLEANUP_MOUNTS" ]; then
+        for mnt in $CLEANUP_MOUNTS; do
+            if is_mounted "$mnt"; then
+                umount -f "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+            fi
+            if ! is_mounted "$mnt" && [ -d "$mnt" ]; then
+                rmdir "$mnt" 2>/dev/null || true
+            fi
+        done
+    fi
+    if [ -n "$CLEANUP_DIRS" ]; then
+        for d in $CLEANUP_DIRS; do
+            [ -d "$d" ] && rm -rf "$d" 2>/dev/null || true
+        done
+    fi
+    if [ -n "$CLEANUP_FILES" ]; then
+        for f in $CLEANUP_FILES; do
+            [ -e "$f" ] && rm -f "$f" 2>/dev/null || true
+        done
+    fi
+    if [ -n "$SNAPSHOT_LIST_TMP" ] && [ -e "$SNAPSHOT_LIST_TMP" ]; then
+        rm -f "$SNAPSHOT_LIST_TMP" 2>/dev/null || true
+        SNAPSHOT_LIST_TMP=""
+    fi
+}
+# POSIX shells may run a signal trap after a foreground command returns.  Exit
+# explicitly from cancellation handlers so cleanup cannot resume installation.
+cancelled() {
+    cleanup
+    exit 130
+}
+trap cleanup EXIT
+# HUP matters too: a dropped SSH/telnet session must not leave the target
+# filesystems mounted.
+trap cancelled INT TERM HUP
+
 # Preflight Check 2: resolve the sane-base closure from the local snapshot and
 # verify every selected archive is intact before touching the target disk.
 SNAPSHOT_LIST_TMP=$(mktemp /tmp/sane-snapshot.XXXXXX) || die "Preflight: cannot create snapshot list temp file"
@@ -446,53 +495,6 @@ is_mounted() {
     fi
     awk -v m="$_mnt" '$2 == m { found = 1; exit } END { exit !found }' /proc/mounts 2>/dev/null
 }
-
-# Track staging directories and temp files for clean exit / failure cleanup
-CLEANUP_MOUNTS=""
-CLEANUP_DIRS=""
-CLEANUP_FILES=""
-FLOCK_PROBE_DIR=""
-cleanup() {
-    set +e
-    if [ -n "$FLOCK_PROBE_DIR" ] && [ -d "$FLOCK_PROBE_DIR" ]; then
-        rm -rf "$FLOCK_PROBE_DIR" 2>/dev/null || true
-        FLOCK_PROBE_DIR=""
-    fi
-    if [ -n "$CLEANUP_MOUNTS" ]; then
-        for mnt in $CLEANUP_MOUNTS; do
-            if is_mounted "$mnt"; then
-                umount -f "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
-            fi
-            if ! is_mounted "$mnt" && [ -d "$mnt" ]; then
-                rmdir "$mnt" 2>/dev/null || true
-            fi
-        done
-    fi
-    if [ -n "$CLEANUP_DIRS" ]; then
-        for d in $CLEANUP_DIRS; do
-            [ -d "$d" ] && rm -rf "$d" 2>/dev/null || true
-        done
-    fi
-    if [ -n "$CLEANUP_FILES" ]; then
-        for f in $CLEANUP_FILES; do
-            [ -e "$f" ] && rm -f "$f" 2>/dev/null || true
-        done
-    fi
-    if [ -n "$SNAPSHOT_LIST_TMP" ] && [ -e "$SNAPSHOT_LIST_TMP" ]; then
-        rm -f "$SNAPSHOT_LIST_TMP" 2>/dev/null || true
-        SNAPSHOT_LIST_TMP=""
-    fi
-}
-# POSIX shells may run a signal trap after a foreground command returns.  Exit
-# explicitly from cancellation handlers so cleanup cannot resume installation.
-cancelled() {
-    cleanup
-    exit 130
-}
-trap cleanup EXIT
-# HUP matters too: a dropped SSH/telnet session must not leave the target
-# filesystems mounted.
-trap cancelled INT TERM HUP
 
 log "S.A.N.E Linux Offline Installer"
 info "Target Device : $TARGET"

@@ -735,7 +735,18 @@ EOF
             test_fail "BusyBox ELF verification" "BusyBox builder rejected valid static busybox"
             return
         fi
-        local bb_pkg="$odir/busybox-1.37.0-1-x86_64.spm.tar.xz"
+        # The produced package name follows the selected binary's version
+        # (prebuilt 1.37.0 vs source-built 1.36.1), so discover it.
+        local bb_pkg="" bb_candidate
+        for bb_candidate in "$odir"/busybox-*-x86_64.spm.tar.xz; do
+            [ -f "$bb_candidate" ] || continue
+            bb_pkg="$bb_candidate"
+            break
+        done
+        if [ -z "$bb_pkg" ]; then
+            test_fail "BusyBox ELF verification" "BusyBox builder produced no package archive"
+            return
+        fi
         local bb_files
         bb_files="$(tar -xOf "$bb_pkg" ./.META/files)"
         for req_applet in bin/stty bin/sha256sum bin/gzip bin/mountpoint bin/awk bin/mktemp; do
@@ -1261,6 +1272,12 @@ test_ninit_package_legal_and_provenance() {
     local scratch_pkg="$tdir/repo/packages/ninit"
     local pkg="$odir/ninit-1.2.0-2-x86_64.spm.tar.xz"
 
+    # Ordering dependency: this case asserts the *prebuilt* ninit payload
+    # (tracked variant=prebuilt sidecar). It must run against a pristine
+    # packages/ninit tree; after a host rebuild of the ninit package the
+    # payload is the static-PIE host build and 18/19 scenarios would flip to
+    # the host-rebuild variant instead. Run this suite before `make packages`
+    # source builds (or restore the prebuilt payload afterwards).
     # Prebuilt variant: the published binary must keep variant=prebuilt.
     cp -a "$REPO_ROOT/packages/ninit/x/sbin/init" "$tdir/repo/ninit"
     if ! "$recipe" "$odir" >/dev/null 2>&1; then

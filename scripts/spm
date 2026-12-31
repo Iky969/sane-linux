@@ -14,7 +14,7 @@
 #   spm install <pkg.spm.tar.xz>... [--root <path>]
 #   spm remove <pkg-name> [--root <path>]
 #   spm plan [--index FILE] <sane-base snapshot archives...>
-#   spm upgrade [--resume] [--allow-downgrade] [--index FILE] <archives...>
+#   spm upgrade [--resume] [--abort] [--allow-downgrade] [--index FILE] <archives...>
 #   spm status
 #   spm world [list|add <pkg>|remove <pkg>|report]
 
@@ -1279,6 +1279,7 @@ cleanup_all() {
     [ -z "$PLAN_TMP" ] || { rm -rf "$PLAN_TMP"; PLAN_TMP=""; }
     [ -z "$PLAN_WORK_DIR" ] || { rm -rf "$PLAN_WORK_DIR"; PLAN_WORK_DIR=""; }
     [ -z "$PLAN_NEW_DIR" ] || { rm -rf "$PLAN_NEW_DIR"; PLAN_NEW_DIR=""; }
+    [ -z "$PLAN_VERIFY_DIR" ] || { rm -rf "$PLAN_VERIFY_DIR"; PLAN_VERIFY_DIR=""; }
     [ -z "${FSYNC_LIST:-}" ] || { rm -f "$FSYNC_LIST"; FSYNC_LIST=""; }
     rm -f "$SPM_DB_DIR"/.sorted_depth.$$ "$SPM_DB_DIR"/.sorted_depth.$$.sorted \
           "$SPM_DB_DIR"/.sorted_rem.$$ "$SPM_DB_DIR"/.dirs_rem.$$ 2>/dev/null || true
@@ -1616,7 +1617,9 @@ recover_interrupted_journals() {
             # retry. Once confirmed, the complete new state is kept. A durable
             # .rollback-done proves this .committed came from retiring a
             # completed rollback, so never turn it back into a kept commit.
+            local commit_kept=true
             if [ -e "$staging_dir/.rollback-done" ]; then
+                commit_kept=false
                 warn "Completed rollback found; finishing cleanup: $staging_dir"
             elif [ -e "$staging_dir/.commit-uncertain" ]; then
                 if fsync_exec_paths "$staging_dir/.committed" "$staging_dir"; then
@@ -1627,6 +1630,16 @@ recover_interrupted_journals() {
                     FAILED_TX=$((FAILED_TX + 1))
                     continue
                 fi
+            fi
+            if [ "$commit_kept" = true ] && [ -f "$staging_dir/.reboot-intent" ]; then
+                # The transaction committed: replay the reboot intent that was
+                # persisted inside the transaction before the commit sentinel.
+                local intent_pkg="" intent_full=""
+                while IFS="$(printf '\t')" read -r intent_pkg intent_full || [ -n "$intent_pkg" ]; do
+                    [ -n "$intent_pkg" ] || continue
+                    reboot_record_entry "$intent_pkg" "$intent_full" || \
+                        warn "could not replay reboot intent for $intent_pkg=$intent_full"
+                done < "$staging_dir/.reboot-intent"
             fi
             if rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null && \
                rm -rf "$staging_dir" 2>/dev/null; then
@@ -3324,6 +3337,44 @@ plan_reboot_entry_for_action() {
         warn "Could not persist reboot-required state for $name=$full"
 }
 
+PLAN_VERIFY_DIR=""
+
+# Extract one target archive to a host temp directory and run the same staged
+# payload audits the install path enforces (types, hardlinks, symlinks,
+# setuid/setgid, manifest parity, checksums, service snippets). Validation
+# happens before the plan is persisted, so a rejected archive can never leave
+# an activated-but-unappliable pending plan behind.
+verify_plan_archive_payload() {
+    local archive="$1" vbase vdir out
+    vbase="$(host_pin_temp_base)" || \
+        die "No writable host temp directory outside target root for payload verification"
+    vdir="$(mktemp -d "$vbase/spm-payload.XXXXXX")" || \
+        die "Cannot create plan payload verification directory"
+    PLAN_VERIFY_DIR="$vdir"
+    mkdir -p "$vdir/stage" || die "Cannot create plan payload verification staging"
+    out="$(
+        {
+            tar -C "$vdir/stage" --no-same-owner -xf "$archive" &&
+                [ ! -L "$vdir/stage/x" ] && [ -d "$vdir/stage/x" ] &&
+                [ ! -L "$vdir/stage/.META" ] && [ -d "$vdir/stage/.META" ] &&
+                verify_staged_payload_types "$vdir/stage" &&
+                verify_staged_no_hardlinks "$vdir/stage" &&
+                verify_staged_symlinks "$vdir/stage" &&
+                ! find -H "$vdir/stage/x" \( -perm -4000 -o -perm -2000 \) 2>/dev/null | grep -q . &&
+                verify_manifest_payload_parity "$vdir/stage" &&
+                verify_payload_checksums "$vdir/stage" &&
+                validate_service_snippets "$vdir/stage"
+        } 2>&1
+    )" || {
+        rm -rf "$vdir"
+        PLAN_VERIFY_DIR=""
+        die "Target archive payload failed verification: $archive${out:+: $out}"
+    }
+    rm -rf "$vdir"
+    PLAN_VERIFY_DIR=""
+    return 0
+}
+
 # Build a plan in a host temp directory. Sets BUILD_WORK_DIR. Reads global
 # BUILD_INDEX_FILE, BUILD_ALLOW_DOWNGRADE and the archive arguments "$@".
 # All validation happens before any target root mutation.
@@ -3346,6 +3397,8 @@ build_upgrade_plan_work() {
         cp -p "$archive_abs" "$work/archives/cand-$idx.spm" || die "Cannot copy archive into plan work: $archive"
         archive_preflight_check "$work/archives/cand-$idx.spm"
         inspect_archive_metadata "$work/archives/cand-$idx.spm" "$work_pkg"
+        # Full payload validation before the plan is persisted/activated.
+        verify_plan_archive_payload "$work/archives/cand-$idx.spm"
         local m_name m_epoch m_up m_rel m_arch m_full m_sha p_type p_base p_gen
         {
             IFS="$(printf '\t')" read -r m_name m_epoch m_up m_rel m_arch m_full m_sha
@@ -3439,6 +3492,20 @@ build_upgrade_plan_work() {
             die "Archive '$c_name=$c_full' is outside the target sane-base closure"
         grep -qxF "$(printf '%s\t%s' "$c_name" "$c_full")" "$work/pin-map.tsv" || \
             die "Archive '$c_name=$c_full' does not match the exact pin in sane-base closure"
+    done < "$work/candidates.tsv"
+
+    # The flattened exact closure must be complete: every dependency of every
+    # target member must itself be a pinned target member. Otherwise the
+    # resolver could keep an unpinned installed package and the recorded
+    # generation would depend on unrelated installed state.
+    while IFS="$(printf '\t')" read -r c_idx c_name _c_epoch _c_up _c_rel _c_full _c_arch _c_sha _c_type _ _ c_work; do
+        while IFS= read -r dep || [ -n "$dep" ]; do
+            [ -n "$dep" ] || continue
+            dep_name="${dep%%[<>=]*}"
+            [ -n "$dep_name" ] || continue
+            grep -qF "$(printf '%s\t' "$dep_name")" "$work/pin-map.tsv" || \
+                die "Target closure is incomplete: '$c_name' requires '$dep_name' but it is not pinned in the sane-base closure"
+        done < "$c_work/effective-deps"
     done < "$work/candidates.tsv"
 
     # Index epoch/generation pairing metadata.
@@ -3994,7 +4061,11 @@ cmd_plan() {
         esac
     done
     [ $# -ge 1 ] || die "Missing package archive path(s) for 'plan' subcommand"
-    acquire_lock
+    # A preview must never mutate the target: acquire the exclusive lock
+    # without the automatic journal recovery and refuse pending transactions
+    # instead, so interrupted installs stay untouched until 'spm recover'.
+    lock_acquire exclusive "exclusive"
+    refuse_pending_transactions
     prepare_plan_resolver
     build_upgrade_plan_work "$index_file" "$@"
     print_plan_summary "$BUILD_WORK_DIR"
@@ -4002,10 +4073,11 @@ cmd_plan() {
 }
 
 cmd_upgrade() {
-    local index_file="" resume=false arg
+    local index_file="" resume=false abort=false arg
     while [ $# -gt 0 ]; do
         case "$1" in
             --resume) resume=true; shift ;;
+            --abort) abort=true; shift ;;
             --index)
                 [ $# -ge 2 ] || die "--index requires a file argument"
                 index_file="$2"; shift 2 ;;
@@ -4017,6 +4089,27 @@ cmd_upgrade() {
         esac
     done
     acquire_lock
+    if [ "$abort" = true ]; then
+        [ "$resume" != true ] || die "--abort cannot be combined with --resume"
+        [ $# -eq 0 ] || die "'upgrade --abort' takes no archive arguments"
+        if [ ! -d "$PLAN_DIR" ] || [ ! -f "$PLAN_STATE" ]; then
+            log "No pending upgrade plan to abort"
+            reboot_warn_if_pending
+            release_lock
+            return 0
+        fi
+        local abort_phase
+        abort_phase="$(plan_get phase)"
+        [ "$abort_phase" = "planned" ] || \
+            die "Cannot abort an upgrade plan in phase '$abort_phase': actions may already be committed; use 'spm upgrade --resume'"
+        rm -rf "$PLAN_DIR" 2>/dev/null || die "Cannot remove the planned upgrade plan directory"
+        fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || \
+            warn "upgrade plan abort durability barrier failed"
+        log "Upgrade plan aborted before any action was committed"
+        reboot_warn_if_pending
+        release_lock
+        return 0
+    fi
     if [ "$resume" = true ]; then
         [ $# -eq 0 ] || die "'upgrade --resume' uses the persisted plan and takes no archives"
         if [ ! -d "$PLAN_DIR" ] || [ ! -f "$PLAN_STATE" ]; then
@@ -4046,6 +4139,9 @@ cmd_upgrade() {
     build_upgrade_plan_work "$index_file" "$@"
     print_plan_summary "$BUILD_WORK_DIR"
     commit_plan_dir "$BUILD_WORK_DIR"
+    # Crash hook between persisting the plan (phase=planned) and the first
+    # apply step: --abort is still valid here.
+    spm_test_crash upgrade-planned
     plan_apply
     release_lock
 }
@@ -4502,6 +4598,12 @@ apply_package_archive() {
     } <<EOF
 $identity
 EOF
+
+    # Pre-transaction installed identity, captured before any DB mutation: the
+    # reboot intent written into the staging tree before the commit sentinel
+    # needs the *old* version to decide whether the boot/runtime set changes.
+    local pre_commit_old_full=""
+    pre_commit_old_full="$(installed_package_info "$pkg_name" 2>/dev/null | cut -f1)" || pre_commit_old_full=""
 
     log "Step 3/6: Checking for file collisions against providers index..."
     local files_content
@@ -5141,6 +5243,16 @@ EOF
     # Barrier: all DB files and their directories durable before the sentinel.
     fsync_list_flush_require "database switch"
 
+    # Persist the reboot intent inside the transaction tree: a crash after the
+    # commit sentinel but before the post-commit bookkeeping must still record
+    # reboot-required during recovery. A rolled-back transaction discards the
+    # file together with its staging tree.
+    if package_requires_reboot "$pkg_name" && [ "$pre_commit_old_full" != "$pkg_full" ]; then
+        printf '%s\t%s\n' "$pkg_name" "$pkg_full" > "$STAGING_DIR/.reboot-intent" || rollback_transaction
+        fsync_exec_paths "$STAGING_DIR/.reboot-intent" "$STAGING_DIR" >/dev/null 2>&1 || \
+            warn "reboot intent durability barrier failed; post-commit recording still applies: $STAGING_DIR"
+    fi
+
     # Two-phase commit sentinel: atomically rename .journal -> .committed BEFORE cleanup
     # so SIGKILL during cleanup never causes recovery to roll back a committed package.
     # The lock must still refer to the inode we hold before we commit.
@@ -5500,6 +5612,16 @@ cmd_remove() {
     fi
 
     spm_test_crash remove-post-trash
+
+    # Persist the reboot intent for the removed version inside the transaction
+    # tree (see the install path): recovery replays it for a committed removal
+    # and discards it together with the staging tree on rollback.
+    if package_requires_reboot "$pkg_name" && [ -n "$removed_full" ]; then
+        printf '%s\t%s\n' "$pkg_name" "$removed_full" > "$STAGING_DIR/.reboot-intent" || \
+            warn "could not write removal reboot intent: $STAGING_DIR"
+        fsync_exec_paths "$STAGING_DIR/.reboot-intent" "$STAGING_DIR" >/dev/null 2>&1 || \
+            warn "removal reboot intent durability barrier failed: $STAGING_DIR"
+    fi
 
     log "Step 3/3: Committing removal..."
     # Two-phase commit sentinel: all detached DB state and source directory
@@ -5913,10 +6035,12 @@ cmd_recover() {
     # present, a concurrent removal's active files never are.
     rm -f "$SPM_DB_DIR"/.sorted_depth.* "$SPM_DB_DIR"/.sorted_depth.*.sorted \
           "$SPM_DB_DIR"/.sorted_rem.* "$SPM_DB_DIR"/.dirs_rem.* 2>/dev/null || true
+    # Reconcile reboot-required while the exclusive lock is still held so the
+    # read/publish cannot race with a concurrent package operation.
+    reboot_warn_if_pending
     release_lock
     [ "$RECOVERED_TX" -gt 0 ] && log "SPM recovery: $RECOVERED_TX interrupted transaction(s) recovered"
     [ "$CLEANED_TX" -gt 0 ] && log "SPM recovery: $CLEANED_TX incomplete staging dir(s) cleaned"
-    reboot_warn_if_pending
     if [ "$FAILED_TX" -gt 0 ]; then
         warn "SPM recovery: $FAILED_TX transaction(s) still need attention"
         return 1

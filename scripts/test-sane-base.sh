@@ -441,13 +441,13 @@ run_spm --root "$rootD" install "$@" > "$TEST_TMP/rootD-install.out" 2>&1 || \
 appa_before="$(stat -c '%i:%Y' "$rootD/usr/bin/appa" 2>/dev/null || true)"
 world_before="$(LC_ALL=C sort "$rootD/var/lib/spm/world")"
 rc=0
-run_spm --root "$rootD" upgrade "$GEN1"/sane-base-1-1-x86_64.spm.tar.xz "$GEN1"/sane-base-1-1-x86_64.spm.tar.xz "$@" > /dev/null 2> "$TEST_TMP/adopt.err" || rc=$?
+adopt_dup_err="$(run_spm --root "$rootD" upgrade "$GEN1"/sane-base-1-1-x86_64.spm.tar.xz "$GEN1"/sane-base-1-1-x86_64.spm.tar.xz "$@" 2>&1 >/dev/null)" || rc=$?
 # The command above intentionally duplicates sane-base to prove duplicate input
 # rejection; then run the real adoption below.
-if [ "$rc" -ne 0 ]; then
+if [ "$rc" -ne 0 ] && printf '%s\n' "$adopt_dup_err" | grep -q 'exactly one sane-base archive'; then
     ok "duplicate archive names in a sane-base snapshot are rejected"
 else
-    bad "duplicate archive names in a sane-base snapshot are rejected" "unexpected success"
+    bad "duplicate archive names in a sane-base snapshot are rejected" "rc=$rc err=$adopt_dup_err"
 fi
 set --
 for f in "$GEN1"/*.spm.tar.xz; do set -- "$@" "$f"; done
@@ -697,6 +697,170 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# 9c. Preview purity, abort, pre-activation payload validation, closure
+#     completeness and reboot-intent replay
+# -----------------------------------------------------------------------------
+# spm plan must not run mutating recovery: after an interrupted install it
+# refuses instead of restoring the interrupted package behind the caller's back.
+mkpkg "$TEST_TMP/interrupted-1.0-1-x86_64.spm.tar.xz" interrupted 1.0 1 x86_64 false "interrupted" "" package ""
+rootP="$TEST_TMP/rootP"
+mkdir -p "$rootP"
+touch "$rootP/.spm-test-root"
+rc=0
+SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
+    run_spm --root "$rootP" install "$TEST_TMP/interrupted-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
+pending_count=0
+for d in "$rootP/var/lib/spm/staging"/tx-*; do
+    [ -d "$d" ] && pending_count=$((pending_count + 1))
+done
+set --
+for f in "$GEN1"/*.spm.tar.xz; do set -- "$@" "$f"; done
+rc=0
+plan_err="$(run_spm --root "$rootP" plan "$@" 2>&1 >/dev/null)" || rc=$?
+if [ "$rc" -ne 0 ] && [ "$pending_count" -ge 1 ] && \
+   printf '%s\n' "$plan_err" | grep -q 'unfinished spm transaction' && \
+   [ ! -d "$rootP/var/lib/spm/installed/interrupted" ]; then
+    ok "spm plan refuses pending transactions instead of running recovery"
+else
+    bad "spm plan refuses pending transactions instead of running recovery" "rc=$rc pending=$pending_count err=$plan_err"
+fi
+rc2=0
+run_spm --root "$rootP" recover > "$TEST_TMP/recoverP.out" 2>&1 || rc2=$?
+[ "$rc2" -eq 0 ] || bad "recover clears pending transactions for rootP" "$(cat "$TEST_TMP/recoverP.out")"
+
+# upgrade --abort: allowed in phase planned, refused once actions may have
+# committed, and absent plans report cleanly.
+set --
+for f in "$GEN2"/*.spm.tar.xz; do set -- "$@" "$f"; done
+rc=0
+abort_err="$(run_spm --root "$rootP" upgrade --abort 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s\n' "$abort_err" | grep -q 'No pending upgrade plan to abort'; then
+    ok "upgrade --abort reports cleanly without a plan"
+else
+    bad "upgrade --abort reports cleanly without a plan" "rc=$rc err=$abort_err"
+fi
+set --
+for f in "$GEN1"/*.spm.tar.xz; do set -- "$@" "$f"; done
+rc=0
+run_spm --root "$rootP" plan "$@" >/dev/null 2>&1 || bad "plan rootP gen1" "failed"
+run_spm --root "$rootP" upgrade "$@" >/dev/null 2>&1 || bad "upgrade rootP gen1" "failed"
+set --
+for f in "$GEN2"/*.spm.tar.xz; do set -- "$@" "$f"; done
+run_spm --root "$rootP" plan "$@" >/dev/null 2>&1 || bad "plan rootP gen2" "failed"
+# Crash between persisting the plan (phase=planned) and the first apply step.
+rc=0
+SPM_TEST_CRASH_AT=upgrade-planned SPM_TEST_CRASH_MODE=exit \
+    run_spm --root "$rootP" upgrade "$@" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 137 ] && [ -f "$rootP/var/lib/spm/plan/state" ] && \
+   grep -q '^phase=planned$' "$rootP/var/lib/spm/plan/state"; then
+    :
+else
+    bad "crash before apply leaves a planned plan" "rc=$rc state=$(cat "$rootP/var/lib/spm/plan/state" 2>/dev/null)"
+fi
+rc=0
+abort_err="$(run_spm --root "$rootP" upgrade --abort 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && [ ! -d "$rootP/var/lib/spm/plan" ] && \
+   printf '%s\n' "$abort_err" | grep -q 'aborted before any action was committed'; then
+    ok "upgrade --abort discards a plan in phase planned"
+else
+    bad "upgrade --abort discards a plan in phase planned" "rc=$rc err=$abort_err"
+fi
+rc=0
+SPM_TEST_CRASH_AT=upgrade-after-libx SPM_TEST_CRASH_MODE=exit \
+    run_spm --root "$rootP" upgrade "$@" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 137 ] || bad "crash mid-upgrade rootP" "rc=$rc"
+rc=0
+abort_err="$(run_spm --root "$rootP" upgrade --abort 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$abort_err" | grep -q "Cannot abort an upgrade plan in phase 'applying'" && \
+   [ -f "$rootP/var/lib/spm/plan/state" ]; then
+    ok "upgrade --abort is refused once actions may have committed"
+else
+    bad "upgrade --abort is refused once actions may have committed" "rc=$rc err=$abort_err"
+fi
+run_spm --root "$rootP" upgrade --resume >/dev/null 2>&1 || bad "resume rootP" "failed"
+
+# A corrupted payload is rejected during planning, before any plan is persisted.
+cp "$GEN2/kernel-2.0-1-x86_64.spm.tar.xz" "$TEST_TMP/corrupt-kernel.spm.tar.xz"
+python3 - "$TEST_TMP/corrupt-kernel.spm.tar.xz" <<'PYEOF'
+import sys, io, tarfile, lzma, hashlib
+path = sys.argv[1]
+with lzma.open(path, "rb") as xz:
+    raw = xz.read()
+buf = io.BytesIO(raw)
+tf = tarfile.open(fileobj=buf, mode="r:")
+entries = []
+for m in tf:
+    if m.name == "./x/usr/bin/kernel":
+        m2 = tarfile.TarInfo(m.name)
+        m2.size = 6
+        entries.append((m2, b"evil\n" + b"x" * 10))
+    else:
+        entries.append((m, tf.extractfile(m).read() if m.isreg() else None))
+out = io.BytesIO()
+with lzma.open(out, "wb", preset=6) as xz:
+    with tarfile.open(fileobj=xz, mode="w") as w:
+        for meta, data in entries:
+            if data is None:
+                w.addfile(meta)
+            else:
+                w.addfile(meta, io.BytesIO(data))
+open(path, "wb").write(out.getvalue())
+PYEOF
+set --
+for f in "$GEN2"/*.spm.tar.xz; do
+    case "${f##*/}" in kernel-*) continue ;; esac
+    set -- "$@" "$f"
+done
+set -- "$@" "$TEST_TMP/corrupt-kernel.spm.tar.xz"
+rootC2="$TEST_TMP/rootC2"
+run_spm --root "$rootC2" upgrade "$GEN1"/*.spm.tar.xz >/dev/null 2>&1 || bad "install rootC2 gen1" "failed"
+rc=0
+corrupt_err="$(run_spm --root "$rootC2" upgrade "$@" 2>&1 >/dev/null)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$corrupt_err" | grep -q 'Target archive payload failed verification' && \
+   [ ! -d "$rootC2/var/lib/spm/plan" ] && \
+   [ "$(cat "$rootC2/var/lib/spm/installed/kernel/version" 2>/dev/null)" = "1.0-1" ]; then
+    ok "corrupt target payload is rejected before plan activation"
+else
+    bad "corrupt target payload is rejected before plan activation" "rc=$rc err=$corrupt_err"
+fi
+
+# Closure completeness: a member depending on an unpinned package is rejected.
+incomplete_dir="$TEST_TMP/incomplete"
+mkdir -p "$incomplete_dir"
+mkpkg "$incomplete_dir/lonely-1.0-1-x86_64.spm.tar.xz" lonely 1.0 1 x86_64 false "lonely" $'ghost>=1.0-1' package ""
+mkpkg "$incomplete_dir/sane-base-1-1-x86_64.spm.tar.xz" sane-base 1 1 x86_64 true "incomplete" $'lonely=1.0-1' meta 1
+rootI="$TEST_TMP/rootI"
+run_spm --root "$rootI" init >/dev/null 2>&1 || bad "init rootI" "failed"
+set --
+for f in "$incomplete_dir"/*.spm.tar.xz; do set -- "$@" "$f"; done
+rc=0
+incomplete_err="$(run_spm --root "$rootI" plan "$@" 2>&1 >/dev/null)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$incomplete_err" | grep -q "requires 'ghost' but it is not pinned"; then
+    ok "planner rejects a target closure with unpinned dependencies"
+else
+    bad "planner rejects a target closure with unpinned dependencies" "rc=$rc err=$incomplete_err"
+fi
+
+# Reboot intent survives a crash at the commit sentinel: recovery keeps the
+# committed install and records reboot-required from the persisted intent.
+rootR="$TEST_TMP/rootR"
+run_spm --root "$rootR" init >/dev/null 2>&1 || bad "init rootR" "failed"
+touch "$rootR/.spm-test-root"
+rc=0
+SPM_TEST_CRASH_AT=commit-sentinel SPM_TEST_CRASH_MODE=kill \
+    run_spm --root "$rootR" install "$GEN1/kernel-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
+rc2=0
+run_spm --root "$rootR" recover > "$TEST_TMP/recoverR.out" 2>&1 || rc2=$?
+if [ "$rc" -eq 137 ] && [ "$rc2" -eq 0 ] && \
+   [ "$(cat "$rootR/var/lib/spm/installed/kernel/version" 2>/dev/null)" = "1.0-1" ] && \
+   grep -q "^kernel$(printf '\t')1.0-1" "$rootR/var/lib/spm/reboot-required" 2>/dev/null; then
+    ok "reboot intent is replayed by recovery after a commit-sentinel crash"
+else
+    bad "reboot intent is replayed by recovery after a commit-sentinel crash" \
+        "crash_rc=$rc recover_rc=$rc2 reboot=$(cat "$rootR/var/lib/spm/reboot-required" 2>/dev/null)"
+fi
+
+# -----------------------------------------------------------------------------
 # 10. Manifest generator: closure, provenance, stale output and validation failures
 # -----------------------------------------------------------------------------
 gpack="$TEST_TMP/genpack"
@@ -731,8 +895,10 @@ if [ "$rc" -ne 0 ] && printf '%s\n' "$err" | grep -q 'stale generated metadata';
 else
     bad "sane-base generator --check rejects stale generated metadata" "rc=$rc err=$err"
 fi
-# Restore generated output for the remaining baseline comparisons.
-bash "$REPO_ROOT/scripts/sane-base-gen.sh" --packages "$gpack" --manifest "$TEST_TMP/gmanifest" --out "$gout" >/dev/null 2>&1 || true
+# Restore generated output for the remaining baseline comparisons; a restore
+# failure must fail the run instead of silently comparing stale output.
+bash "$REPO_ROOT/scripts/sane-base-gen.sh" --packages "$gpack" --manifest "$TEST_TMP/gmanifest" --out "$gout" >/dev/null 2>&1 || \
+    { bad "sane-base generator baseline restore" "regeneration failed"; }
 gen_expect_fail() {
     local label="$1" manifest_content="$2" pattern="$3" dir="${4:-$gpack}" out_dir="${5:-$TEST_TMP/genout-bad}"
     printf '%s\n' "$manifest_content" > "$TEST_TMP/badmanifest"
@@ -748,6 +914,7 @@ gen_expect_fail "duplicate member" $'generation=1\narch=x86_64\nmember|app|1.0-1
 gen_expect_fail "unknown package" $'generation=1\narch=x86_64\nmember|ghost|1.0-1|shell-core|r' 'not available'
 gen_expect_fail "missing exact version" $'generation=1\narch=x86_64\nmember|app|2.0-1|shell-core|r' 'not available'
 gen_expect_fail "member without reason" $'generation=1\narch=x86_64\nmember|app|1.0-1|shell-core|' 'missing reason'
+gen_expect_fail "extra empty manifest field" $'generation=1\narch=x86_64\nmember|app|1.0-1|shell-core|app reason|' '5 fields'
 gcyc="$TEST_TMP/gencycle"
 mkdir -p "$gcyc"
 mkpkg "$gcyc/cyca-1.0-1-x86_64.spm.tar.xz" cyca 1.0 1 x86_64 false "cyca" "cycb" package ""

@@ -80,7 +80,7 @@ minisign -G -W -p "$WORK/test.pub" -s "$WORK/test.key" >/dev/null 2>&1 || {
 sign() { minisign -S -s "$WORK/test.key" -m "$1" -x "$1.sig" >/dev/null; }
 
 cat > "$WORK/mkpkg.py" <<'PYEOF'
-import sys, os, io, tarfile, lzma, hashlib
+import sys, os, io, tarfile, lzma, hashlib, json
 
 out, name, version, release, arch, base, deps_raw, pkgtype, generation = sys.argv[1:10]
 manifest_text = sys.argv[10] if len(sys.argv) > 10 else ""
@@ -88,6 +88,9 @@ payload = {}
 if pkgtype != "meta":
     content = os.environ.get("PAYLOAD_CONTENT", f"{name} {version}-{release}\n")
     payload[f"usr/bin/{name}"] = content
+extra_payload = os.environ.get("EXTRA_PAYLOAD")
+if extra_payload:
+    payload.update(json.loads(extra_payload))
 dirs = set()
 for p in payload:
     parts = p.split('/')
@@ -156,6 +159,7 @@ make_gen2() {
     mkpkg "$d/beta-1.0-1-x86_64.spm.tar.xz" beta 1.0 1 x86_64 false "" package ""
     mkpkg "$d/alpha-2.0-1-x86_64.spm.tar.xz" alpha 2.0 1 x86_64 false "beta>=1.0-1" package ""
     mkpkg "$d/allpkg-1.0-1-all.spm.tar.xz" allpkg 1.0 1 all false "" package ""
+    mkpkg "$d/extra-1.0-1-x86_64.spm.tar.xz" extra 1.0 1 x86_64 false "" package ""
     cat > "$d/sane.manifest" <<'EOF'
 generation=2
 arch=x86_64
@@ -502,6 +506,28 @@ else
     bad "--install of sane-base passes the verified closure to spm upgrade in one call: $(cat "$WORK/spm.log")"
 fi
 
+# Extra requested packages outside the sane-base closure are separated from the
+# planner input and installed afterwards, in dependency order.
+: > "$WORK/spm.log"
+PATH="$WORK/bin:$PATH" SPM_REPO_STATE_DIR="$WORK/state-inst-split" \
+    sh "$FETCH" -r "$URL" -k "$WORK/test.pub" --insecure --install sane-base extra >/dev/null 2>&1 \
+    && ok "--install sane-base extra runs both planner and per-package path" \
+    || bad "--install sane-base extra runs both planner and per-package path"
+upgrade_line="$(grep '^upgrade --index ' "$WORK/spm.log" | head -n1)"
+if [ -n "$upgrade_line" ] && \
+   printf '%s\n' "$upgrade_line" | grep -q 'sane-base-2-1' && \
+   printf '%s\n' "$upgrade_line" | grep -q 'alpha-2.0-1' && \
+   ! printf '%s\n' "$upgrade_line" | grep -q 'extra-1.0-1'; then
+    ok "--install hands only the sane-base closure to spm upgrade"
+else
+    bad "--install hands only the sane-base closure to spm upgrade: $upgrade_line"
+fi
+if grep '^install ' "$WORK/spm.log" | grep -q 'extra-1.0-1-x86_64.spm.tar.xz'; then
+    ok "--install installs extra requested packages after the generation upgrade"
+else
+    bad "--install installs extra requested packages after the generation upgrade: $(cat "$WORK/spm.log")"
+fi
+
 # -----------------------------------------------------------------------------
 # 5. S3 publication: repeatable targets, objects before index, immutability
 # -----------------------------------------------------------------------------
@@ -511,17 +537,44 @@ cat > "$WORK/aws-bin/aws" <<SHIM
 printf '%s\n' "\$*" >> "$WORK/aws.log"
 case "\$1 \$2" in
     "s3api head-object") exit "\${FAKE_HEAD_EXISTS:-1}" ;;
-    "s3api copy-object") exit 0 ;;
+    "s3api copy-object")
+        if [ -n "\${FAKE_COPY_FAIL:-}" ]; then
+            printf 'copy-object failed\\n' >&2
+            exit 1
+        fi
+        exit 0 ;;
     "s3 rm") exit 0 ;;
     "s3 cp")
         src="\$3"; dst="\$4"
         case "\$src" in
-            s3://*index.json.sig) cp "$WORK/s3-local/index.json.sig" "\$dst"; exit 0 ;;
-            s3://*index.json) cp "$WORK/s3-local/index.json" "\$dst"; exit 0 ;;
+            s3://*index.json.sig)
+                if [ -n "\${FAKE_PREV_ERROR:-}" ]; then
+                    printf 'AccessDenied\\n' >&2
+                    exit 1
+                fi
+                if [ -f "$WORK/s3-local/index.json.sig" ]; then
+                    cp "$WORK/s3-local/index.json.sig" "\$dst"; exit 0
+                fi
+                printf 'download failed: NoSuchKey\\n' >&2
+                exit 1 ;;
+            s3://*index.json)
+                if [ -n "\${FAKE_PREV_ERROR:-}" ]; then
+                    printf 'AccessDenied\\n' >&2
+                    exit 1
+                fi
+                if [ -f "$WORK/s3-local/index.json" ]; then
+                    cp "$WORK/s3-local/index.json" "\$dst"; exit 0
+                fi
+                printf 'download failed: NoSuchKey\\n' >&2
+                exit 1 ;;
             s3://*packages/*)
                 if [ -n "\${FAKE_REMOTE_PKG:-}" ]; then cp "\$FAKE_REMOTE_PKG" "\$dst"; fi
                 exit 0 ;;
         esac
+        if [ -n "\${FAKE_UPLOAD_FAIL:-}" ]; then
+            printf 'upload failed\\n' >&2
+            exit 1
+        fi
         case "\$dst" in
             *index.json.tmp) cp "\$src" "$WORK/s3-local/index.json"; exit 0 ;;
             *index.json.sig) cp "\$src" "$WORK/s3-local/index.json.sig"; exit 0 ;;
@@ -566,6 +619,68 @@ else
     else
         bad "existing s3 object with different content aborts: $(cat "$WORK/s3-mismatch.log")"
     fi
+fi
+
+# A failed index-switch upload leaves no publisher state: the next run can
+# republish the same generation after fixing the transient error.
+: > "$WORK/aws.log"
+if FAKE_COPY_FAIL=1 PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-fail" \
+   --s3 s3://testbucket1/testprefix1 > "$WORK/s3-fail.log" 2>&1; then
+    bad "failed s3 index switch aborts publication"
+else
+    if [ ! -f "$WORK/pub-fail/.publish-state" ]; then
+        ok "publisher state is not recorded when publication fails"
+    else
+        bad "publisher state is not recorded when publication fails" "state file exists after failure"
+    fi
+fi
+: > "$WORK/aws.log"
+if PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-fail" \
+   --s3 s3://testbucket1/testprefix1 > "$WORK/s3-retry.log" 2>&1; then
+    ok "publication can be retried after a failed index switch"
+else
+    bad "publication can be retried after a failed index switch: $(cat "$WORK/s3-retry.log")"
+fi
+
+# A previous-index read failure other than NoSuchKey must stop publication.
+rm -rf "$WORK/pub-fc"
+if FAKE_PREV_ERROR=1 PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-fc" \
+   --s3 s3://testbucket1/testprefix1 > "$WORK/s3-fc.log" 2>&1; then
+    bad "transient previous-index read failure stops publication"
+else
+    if grep -q "cannot read previous index" "$WORK/s3-fc.log"; then
+        ok "transient previous-index read failure stops publication"
+    else
+        bad "transient previous-index read failure stops publication: $(cat "$WORK/s3-fc.log")"
+    fi
+fi
+
+# Restored publisher state enforces the schema-2 epoch floor even when the
+# live index.json is missing from the output directory.
+rm -f "$WORK/pub1/index.json"
+out="$(bash "$PUBLISH" --packages "$GEN2" --out "$WORK/pub1" --manifest "$GEN2/sane.manifest" \
+    --key "$WORK/test.key" --pubkey "$WORK/test.pub" --epoch 1 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'index epoch/generation pair must increase monotonically'; then
+    ok "restored publisher state keeps the epoch floor without a live index"
+else
+    bad "restored publisher state keeps the epoch floor without a live index" "rc=$rc out=$out"
+fi
+
+# Payload ownership conflicts between closure members are rejected pre-signing.
+mkdir -p "$WORK/ownconf"
+cp "$GEN1/allpkg-1.0-1-all.spm.tar.xz" "$GEN1/sane-base-1-1-x86_64.spm.tar.xz" \
+   "$GEN1/sane.manifest" "$WORK/ownconf/"
+EXTRA_PAYLOAD='{"usr/bin/shared":"alpha copy\n"}' \
+    mkpkg "$WORK/ownconf/alpha-1.0-1-x86_64.spm.tar.xz" alpha 1.0 1 x86_64 false "beta>=1.0-1" package ""
+EXTRA_PAYLOAD='{"usr/bin/shared":"beta copy\n"}' \
+    mkpkg "$WORK/ownconf/beta-1.0-1-x86_64.spm.tar.xz" beta 1.0 1 x86_64 false "" package ""
+out="$(publish_dir "$WORK/ownconf" "$WORK/pub-ownconf" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'file ownership conflict'; then
+    ok "publish rejects closure members claiming the same path"
+else
+    bad "publish rejects closure members claiming the same path" "rc=$rc out=$out"
 fi
 
 printf '\nRepo tests: %d passed, %d failed\n' "$PASS" "$FAIL"

@@ -6,32 +6,117 @@ PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd -P)"
 OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
-# Fetch the published payload only when no source-built or package-local
-# BusyBox exists. A source-built binary must not depend on the network.
-if [ -z "${BUSYBOX_BIN:-}" ] && \
-   [ ! -x "$REPO_ROOT/distro/rootfs/bin/busybox" ] && \
-   [ ! -x "$REPO_ROOT/distro/build/busybox-1.36.1/busybox" ] && \
-   [ ! -x "$PKG_DIR/x/bin/busybox" ] && \
-   [ "${REBUILD:-0}" != "1" ]; then
+BB_VERSION="${BB_VERSION:-1.36.1}"
+# Official tarball checksum; an empty value fails the build (same policy as
+# scripts/build-rootfs.sh).
+BB_SHA256="${BB_SHA256-b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314}"
+BB_URL="${BB_URL:-https://busybox.net/downloads/busybox-$BB_VERSION.tar.bz2}"
+CACHE_DIR="${CACHE_DIR:-$REPO_ROOT/distro/cache}"
+BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/distro/build}"
+
+# Default build path is the source build (BusyBox $BB_VERSION with
+# CONFIG_STATIC and CONFIG_FLOCK, matching scripts/build-rootfs.sh). The
+# published Ubuntu prebuilt payload lacks the flock applet spm requires, so it
+# is only used with an explicit BUSYBOX_MODE=prebuilt opt-in; the sane-base
+# manifest pins the source-built version, so a prebuilt build fails the
+# closure generator instead of silently shipping a flock-less guest shell.
+BUSYBOX_MODE="${BUSYBOX_MODE:-auto}"
+
+# Fetch the published payload only when the prebuilt mode is requested.
+if [ "$BUSYBOX_MODE" = "prebuilt" ] && [ ! -x "$PKG_DIR/x/bin/busybox" ] && \
+   [ -z "${BUSYBOX_BIN:-}" ]; then
     sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
 fi
 
+# Source build mirroring scripts/build-rootfs.sh build_busybox_source(): same
+# tarball, committed config, CONFIG_STATIC + CONFIG_FLOCK enforcement and
+# flock-applet verification. Produces $BUILD_DIR/busybox-$BB_VERSION/busybox.
+build_busybox_from_source() {
+    local src="$BUILD_DIR/busybox-$BB_VERSION"
+    local tarball="$CACHE_DIR/busybox-$BB_VERSION.tar.bz2"
+    local jobs="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
+
+    mkdir -p "$CACHE_DIR" "$BUILD_DIR"
+    if [ ! -f "$tarball" ]; then
+        printf '==> Downloading BusyBox %s tarball\n' "$BB_VERSION"
+        curl -fL --retry 3 --connect-timeout 15 -o "$tarball.part" "$BB_URL" || {
+            printf 'ERROR: cannot download %s\n' "$BB_URL" >&2
+            return 1
+        }
+        mv -f "$tarball.part" "$tarball"
+    fi
+    local expected actual
+    expected="$(printf '%s' "$BB_SHA256" | tr 'A-F' 'a-f')"
+    actual="$(sha256sum "$tarball" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
+    [ "$actual" = "$expected" ] || {
+        printf 'ERROR: busybox checksum mismatch:\n  expected %s\n  got      %s\n' "$expected" "$actual" >&2
+        return 1
+    }
+    if [ ! -d "$src" ] || [ "${REBUILD:-0}" = "1" ] || [ "${BUSYBOX_FORCE:-0}" = "1" ]; then
+        rm -rf "$src"
+        tar -xjf "$tarball" -C "$BUILD_DIR" || {
+            printf 'ERROR: busybox tarball extraction failed (is bzip2 installed?)\n' >&2
+            return 1
+        }
+    fi
+    if [ ! -f "$src/.config" ] && [ -f "$REPO_ROOT/packages/busybox/config-$BB_VERSION" ]; then
+        cp "$REPO_ROOT/packages/busybox/config-$BB_VERSION" "$src/.config"
+    fi
+    [ -f "$src/.config" ] || ( cd "$src" && make defconfig >/dev/null ) || {
+        printf 'ERROR: make defconfig failed\n' >&2
+        return 1
+    }
+    # CONFIG_STATIC: defconfig does not enable it. CONFIG_TC is disabled: the
+    # applet no longer compiles against recent kernel headers. CONFIG_FLOCK:
+    # spm serializes DB access through the flock applet.
+    sed -i -e 's/^# CONFIG_STATIC is not set$/CONFIG_STATIC=y/' \
+           -e 's/^CONFIG_TC=y$/# CONFIG_TC is not set/' \
+           -e 's/^# CONFIG_FLOCK is not set$/CONFIG_FLOCK=y/' "$src/.config"
+    ( cd "$src" && make oldconfig >/dev/null 2>&1 </dev/null ) || true
+    grep -q '^CONFIG_STATIC=y' "$src/.config" || {
+        printf 'ERROR: CONFIG_STATIC could not be enabled in the busybox .config\n' >&2
+        return 1
+    }
+    grep -q '^CONFIG_FLOCK=y' "$src/.config" || {
+        printf 'ERROR: CONFIG_FLOCK could not be enabled in the busybox .config\n' >&2
+        return 1
+    }
+    printf '==> Compiling BusyBox %s statically (%s jobs)\n' "$BB_VERSION" "$jobs"
+    ( cd "$src" && make -j"$jobs" LDFLAGS="-static" ) >/dev/null || {
+        printf 'ERROR: busybox compilation failed\n' >&2
+        return 1
+    }
+    [ -x "$src/busybox" ] || {
+        printf 'ERROR: busybox binary was not produced\n' >&2
+        return 1
+    }
+    "$src/busybox" --list 2>/dev/null | grep -qx flock || {
+        printf 'ERROR: compiled busybox is missing the flock applet required by spm\n' >&2
+        return 1
+    }
+    return 0
+}
+
 # Find busybox binary. A source-built rootfs/build binary wins; otherwise the
-# published prebuilt payload is used. The host /bin/busybox requires an opt-in.
+# recipe source-builds BusyBox. The prebuilt payload and the host /bin/busybox
+# both require an explicit opt-in.
 BB_BIN="${BUSYBOX_BIN:-}"
 if [ -z "$BB_BIN" ]; then
     if [ -x "$REPO_ROOT/distro/rootfs/bin/busybox" ]; then
         BB_BIN="$REPO_ROOT/distro/rootfs/bin/busybox"
-    elif [ -x "$REPO_ROOT/distro/build/busybox-1.36.1/busybox" ]; then
-        BB_BIN="$REPO_ROOT/distro/build/busybox-1.36.1/busybox"
-    elif [ -x "$PKG_DIR/x/bin/busybox" ] && [ "${REBUILD:-0}" != "1" ]; then
-        # Published prebuilt payload, used when no source-built rootfs exists.
+    elif [ -x "$BUILD_DIR/busybox-$BB_VERSION/busybox" ] && [ "${REBUILD:-0}" != "1" ]; then
+        BB_BIN="$BUILD_DIR/busybox-$BB_VERSION/busybox"
+    elif [ "$BUSYBOX_MODE" = "prebuilt" ] && [ -x "$PKG_DIR/x/bin/busybox" ]; then
+        # Published prebuilt payload, only on explicit opt-in.
         BB_BIN="$PKG_DIR/x/bin/busybox"
     elif [ -x "/bin/busybox" ] && [ "${ALLOW_HOST_BUSYBOX:-0}" = "1" ]; then
         BB_BIN="/bin/busybox"
     else
-        printf 'ERROR: No static busybox binary found. Run make rootfs first.\n' >&2
-        exit 1
+        build_busybox_from_source || {
+            printf 'ERROR: No static busybox binary found and the source build failed. Run make rootfs first.\n' >&2
+            exit 1
+        }
+        BB_BIN="$BUILD_DIR/busybox-$BB_VERSION/busybox"
     fi
 fi
 

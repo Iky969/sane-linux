@@ -321,23 +321,44 @@ fi
 
 # 5. Optional install. A sane-base generation is applied through spm's
 # persisted planner (one lock, target plan, sane-base recorded last); ordinary
-# packages keep the dependency-first per-package path.
+# packages keep the dependency-first per-package path. Packages requested
+# alongside sane-base that are outside its flattened closure are installed
+# after the generation upgrade, in dependency order.
 if [ "$DO_INSTALL" -eq 1 ]; then
     command -v spm >/dev/null 2>&1 || { printf 'ERROR: spm not found in PATH\n' >&2; exit 1; }
     has_sane_base=0
+    sane_deps_list=""
     while IFS="$(printf '\t')" read -r name file sha version; do
-        if [ "$name" = "sane-base" ]; then has_sane_base=1; fi
+        if [ "$name" = "sane-base" ]; then
+            has_sane_base=1
+            sane_deps_list="$(grep '"name":"sane-base"' "$TMP/index.json" | sed -n 's/.*"depends":"\([^"]*\)".*/\1/p' | head -n1 || true)"
+        fi
     done < "$ORDER"
     if [ "$has_sane_base" -eq 1 ]; then
-        printf 'Installing sane-base generation via persisted planner (%s package(s))\n' "$(wc -l < "$ORDER")"
+        # Split the resolved set: closure members (sane-base plus its flattened
+        # exact pins) go to the planner; everything else stays per-package.
         set --
+        : > "$TMP/extra.order"
         while IFS="$(printf '\t')" read -r name file sha version; do
-            set -- "$@" "$DL_DIR/$(basename "$file")"
+            if [ "$name" = "sane-base" ] || \
+               printf '%s' "$sane_deps_list" | tr ',' '\n' | grep -qE "^${name}="; then
+                set -- "$@" "$DL_DIR/$(basename "$file")"
+            else
+                printf '%s\n' "$name" >> "$TMP/extra.order"
+            fi
         done < "$ORDER"
+        printf 'Installing sane-base generation via persisted planner (%s package(s))\n' "$#"
         if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
             spm upgrade --index "$TMP/index.json" --allow-downgrade "$@"
         else
             spm upgrade --index "$TMP/index.json" "$@"
+        fi
+        if [ -s "$TMP/extra.order" ]; then
+            while IFS="$(printf '\t')" read -r name file sha version; do
+                grep -qxF "$name" "$TMP/extra.order" || continue
+                printf 'Installing %s %s\n' "$name" "$version"
+                spm install "$DL_DIR/$(basename "$file")"
+            done < "$ORDER"
         fi
     else
         while IFS="$(printf '\t')" read -r name file sha version; do

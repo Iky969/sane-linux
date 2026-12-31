@@ -68,7 +68,7 @@ The disk image is formatted with a standard GUID Partition Table (GPT) to suppor
 ### 2.3 Partition 2: Persistent Root Filesystem
 - **Filesystem**: ext4 (`mkfs.ext4 -F -L sane_root`).
 - **Contents**:
-  - Installed packages come from the exact sane-base generation closure resolved from the local snapshot by `spm snapshot-archives <packages-dir>` and applied through the persisted planner (`spm --root <target> upgrade <closure archives>`). The closure currently includes `sane-base` (true `type=meta` commit marker), `kernel`, `ninit`, `limine-static`, `disk-tools`, `musl`, `busybox`, `spm`, `doas`, `curl`, `ca-certificates`, and the transitive `libressl`; the manifest is the source of truth (`packages/sane-base/sane-base.manifest`). `/var/lib/spm/world` contains only `sane-base`.
+  - Installed packages come from the exact sane-base generation closure resolved from the local snapshot by `spm snapshot-archives <packages-dir>` and applied through the persisted planner (`spm --root <target> upgrade <closure archives>`). The closure currently includes `sane-base` (true `type=meta` commit marker), `kernel`, `ninit`, `limine-static`, `disk-tools`, `musl`, `busybox`, `spm`, `doas`, `curl`, `ca-certificates`, `wpa-supplicant`, and the transitive `libressl`; the manifest is the source of truth (`packages/sane-base/sane-base.manifest`). `/var/lib/spm/world` contains only `sane-base`.
   - Configuration files:
     - `/etc/fstab`: Documentation-only table. The root filesystem is mounted by the initramfs through `root=PARTUUID=...`, so there is deliberately no active `/` entry (ninit mounts pseudo-filesystems itself and detaches recorded entries on shutdown).
     - `/etc/hostname`: Host identity (`S.A.N.E`).

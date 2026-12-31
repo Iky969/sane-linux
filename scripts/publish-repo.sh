@@ -139,8 +139,23 @@ if [ -f "$OUT_DIR/index.json" ]; then PREV_CANDIDATES+=("$OUT_DIR/index.json"); 
 for i in "${!S3_BUCKETS[@]}"; do
     b="${S3_BUCKETS[$i]}"; pref="${S3_PREFIXES[$i]}"
     prev_file="$STAGE/prev-s3-$i.json"
-    if aws s3 cp "s3://$b/${pref}index.json" "$prev_file" --only-show-errors 2>/dev/null; then
+    prev_err="$STAGE/prev-s3-$i.err"
+    if aws s3 cp "s3://$b/${pref}index.json" "$prev_file" --only-show-errors 2>"$prev_err"; then
         PREV_CANDIDATES+=("$prev_file")
+    else
+        prev_rc=$?
+        # Fail closed: only a confirmed missing object may start a fresh
+        # repository. Every other failure (credentials, throttling, region,
+        # network) must stop publication, otherwise the anti-replay gates
+        # below would silently run against a zero floor.
+        if grep -qE 'NoSuchKey|404|Not Found' "$prev_err"; then
+            rm -f "$prev_file" "$prev_err"
+        else
+            printf 'ERROR: cannot read previous index from s3://%s/%sindex.json (exit %d)\n' \
+                "$b" "$pref" "$prev_rc" >&2
+            cat "$prev_err" >&2 || true
+            exit 1
+        fi
     fi
 done
 for prev in "${PREV_CANDIDATES[@]}"; do
@@ -153,7 +168,9 @@ for prev in "${PREV_CANDIDATES[@]}"; do
     fi
 done
 # Local publisher state is an extra guard against reusing a generation after
-# the live index was removed or rolled back on disk.
+# the live index was removed or rolled back on disk. The saved state is always
+# schema 2 (this publisher never wrote anything else), so restoring it also
+# restores the schema-2 explicit epoch/generation checks.
 STATE_FILE="$OUT_DIR/.publish-state"
 state_gen=0; state_epoch=0; state_sane_gen=0
 state_prev_non_sane=""; state_prev_sane_sha=""
@@ -164,7 +181,7 @@ if [ -f "$STATE_FILE" ]; then
     state_prev_non_sane="$(sed -n 's/^component=//p' "$STATE_FILE" | LC_ALL=C sort)"
     state_prev_sane_sha="$(sed -n 's/^sane_base_sha256=//p' "$STATE_FILE" | head -n1)"
     if [ "$state_gen" -gt "$prev_gen" ] || { [ "$state_gen" -eq "$prev_gen" ] && [ "$state_epoch" -gt "$prev_epoch" ]; }; then
-        prev_gen="$state_gen"; prev_epoch="$state_epoch"; prev_sane_gen="$state_sane_gen"; prev_index=""
+        prev_gen="$state_gen"; prev_epoch="$state_epoch"; prev_sane_gen="$state_sane_gen"; prev_schema=2; prev_index=""
     fi
 fi
 
@@ -256,6 +273,7 @@ for archive in "${archives[@]}"; do
     m_type[$archive_sha256]="$type"; m_depends[$archive_sha256]="$depends"
     m_generation[$archive_sha256]="$generation_field"
     entry_line[$archive_sha256]="{\"name\":\"$name\",\"version\":\"$version\",\"release\":\"$release\",\"epoch\":\"$epoch\",\"arch\":\"$arch\",\"base\":\"$base\",\"type\":\"$type\",\"depends\":\"$depends\",\"sha256\":\"$archive_sha256\",\"file\":\"packages/$archive_name\"}"
+    tar -xOf "$staged" ./.META/files > "$STAGE/files-$archive_sha256" 2>/dev/null || : > "$STAGE/files-$archive_sha256"
     cp "$staged" "$STAGE/packages/$archive_name"
     rm -f "$staged"
 done
@@ -369,6 +387,26 @@ if [ -n "$sane_sha" ]; then
     LC_ALL=C sort -u "$sane_stage/closure.pins" > "$STAGE/sane-inspect/declared.closure"
     cmp -s "$STAGE/sane-inspect/computed.closure" "$STAGE/sane-inspect/declared.closure" || \
         die "sane-base generated .META/depends is stale: flattened closure differs from manifest/package closure (run scripts/sane-base-gen.sh)"
+    # Payload ownership conflicts inside the closure would make the published
+    # generation uninstallable: the client planner rejects any non-directory
+    # path claimed by two members before applying it. Directory entries are
+    # shared by design and exempt.
+    : > "$STAGE/sane-inspect/owned.paths"
+    while IFS= read -r closure_pin; do
+        [ -n "$closure_pin" ] || continue
+        closure_name="${closure_pin%%=*}"
+        closure_entry=""
+        for s in "${!entry_line[@]}"; do
+            [ "${m_name[$s]}" = "$closure_name" ] || continue
+            closure_entry="$s"
+            break
+        done
+        [ -n "$closure_entry" ] || die "closure member $closure_name has no archive in the candidate set"
+        awk '$1 !~ /\/$/ { print $1 }' "$STAGE/files-$closure_entry" >> "$STAGE/sane-inspect/owned.paths"
+    done < "$STAGE/sane-inspect/declared.closure"
+    owned_conflicts="$(LC_ALL=C sort "$STAGE/sane-inspect/owned.paths" | uniq -d)"
+    [ -z "$owned_conflicts" ] || \
+        die "sane-base closure file ownership conflict between members: $owned_conflicts"
 else
     [ -z "${sane_sha:-}" ] || true
 fi
@@ -465,6 +503,8 @@ minisign -V -m "$STAGE/index.json" -x "$STAGE/index.json.sig" -p "$PUBKEY" >/dev
     die "self-verification of index signature failed"
 
 # Record the local publisher state for generation-reuse/component checks.
+# It is written only after every publication step below succeeds, so a failed
+# run never records a generation that was never published.
 idx_sha="$(sha256sum "$STAGE/index.json" | cut -d' ' -f1)"
 mkdir -p "$OUT_DIR/packages"
 {
@@ -478,8 +518,7 @@ mkdir -p "$OUT_DIR/packages"
     printf '%s\n' "$entries" | while IFS= read -r line; do
         printf 'package_sha256=%s\n' "$(printf '%s' "$line" | sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p')"
     done
-} > "$STATE_FILE.tmp"
-mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+} > "$STAGE/publish-state.content"
 
 # Local output: objects first, index last.
 cp -f "$STAGE"/packages/* "$OUT_DIR/packages/"
@@ -539,3 +578,6 @@ if [ "${#S3_TARGETS[@]}" -gt 0 ]; then
     done
     printf 'Uploaded index and %d package(s) to %s\n' "$count" "${S3_TARGETS[*]}"
 fi
+
+# Every publication step succeeded: only now record the replay state.
+mv -fT "$STAGE/publish-state.content" "$STATE_FILE" || die "cannot record publisher state"
