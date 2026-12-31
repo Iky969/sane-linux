@@ -56,23 +56,24 @@
     }
   },
   {
-    "path": "packages/busybox/x/**",
-    "match": "glob",
-    "component": "BusyBox (Ubuntu build 1:1.37.0-7ubuntu1)",
+    "path": "packages/busybox/x/bin/busybox",
+    "match": "exact",
+    "component": "BusyBox (source build 1.36.1 or Ubuntu prebuilt 1:1.37.0-7ubuntu1)",
     "license": "GPL-2.0-only + LGPL-2.1 (embedded static glibc)",
-    "source_ref": "busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz in v1.2.1-source; embedded glibc source/relink offer in SOURCE-OFFER.md",
-    "sha256": "8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7",
+    "source_ref": "busybox-1.36.1.tar.bz2 from https://busybox.net/downloads/ built by packages/busybox/build.sh with packages/busybox/config-1.36.1; prebuilt alternative busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz in v1.2.1-source; embedded glibc provenance in packages/busybox/.META/glibc-provenance and glibc source/relink offer in SOURCE-OFFER.md",
     "static_glibc": {
       "package": "GNU C Library (glibc)",
       "version": "2.43-2ubuntu2.9",
-      "source_ref": "https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9; see SOURCE-OFFER.md#complete-corresponding-glibc-source",
+      "source_ref": "prebuilt: https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9; host-rebuilt: exact glibc version/source in packages/busybox/.META/glibc-provenance; see SOURCE-OFFER.md#complete-corresponding-glibc-source",
       "relink_ref": "SOURCE-OFFER.md#relink-kit-offer",
       "copyright_refs": [
         "licenses/LGPL-2.1.txt",
         "licenses/glibc-LICENSES.txt",
         "licenses/glibc-2.43-COPYRIGHT.txt"
       ]
-    }
+    },
+    "prebuilt_sha256": "8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7",
+    "glibc_provenance": "packages/busybox/.META/glibc-provenance"
   },
   {
     "path": "packages/kernel/x/boot/vmlinuz-virt",

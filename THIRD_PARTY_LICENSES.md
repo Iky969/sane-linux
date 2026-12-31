@@ -21,7 +21,7 @@ license.
 
 | Binary containing embedded static glibc | SHA-256 | Recorded toolchain | Recorded glibc source |
 |---|---|---|---|
-| `packages/busybox/x/bin/busybox` | `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
+| `packages/busybox/x/bin/busybox` | `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7` (prebuilt; host-rebuild digest in `.META/glibc-provenance`) | prebuilt: GCC `Ubuntu 15.2.0-16ubuntu1`; host-rebuild: recorded in sidecar | prebuilt: glibc 2.43, Ubuntu `2.43-2ubuntu2.9`; host-rebuild: exact version/source in `packages/busybox/.META/glibc-provenance` |
 | `packages/ninit/x/sbin/init` | `dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838` (prebuilt; host-rebuild differs, see `.META/glibc-provenance`) | prebuilt: GCC `Ubuntu 15.2.0-16ubuntu1`; host-rebuild: recorded in sidecar | prebuilt: glibc 2.43, Ubuntu `2.43-2ubuntu2.9`; host-rebuild: exact version/source in `packages/ninit/.META/glibc-provenance` |
 | `packages/disk-tools/x/usr/sbin/mkfs.fat` | `3bded05c428857023571416308f0ecf0fce2f9d44f0e5b7ec3b371c1350f45a4` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/disk-tools/x/usr/sbin/mke2fs` | `7256c63115d8de8215924b81e6c7da445337954d5666d6c88c41288abdb6f6ed` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |

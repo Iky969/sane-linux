@@ -251,7 +251,7 @@ LC_ALL=C sort -u "$TMP/depends.candidate" -o "$TMP/depends.candidate"
 while IFS=$'\t' read -r p_action p_name p_epoch p_up p_rel p_arch _p_rest; do
     [ -n "$p_action" ] || continue
     c_row="$(awk -F'\t' -v n="$p_name" -v e="$p_epoch" -v u="$p_up" -v r="$p_rel" -v a="$p_arch" \
-        '$1==n && $2==e && $3==u && $4==r && $5==a {print; exit}' "$TMP/candidates.tsv")"
+        '($1 "|" $2 "|" $3 "|" $4 "|" $5) == (n "|" e "|" u "|" r "|" a) {print; exit}' "$TMP/candidates.tsv")"
     [ -n "$c_row" ] || die "resolver selected unknown candidate identity $p_name=$p_epoch:$p_up-$p_rel/$p_arch"
     {
         IFS=$'\t' read -r _s_name _s_epoch _s_up _s_rel _s_arch _s_src _s_sha s_deps
@@ -362,7 +362,10 @@ if [ -n "$(find -H "$OUT_DIR/../x" -mindepth 1 -print -quit 2>/dev/null)" ]; the
     die "meta package payload x/ must be empty"
 fi
 for f in package depends files sha256 manifest manifest.sha256 closure; do
-    cp "$TMP/$f" "$OUT_DIR/$f.tmp"
-    mv -f "$OUT_DIR/$f.tmp" "$OUT_DIR/$f"
+    # mktemp creates a fresh, exclusive file so a pre-existing symlink at
+    # $OUT_DIR/$f.tmp cannot redirect the write outside the output directory.
+    tmp_out="$(mktemp "$OUT_DIR/$f.tmp.XXXXXX")" || die "cannot create temp file for $f"
+    cp "$TMP/$f" "$tmp_out" || { rm -f "$tmp_out"; die "cannot stage generated $f"; }
+    mv -fT "$tmp_out" "$OUT_DIR/$f" || { rm -f "$tmp_out"; die "cannot install generated $f"; }
 done
 log "generated sane-base generation $GENERATION (flattened closure: $(wc -l < "$TMP/depends") members)"

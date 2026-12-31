@@ -159,11 +159,28 @@ for i in "${!S3_BUCKETS[@]}"; do
     fi
 done
 for prev in "${PREV_CANDIDATES[@]}"; do
-    summary="$(parse_index_summary "$prev" 2>/dev/null || true)"
+    summary="$(parse_index_summary "$prev")"
     hdr="$(printf '%s\n' "$summary" | awk -F'\t' '$1=="HEADER" {print $4" "$3" "$2" "$5}')"
-    [ -n "$hdr" ] || continue
+    # Fail closed: a downloaded but malformed/incomplete previous index must
+    # never be treated as an empty repository, or the replay floor is lost and
+    # an existing repository can be overwritten from generation 1.
+    [ -n "$hdr" ] || die "previous index $prev is malformed or incomplete; refusing to derive a replay floor"
     read -r pg pe psch psg <<< "$hdr"
-    if [ "$pg" -gt "$prev_gen" ] || { [ "$pg" -eq "$prev_gen" ] && [ "$pe" -gt "$prev_epoch" ]; }; then
+    case "$psch" in
+        1|2) ;;
+        *) die "previous index $prev has an unknown or missing schema version (got '$psch'); refusing to derive a replay floor" ;;
+    esac
+    case "$pg" in
+        ""|0|*[!0-9]*) die "previous index $prev has no usable generation" ;;
+    esac
+    if [ "$psch" -eq 2 ]; then
+        case "$pe" in
+            ""|0|*[!0-9]*) die "previous schema 2 index $prev has no usable epoch" ;;
+        esac
+    fi
+    # Same monotonic ordering the publisher and clients enforce: epoch first,
+    # then generation. A diverged bucket with a lower epoch must not win.
+    if [ "$pe" -gt "$prev_epoch" ] || { [ "$pe" -eq "$prev_epoch" ] && [ "$pg" -gt "$prev_gen" ]; }; then
         prev_gen="$pg"; prev_epoch="$pe"; prev_schema="$psch"; prev_index="$prev"; prev_sane_gen="$psg"
     fi
 done
@@ -180,7 +197,7 @@ if [ -f "$STATE_FILE" ]; then
     state_sane_gen="$(sed -n 's/^sane_generation=//p' "$STATE_FILE" | head -n1)"; state_sane_gen="${state_sane_gen:-0}"
     state_prev_non_sane="$(sed -n 's/^component=//p' "$STATE_FILE" | LC_ALL=C sort)"
     state_prev_sane_sha="$(sed -n 's/^sane_base_sha256=//p' "$STATE_FILE" | head -n1)"
-    if [ "$state_gen" -gt "$prev_gen" ] || { [ "$state_gen" -eq "$prev_gen" ] && [ "$state_epoch" -gt "$prev_epoch" ]; }; then
+    if [ "$state_epoch" -gt "$prev_epoch" ] || { [ "$state_epoch" -eq "$prev_epoch" ] && [ "$state_gen" -gt "$prev_gen" ]; }; then
         prev_gen="$state_gen"; prev_epoch="$state_epoch"; prev_sane_gen="$state_sane_gen"; prev_schema=2; prev_index=""
     fi
 fi
@@ -299,7 +316,7 @@ for sha256 in "${!entry_line[@]}"; do
 "
     fi
 done
-candidate_non_sane="$(printf '%s' "$candidate_non_sane" | sort)"
+candidate_non_sane="$(printf '%s' "$candidate_non_sane" | LC_ALL=C sort)"
 if [ -n "$sane_sha" ]; then
     [ "${m_type[$sane_sha]}" = "meta" ] || die "sane-base must be type=meta"
     [ "${m_base[$sane_sha]}" = "true" ] || die "sane-base must be base=true"
@@ -389,9 +406,12 @@ if [ -n "$sane_sha" ]; then
         die "sane-base generated .META/depends is stale: flattened closure differs from manifest/package closure (run scripts/sane-base-gen.sh)"
     # Payload ownership conflicts inside the closure would make the published
     # generation uninstallable: the client planner rejects any non-directory
-    # path claimed by two members before applying it. Directory entries are
-    # shared by design and exempt.
+    # path claimed by two members before applying it. This also covers the
+    # file-vs-directory case: a non-directory path and a parent directory
+    # claimed by different members cannot both be installed. Directory
+    # entries are shared by design and exempt.
     : > "$STAGE/sane-inspect/owned.paths"
+    : > "$STAGE/sane-inspect/owned.dirs"
     while IFS= read -r closure_pin; do
         [ -n "$closure_pin" ] || continue
         closure_name="${closure_pin%%=*}"
@@ -403,10 +423,36 @@ if [ -n "$sane_sha" ]; then
         done
         [ -n "$closure_entry" ] || die "closure member $closure_name has no archive in the candidate set"
         awk '$1 !~ /\/$/ { print $1 }' "$STAGE/files-$closure_entry" >> "$STAGE/sane-inspect/owned.paths"
+        awk '$1 ~  /\/$/ { print $1 }' "$STAGE/files-$closure_entry" >> "$STAGE/sane-inspect/owned.dirs"
     done < "$STAGE/sane-inspect/declared.closure"
     owned_conflicts="$(LC_ALL=C sort "$STAGE/sane-inspect/owned.paths" | uniq -d)"
     [ -z "$owned_conflicts" ] || \
         die "sane-base closure file ownership conflict between members: $owned_conflicts"
+    # A non-directory path cannot be a prefix of (or equal to) a directory
+    # claimed by another member: install order would let one create the file
+    # and the other fail on the existing non-directory parent.
+    file_dir_conflicts=""
+    if [ -s "$STAGE/sane-inspect/owned.paths" ] && [ -s "$STAGE/sane-inspect/owned.dirs" ]; then
+        LC_ALL=C sort -u "$STAGE/sane-inspect/owned.paths" > "$STAGE/sane-inspect/owned.paths.sorted"
+        LC_ALL=C sort -u "$STAGE/sane-inspect/owned.dirs"  > "$STAGE/sane-inspect/owned.dirs.sorted"
+        file_dir_conflicts="$(awk '
+            NR==FNR { files[$1]=1; next }
+            {
+                d = $1
+                sub(/\/$/, "", d)
+                if (d in files) { print d; next }
+                n = split(d, parts, "/")
+                p = ""
+                for (i = 1; i <= n; i++) {
+                    p = (i == 1 ? parts[i] : p "/" parts[i])
+                    if (p in files) { print p; break }
+                }
+            }
+        ' "$STAGE/sane-inspect/owned.paths.sorted" "$STAGE/sane-inspect/owned.dirs.sorted")"
+        rm -f "$STAGE/sane-inspect/owned.paths.sorted" "$STAGE/sane-inspect/owned.dirs.sorted"
+    fi
+    [ -z "$file_dir_conflicts" ] || \
+        die "sane-base closure file/directory conflict between members: $file_dir_conflicts"
 else
     [ -z "${sane_sha:-}" ] || true
 fi
@@ -498,7 +544,7 @@ awk -v roots="$all_names" -v expected_channel="$CHANNEL" \
 [ -s "$STAGE/resolved.tsv" ] || die "generated index resolved to an empty closure"
 
 # 5. Sign and self-verify before publication.
-minisign -S -s "$SIGNING_KEY" -m "$STAGE/index.json" -x "$STAGE/index.json.sig" >/dev/null
+minisign -S -s "$SIGNING_KEY" -p "$PUBKEY" -m "$STAGE/index.json" -x "$STAGE/index.json.sig" >/dev/null
 minisign -V -m "$STAGE/index.json" -x "$STAGE/index.json.sig" -p "$PUBKEY" >/dev/null || \
     die "self-verification of index signature failed"
 

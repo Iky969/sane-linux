@@ -226,6 +226,18 @@ for state_candidate in "$LEGACY_STATE_FILE" "$LEGACY_URL_FILE"; do
     [ "$seen" -gt "$legacy_floor" ] && legacy_floor="$seen"
 done
 index_sha256="$(sha256sum "$TMP/index.json" | cut -d' ' -f1)"
+# The read/check/write replay-state sequence is protected by an exclusive
+# flock so two concurrent fetches cannot interleave: an older-index fetch
+# must never overwrite a newer floor written in between. Each run also uses a
+# private temp path for the atomic replace.
+command -v flock >/dev/null 2>&1 || {
+    printf 'ERROR: flock(1) is required to protect the replay state but was not found in PATH\n' >&2
+    exit 1
+}
+STATE_LOCK="$STATE_DIR/$KEY_ID.state.lock"
+touch "$STATE_LOCK" 2>/dev/null || { printf 'ERROR: cannot create replay-state lock %s\n' "$STATE_LOCK" >&2; exit 1; }
+exec 9>>"$STATE_LOCK" || { printf 'ERROR: cannot open replay-state lock %s\n' "$STATE_LOCK" >&2; exit 1; }
+flock -x 9 || { printf 'ERROR: cannot lock replay state %s\n' "$STATE_LOCK" >&2; exit 1; }
 seen_epoch=0; seen_gen=0; seen_sane=0; seen_sha=""
 if [ -f "$STATE_FILE" ]; then
     while IFS= read -r state_line || [ -n "$state_line" ]; do
@@ -271,15 +283,19 @@ if [ -f "$STATE_FILE" ]; then
         fi
     fi
 fi
+STATE_NEW="$STATE_DIR/$KEY_ID.state.new.$$"
+LEGACY_NEW="$STATE_DIR/$KEY_ID.generation.new.$$"
 {
     printf 'epoch=%s\n' "$epoch"
     printf 'generation=%s\n' "$generation"
     printf 'sane_generation=%s\n' "$sane_generation"
     printf 'index_sha256=%s\n' "$index_sha256"
-} > "$STATE_FILE.new" || { printf 'ERROR: cannot write replay state %s\n' "$STATE_FILE" >&2; exit 1; }
-mv -f "$STATE_FILE.new" "$STATE_FILE"
-printf '%s\n' "$generation" > "$LEGACY_STATE_FILE.new" || { printf 'ERROR: cannot write generation state %s\n' "$LEGACY_STATE_FILE" >&2; exit 1; }
-mv -f "$LEGACY_STATE_FILE.new" "$LEGACY_STATE_FILE"
+} > "$STATE_NEW" || { printf 'ERROR: cannot write replay state %s\n' "$STATE_NEW" >&2; exit 1; }
+mv -f "$STATE_NEW" "$STATE_FILE"
+printf '%s\n' "$generation" > "$LEGACY_NEW" || { printf 'ERROR: cannot write generation state %s\n' "$LEGACY_NEW" >&2; exit 1; }
+mv -f "$LEGACY_NEW" "$LEGACY_STATE_FILE"
+flock -u 9
+exec 9>&-
 
 # 4. Download every package into private staging and verify it against the
 # signed index. Verified files are only exposed after the whole set is good,

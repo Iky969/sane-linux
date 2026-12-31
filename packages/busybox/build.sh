@@ -149,12 +149,117 @@ if ! is_static_elf "$BB_BIN"; then
     exit 1
 fi
 
+# Every recipe-selected binary ships into the base system where spm serializes
+# DB access through the flock applet; a flock-less BusyBox breaks the installed
+# package manager. An explicit BUSYBOX_BIN opt-in (test fixtures) may skip this.
+if [ -z "${BUSYBOX_BIN:-}" ]; then
+    "$BB_BIN" --list 2>/dev/null | grep -qx flock || {
+        printf 'ERROR: selected BusyBox %s lacks the flock applet required by spm; build from source (default) instead\n' "$BB_BIN" >&2
+        exit 1
+    }
+fi
+
 # Keep .META/package in sync with the selected BusyBox variant. The published
 # prebuilt payload is Ubuntu 1:1.37.0-7ubuntu1; a rootfs/source-built binary is
 # generally 1.36.1 (or another version) and must not be mislabeled as 1.37.0.
 PREBUILT_BUSYBOX_SHA256="8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7"
+PREBUILT_GLIBC_VERSION="2.43-2ubuntu2.9"
+PREBUILT_GLIBC_DISTRO="ubuntu-26.04"
+PREBUILT_GLIBC_SOURCE_PACKAGE="glibc"
+PREBUILT_GLIBC_SOURCE_VERSION="2.43-2ubuntu2.9"
+PREBUILT_GLIBC_SOURCE="https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9"
+PREBUILT_COMPILER="GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0"
 bb_sha256=""
 command -v sha256sum >/dev/null 2>&1 && bb_sha256="$(sha256sum "$BB_BIN" | cut -d' ' -f1)"
+
+detect_host_glibc() {
+    local os_id="" version_id="" pkg_version="" source_pkg="" source_version=""
+    if [ -r /etc/os-release ]; then
+        os_id="$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | head -n1 | tr -d '"' | tr -d "'")"
+        version_id="$(sed -n 's/^VERSION_ID=//p' /etc/os-release 2>/dev/null | head -n1 | tr -d '"' | tr -d "'")"
+    fi
+    if command -v dpkg-query >/dev/null 2>&1; then
+        pkg_version="$(dpkg-query -W -f='${Version}' libc6 2>/dev/null || true)"
+        source_pkg="$(dpkg-query -W -f='${source:Package}' libc6 2>/dev/null || true)"
+        source_version="$(dpkg-query -W -f='${source:Version}' libc6 2>/dev/null || true)"
+    fi
+    if [ -z "$pkg_version" ]; then
+        pkg_version="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+    fi
+    [ -n "$pkg_version" ] || {
+        printf 'ERROR: cannot determine build-host glibc version\n' >&2
+        exit 1
+    }
+    [ -n "$source_pkg" ] || source_pkg="glibc"
+    [ -n "$source_version" ] || source_version="$pkg_version"
+    HOST_GLIBC_VERSION="$pkg_version"
+    HOST_GLIBC_DISTRO="${os_id:-unknown}${version_id:+-$version_id}"
+    HOST_GLIBC_SOURCE_PACKAGE="$source_pkg"
+    HOST_GLIBC_SOURCE_VERSION="$source_version"
+    case "$os_id" in
+        ubuntu)
+            HOST_GLIBC_SOURCE="https://launchpad.net/ubuntu/+source/$source_pkg/$source_version"
+            ;;
+        debian)
+            HOST_GLIBC_SOURCE="https://sources.debian.org/src/$source_pkg/$source_version/"
+            ;;
+        *)
+            HOST_GLIBC_SOURCE="SOURCE-OFFER.md#build-host-glibc-source"
+            ;;
+    esac
+    HOST_COMPILER="$(cc --version 2>/dev/null | head -n1 || printf 'unknown')"
+}
+
+# Record the exact static-glibc provenance of the packaged binary in
+# .META/glibc-provenance (validated by scripts/check-license-artifacts.py),
+# mirroring the ninit package pattern.
+write_glibc_provenance() {
+    local binary="$1"
+    local dest="$PKG_DIR/.META/glibc-provenance"
+    local sha variant glibc_version glibc_distro glibc_source_package
+    local glibc_source_version glibc_source compiler tmp
+    command -v sha256sum >/dev/null 2>&1 || {
+        printf 'ERROR: sha256sum is required to record busybox glibc provenance\n' >&2
+        exit 1
+    }
+    sha="$(sha256sum "$binary" | cut -d' ' -f1)"
+    if [ "$sha" = "$PREBUILT_BUSYBOX_SHA256" ]; then
+        variant="prebuilt"
+        glibc_version="$PREBUILT_GLIBC_VERSION"
+        glibc_distro="$PREBUILT_GLIBC_DISTRO"
+        glibc_source_package="$PREBUILT_GLIBC_SOURCE_PACKAGE"
+        glibc_source_version="$PREBUILT_GLIBC_SOURCE_VERSION"
+        glibc_source="$PREBUILT_GLIBC_SOURCE"
+        compiler="$PREBUILT_COMPILER"
+    else
+        variant="host-rebuild"
+        detect_host_glibc
+        glibc_version="$HOST_GLIBC_VERSION"
+        glibc_distro="$HOST_GLIBC_DISTRO"
+        glibc_source_package="$HOST_GLIBC_SOURCE_PACKAGE"
+        glibc_source_version="$HOST_GLIBC_SOURCE_VERSION"
+        glibc_source="$HOST_GLIBC_SOURCE"
+        compiler="$HOST_COMPILER"
+    fi
+    [ ! -L "$dest" ] || {
+        printf 'ERROR: %s must not be a symlink\n' "$dest" >&2
+        exit 1
+    }
+    tmp="$(mktemp "${dest}.tmp.XXXXXX")"
+    {
+        printf 'variant=%s\n' "$variant"
+        printf 'binary_path=packages/busybox/x/bin/busybox\n'
+        printf 'sha256=%s\n' "$sha"
+        printf 'glibc_version=%s\n' "$glibc_version"
+        printf 'glibc_distro=%s\n' "$glibc_distro"
+        printf 'glibc_source_package=%s\n' "$glibc_source_package"
+        printf 'glibc_source_version=%s\n' "$glibc_source_version"
+        printf 'glibc_source=%s\n' "$glibc_source"
+        printf 'compiler=%s\n' "$compiler"
+    } > "$tmp"
+    mv -fT "$tmp" "$dest"
+}
+
 if [ "$bb_sha256" = "$PREBUILT_BUSYBOX_SHA256" ]; then
     bb_pkg_version="1.37.0"
     bb_pkg_desc="Static BusyBox 1.37.0 multi-call binary and core applets (Ubuntu 1:1.37.0-7ubuntu1)"
@@ -179,6 +284,7 @@ bb_manifest="$PKG_DIR/.META/package"
     printf 'ERROR: BusyBox package manifest missing or invalid: %s\n' "$bb_manifest" >&2
     exit 1
 }
+write_glibc_provenance "$BB_BIN"
 bb_manifest_tmp="${bb_manifest}.tmp.$$"
 awk -v version="$bb_pkg_version" -v desc="$bb_pkg_desc" '
     BEGIN { saw_version = 0; saw_desc = 0 }

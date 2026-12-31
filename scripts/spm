@@ -2980,6 +2980,13 @@ inspect_archive_metadata() {
     esac
     [ "${#pkg_sha}" -eq 64 ] || die "Cannot compute SHA-256 of archive: $archive_file"
 
+    # Save the archive file list for closure ownership preflight.
+    if tar -tf "$archive_file" 2>/dev/null | grep -qxF './.META/files'; then
+        tar -xOf "$archive_file" ./.META/files > "$workdir/files" 2>/dev/null || : > "$workdir/files"
+    else
+        : > "$workdir/files"
+    fi
+
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$pkg_name" "$pkg_epoch" "$pkg_version" "$pkg_release" \
         "$pkg_arch" "$pkg_full" "$pkg_sha" > "$workdir/meta" || \
@@ -3503,10 +3510,52 @@ build_upgrade_plan_work() {
             [ -n "$dep" ] || continue
             dep_name="${dep%%[<>=]*}"
             [ -n "$dep_name" ] || continue
-            grep -qF "$(printf '%s\t' "$dep_name")" "$work/pin-map.tsv" || \
+            awk -F'\t' -v d="$dep_name" '$1==d {found=1} END{exit !found}' "$work/pin-map.tsv" || \
                 die "Target closure is incomplete: '$c_name' requires '$dep_name' but it is not pinned in the sane-base closure"
         done < "$c_work/effective-deps"
     done < "$work/candidates.tsv"
+
+    # Payload ownership preflight: reject file/file and file/directory
+    # conflicts between closure members before the plan is persisted, so a
+    # closure that can never be installed cannot leave an active plan behind.
+    # Directories are shared by design and exempt, except where one member
+    # claims a parent path as a regular file.
+    : > "$work/owned.paths"
+    : > "$work/owned.dirs"
+    while IFS="$(printf '\t')" read -r c_idx c_name _c_epoch _c_up _c_rel _c_full _c_arch _c_sha c_type _ _ c_work; do
+        [ "$c_name" = "sane-base" ] && continue
+        if [ ! -f "$c_work/files" ]; then
+            continue
+        fi
+        awk '$1 !~ /\/$/ { print $1 }' "$c_work/files" >> "$work/owned.paths"
+        awk '$1 ~  /\/$/ { print $1 }' "$c_work/files" >> "$work/owned.dirs"
+    done < "$work/candidates.tsv"
+    if [ -s "$work/owned.paths" ]; then
+        owned_dup="$(LC_ALL=C sort "$work/owned.paths" | uniq -d)"
+        [ -z "$owned_dup" ] || \
+            die "Target closure file ownership conflict: $owned_dup"
+    fi
+    if [ -s "$work/owned.paths" ] && [ -s "$work/owned.dirs" ]; then
+        LC_ALL=C sort -u "$work/owned.paths" > "$work/owned.paths.sorted"
+        LC_ALL=C sort -u "$work/owned.dirs"  > "$work/owned.dirs.sorted"
+        fd_conflict="$(awk '
+            NR==FNR { files[$1]=1; next }
+            {
+                d = $1
+                sub(/\/$/, "", d)
+                if (d in files) { print d; next }
+                n = split(d, parts, "/")
+                p = ""
+                for (i = 1; i <= n; i++) {
+                    p = (i == 1 ? parts[i] : p "/" parts[i])
+                    if (p in files) { print p; break }
+                }
+            }
+        ' "$work/owned.paths.sorted" "$work/owned.dirs.sorted")"
+        rm -f "$work/owned.paths.sorted" "$work/owned.dirs.sorted"
+        [ -z "$fd_conflict" ] || \
+            die "Target closure file/directory conflict: $fd_conflict"
+    fi
 
     # Index epoch/generation pairing metadata.
     local idx_epoch=0 idx_generation=0 idx_sane_gen="$s_gen"
@@ -4540,6 +4589,8 @@ cmd_install() {
                     old_full_disp="${old_epoch}:${old_up}-${old_rel}"
                 fi
                 if package_requires_reboot "$p_name" && [ "$old_full_disp" != "$applied_full" ]; then
+                    # reboot_record_entry is journaled inside apply_package_archive;
+                    # this post-apply call is a safety net for normal completion.
                     reboot_record_entry "$p_name" "$applied_full" || \
                         warn "Could not persist reboot-required state for $p_name=$applied_full"
                 fi
@@ -5301,6 +5352,14 @@ EOF
     # keeps the same complete new state.
     rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
 
+    # Record reboot-required BEFORE cleanup removes the staging tree: a crash
+    # between the sentinel and the post-commit bookkeeping otherwise loses the
+    # notice (recovery keeps the committed change but had no intent to replay).
+    if package_requires_reboot "$pkg_name" && [ "$pre_commit_old_full" != "$pkg_full" ]; then
+        reboot_record_entry "$pkg_name" "$pkg_full" || \
+            leave_for_recovery "cannot persist reboot-required after commit"
+    fi
+
     CURRENT_STAGING_DIR=""
     CURRENT_PKG_NAME=""
     finish_committed_cleanup "$STAGING_DIR" "install $pkg_name"
@@ -5658,6 +5717,14 @@ cmd_remove() {
     rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
     spm_test_crash remove-post-commit
 
+    # Record reboot-required BEFORE cleanup removes the staging tree (see the
+    # install path): a crash between the commit and the post-commit cleanup
+    # must still keep the notice.
+    if package_requires_reboot "$pkg_name" && [ -n "$removed_full" ]; then
+        reboot_record_entry "$pkg_name" "$removed_full" || \
+            warn "could not persist reboot-required after removal commit; staging retained: $STAGING_DIR"
+    fi
+
     # Directory list for the post-commit prune (the staging tree goes away).
     local tmp_dirs_rem=""
     if [ -f "$STAGING_DIR/.files_list" ]; then
@@ -5698,10 +5765,6 @@ cmd_remove() {
         rm -f "$tmp_dirs_rem"
     fi
 
-    if package_requires_reboot "$pkg_name" && [ -n "$removed_full" ]; then
-        reboot_record_entry "$pkg_name" "$removed_full" || \
-            warn "Could not persist reboot-required state for $pkg_name=$removed_full"
-    fi
     log "SUCCESS: Package '$pkg_name' successfully removed"
     reboot_warn_if_pending
     release_lock

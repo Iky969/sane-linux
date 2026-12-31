@@ -33,6 +33,10 @@ if ! command -v minisign >/dev/null 2>&1; then
     mkdir -p "$WORK/fakebin"
     cat > "$WORK/fakebin/minisign" <<'SH'
 #!/bin/sh
+# Test-only minisign shim. It binds every signature to the public key tag:
+# signing records the tag from the matching public key (or secret key when no
+# public key is given), and verification fails closed unless that tag matches
+# the public key supplied with -p.
 set -eu
 cmd=""; key=""; msg=""; sig=""; pub=""
 while [ $# -gt 0 ]; do
@@ -48,6 +52,7 @@ while [ $# -gt 0 ]; do
     *) shift;;
   esac
 done
+key_tag() { grep -v -e '^untrusted comment:' -e '^$' "$1" | head -n1; }
 case "$cmd" in
   G)
     [ -f "$pub" ] || printf 'untrusted comment: public key\nFAKEPUBKEY-test\n' > "$pub"
@@ -56,7 +61,9 @@ case "$cmd" in
   S)
     [ -f "$key" ] || exit 1
     h="$(sha256sum "$msg" | cut -d' ' -f1)"
-    k="$(grep -v '^untrusted comment:' "$key" | head -n1)"
+    # Prefer the public key tag when available so verification against it
+    # succeeds; fall back to the secret key tag.
+    if [ -n "$pub" ] && [ -f "$pub" ]; then k="$(key_tag "$pub")"; else k="$(key_tag "$key")"; fi
     printf 'untrusted comment: fake signature\n%s:%s\n' "$h" "$k" > "$sig"
     ;;
   V)
@@ -64,7 +71,10 @@ case "$cmd" in
     h="$(sha256sum "$msg" | cut -d' ' -f1)"
     line="$(grep -v '^untrusted comment:' "$sig" | head -n1)"
     sh="$(printf '%s' "$line" | cut -d: -f1)"
+    sk="$(printf '%s' "$line" | cut -d: -f2)"
+    pk="$(key_tag "$pub")"
     [ "$h" = "$sh" ] || exit 1
+    [ "$sk" = "$pk" ] || exit 1
     ;;
   *) exit 1;;
 esac
@@ -77,7 +87,7 @@ fi
 minisign -G -W -p "$WORK/test.pub" -s "$WORK/test.key" >/dev/null 2>&1 || {
     echo "FAIL: cannot generate throwaway minisign key"; exit 1;
 }
-sign() { minisign -S -s "$WORK/test.key" -m "$1" -x "$1.sig" >/dev/null; }
+sign() { minisign -S -s "$WORK/test.key" -p "$WORK/test.pub" -m "$1" -x "$1.sig" >/dev/null; }
 
 cat > "$WORK/mkpkg.py" <<'PYEOF'
 import sys, os, io, tarfile, lzma, hashlib, json
@@ -653,6 +663,21 @@ else
     else
         bad "transient previous-index read failure stops publication: $(cat "$WORK/s3-fc.log")"
     fi
+fi
+
+# A malformed downloaded previous index stops publication instead of being
+# silently treated as an empty repository (floor zero). Place a malformed
+# index.json in the local output directory so the publisher reads it as the
+# previous index.
+rm -rf "$WORK/pub-malformed"
+mkdir -p "$WORK/pub-malformed"
+printf 'not a json index\n' > "$WORK/pub-malformed/index.json"
+out="$(publish_dir "$GEN1" "$WORK/pub-malformed" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -qE "malformed or incomplete|unknown or missing schema"; then
+    ok "malformed previous index stops publication"
+else
+    bad "malformed previous index stops publication" "rc=$rc out=$out"
 fi
 
 # Restored publisher state enforces the schema-2 epoch floor even when the
