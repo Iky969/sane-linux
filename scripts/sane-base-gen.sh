@@ -61,6 +61,8 @@ trap cleanup_all EXIT
 # Parse the manifest strictly: generation, arch, and direct member rows.
 GENERATION=""
 BASE_ARCH=""
+generation_seen=0
+arch_seen=0
 declare -A seen_members=()
 : > "$TMP/direct.tsv"
 line_no=0
@@ -75,11 +77,13 @@ while IFS= read -r line || [ -n "$line" ]; do
     fi
     case "$line" in
         generation=*)
-            [ -z "$GENERATION" ] || die "duplicate generation in manifest"
+            [ "$generation_seen" -eq 0 ] || die "duplicate generation in manifest"
+            generation_seen=1
             GENERATION="${line#generation=}"
             ;;
         arch=*)
-            [ -z "$BASE_ARCH" ] || die "duplicate arch in manifest"
+            [ "$arch_seen" -eq 0 ] || die "duplicate arch in manifest"
+            arch_seen=1
             BASE_ARCH="${line#arch=}"
             ;;
         member\|*)
@@ -355,6 +359,12 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     exit 0
 fi
 
+# Validate both output directories before creating anything: a symlinked
+# $OUT_DIR/../x must not create a sibling directory at the symlink target.
+[ ! -L "$OUT_DIR" ] || die "generated metadata directory must not be a symlink: $OUT_DIR"
+[ ! -L "$OUT_DIR/../x" ] || die "meta payload directory must not be a symlink"
+[ ! -e "$OUT_DIR" ] || [ -d "$OUT_DIR" ] || die "generated metadata path is not a directory: $OUT_DIR"
+[ ! -e "$OUT_DIR/../x" ] || [ -d "$OUT_DIR/../x" ] || die "meta payload path is not a directory"
 mkdir -p "$OUT_DIR" "$OUT_DIR/../x"
 [ ! -L "$OUT_DIR" ] || die "generated metadata directory must not be a symlink: $OUT_DIR"
 [ ! -L "$OUT_DIR/../x" ] || die "meta payload directory must not be a symlink"

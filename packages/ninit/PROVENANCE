@@ -28,7 +28,8 @@ build-host glibc source and relink materials on request (include the image or
 release tag and binary SHA-256).
 
 The recipe records the exact payload provenance in
-`packages/ninit/.META/glibc-provenance` and ships it as
+`packages/ninit/.META/glibc-provenance` at build time (the sidecar is never
+committed to git) and ships it as
 `/usr/share/doc/sane-linux/ninit-glibc-provenance.txt`:
 
 - `variant=prebuilt` with the digest/version/source above when the payload is

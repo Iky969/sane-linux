@@ -102,10 +102,69 @@ for target in "${S3_TARGETS[@]}"; do
     S3_BUCKETS+=("$b"); S3_PREFIXES+=("$pref")
 done
 
-# Read a previous index document into shell-friendly key=value facts.
+# Serialize the complete read-floor -> assign pair -> publish -> record-state
+# sequence. One lock covers the local output directory, and one lock per S3
+# target (in a shared local lock directory) covers concurrent publishers using
+# different output directories for the same target on this host.
+command -v flock >/dev/null 2>&1 || die "flock is required to serialize publication"
+PUBLISH_LOCK_FDS=()
+PUBLISH_LOCK_FILES=()
+acquire_publish_lock() {
+    local lock_file="$1" fd existing
+    # Acquiring the same lock twice through two open descriptions in one
+    # process would deadlock; duplicate --s3 targets share one lock.
+    for existing in "${PUBLISH_LOCK_FILES[@]}"; do
+        [ "$existing" = "$lock_file" ] && return 0
+    done
+    mkdir -p "$(dirname "$lock_file")" || die "cannot create publisher lock directory for $lock_file"
+    exec {fd}>>"$lock_file" || die "cannot open publisher lock $lock_file"
+    flock -x "$fd" || die "cannot acquire publisher lock $lock_file"
+    PUBLISH_LOCK_FDS+=("$fd")
+    PUBLISH_LOCK_FILES+=("$lock_file")
+}
+mkdir -p "$OUT_DIR" || die "cannot create output directory $OUT_DIR"
+acquire_publish_lock "$OUT_DIR/.publish.lock"
+LOCK_DIR="${SANE_PUBLISH_LOCK_DIR:-${TMPDIR:-/tmp}/sane-publish-locks}"
+for i in "${!S3_BUCKETS[@]}"; do
+    lock_hash="$(printf '%s' "${S3_BUCKETS[$i]}/${S3_PREFIXES[$i]}" | sha256sum | cut -c1-24)"
+    acquire_publish_lock "$LOCK_DIR/$lock_hash.lock"
+done
+
+numeric_string() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    return 0
+}
+
+# Validate an existing index with the same strict client validator before its
+# summary is used. This rejects truncated documents whose header alone would
+# otherwise skip the component/generation gates.
+validate_index_file() {
+    local file="$1" roots
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    roots="$(sed -n 's/^{"name":"\([A-Za-z0-9._+-]*\)".*/\1/p' "$file" | tr '\n' ' ')"
+    [ -n "$roots" ] || return 1
+    awk -v roots="$roots" -v expected_channel="$CHANNEL" \
+        -f "$REPO_ROOT/scripts/repo/index-validate.awk" "$file" >/dev/null 2>&1
+}
+
+# Read a complete previous index document into shell-friendly key=value facts.
 # Prints HEADER (schema, epoch, generation, sane_generation) and PACKAGE lines:
 #   PACKAGE<TAB>name<TAB>epoch<TAB>version-release<TAB>arch<TAB>sha256<TAB>depends
+# Header counters stay decimal strings (no awk numeric conversion), so values
+# near the 18-digit validator limit are not rounded.
 parse_index_summary() {
+    local file="$1" schema generation epoch sane_generation
+    validate_index_file "$file" || return 1
+    schema="$(sed -n 's/^"schema":\([12]\),$/\1/p' "$file" | head -n1)"
+    generation="$(sed -n 's/^"generation":\([1-9][0-9]*\),$/\1/p' "$file" | head -n1)"
+    [ -n "$schema" ] && [ -n "$generation" ] || return 1
+    epoch="0"; sane_generation="0"
+    if [ "$schema" = "2" ]; then
+        epoch="$(sed -n 's/^"epoch":\([1-9][0-9]*\),$/\1/p' "$file" | head -n1)"
+        sane_generation="$(sed -n 's/^"sane_generation":\([0-9][0-9]*\),$/\1/p' "$file" | head -n1)"
+        [ -n "$epoch" ] && [ -n "$sane_generation" ] || return 1
+    fi
+    printf 'HEADER\t%s\t%s\t%s\t%s\n' "$schema" "$epoch" "$generation" "$sane_generation"
     awk '
     function val(body,key, re,s) {
         re = "\"" key "\":\"[^\"]*\""
@@ -113,10 +172,6 @@ parse_index_summary() {
         s=substr(body,RSTART,RLENGTH); sub("^\"" key "\":\"","",s); sub("\"$","",s); return s
     }
     NR==1 { next }
-    /^"schema":/ { s=$0; sub(/^"schema":/,"",s); sub(/,$/,"",s); schema=s+0 }
-    /^"epoch":/ { s=$0; sub(/^"epoch":/,"",s); sub(/,$/,"",s); epoch=s+0 }
-    /^"generation":/ { s=$0; sub(/^"generation":/,"",s); sub(/,$/,"",s); gener=s+0 }
-    /^"sane_generation":/ { s=$0; sub(/^"sane_generation":/,"",s); sub(/,$/,"",s); sgen=s+0 }
     /^\{/ {
         line=$0; sub(/},?$/,"",line); body=substr(line,2)
         n=val(body,"name"); if (n=="") next
@@ -125,30 +180,39 @@ parse_index_summary() {
         a=val(body,"arch"); sha=val(body,"sha256"); dep=val(body,"depends")
         print "PACKAGE\t" n "\t" e "\t" v "-" r "\t" a "\t" sha "\t" dep
     }
-    END { printf "HEADER\t%d\t%d\t%d\t%d\n", schema+0, epoch+0, gener+0, sgen+0 }
-    ' "$1"
+    ' "$file"
 }
 
-prev_index=""
-prev_gen=0; prev_epoch=0; prev_schema=0; prev_sane_gen=0
-# Gather a previous index from local output and every S3 target.  The highest
-# previous replay generation is the floor; reading all targets keeps the two
-# buckets from diverging in generation.
-PREV_CANDIDATES=()
-if [ -f "$OUT_DIR/index.json" ]; then PREV_CANDIDATES+=("$OUT_DIR/index.json"); fi
+CAND_LABELS=()
+CAND_SUMMARIES=()
+add_prev_candidate() {
+    CAND_LABELS+=("$1")
+    CAND_SUMMARIES+=("$2")
+}
+
+# Gather a previous index from local output, every S3 target, and saved
+# publisher state. Every present source must validate completely; only a
+# confirmed missing object is absent.
+if [ -e "$OUT_DIR/index.json" ]; then
+    parse_index_summary "$OUT_DIR/index.json" > "$STAGE/prev-local.txt" || \
+        die "previous index $OUT_DIR/index.json is malformed or incomplete; refusing to derive a replay floor"
+    add_prev_candidate "local:$OUT_DIR/index.json" "$STAGE/prev-local.txt"
+fi
 for i in "${!S3_BUCKETS[@]}"; do
     b="${S3_BUCKETS[$i]}"; pref="${S3_PREFIXES[$i]}"
     prev_file="$STAGE/prev-s3-$i.json"
     prev_err="$STAGE/prev-s3-$i.err"
     if aws s3 cp "s3://$b/${pref}index.json" "$prev_file" --only-show-errors 2>"$prev_err"; then
-        PREV_CANDIDATES+=("$prev_file")
+        parse_index_summary "$prev_file" > "$STAGE/prev-s3-$i.summary" || \
+            die "previous index s3://$b/${pref}index.json is malformed or incomplete; refusing to derive a replay floor"
+        add_prev_candidate "s3://$b/${pref}index.json" "$STAGE/prev-s3-$i.summary"
     else
         prev_rc=$?
         # Fail closed: only a confirmed missing object may start a fresh
         # repository. Every other failure (credentials, throttling, region,
         # network) must stop publication, otherwise the anti-replay gates
         # below would silently run against a zero floor.
-        if grep -qE 'NoSuchKey|404|Not Found' "$prev_err"; then
+        if grep -qiE 'NoSuchKey|Not Found|NotFound|\(404\)' "$prev_err"; then
             rm -f "$prev_file" "$prev_err"
         else
             printf 'ERROR: cannot read previous index from s3://%s/%sindex.json (exit %d)\n' \
@@ -158,48 +222,82 @@ for i in "${!S3_BUCKETS[@]}"; do
         fi
     fi
 done
-for prev in "${PREV_CANDIDATES[@]}"; do
-    summary="$(parse_index_summary "$prev")"
-    hdr="$(printf '%s\n' "$summary" | awk -F'\t' '$1=="HEADER" {print $4" "$3" "$2" "$5}')"
-    # Fail closed: a downloaded but malformed/incomplete previous index must
-    # never be treated as an empty repository, or the replay floor is lost and
-    # an existing repository can be overwritten from generation 1.
-    [ -n "$hdr" ] || die "previous index $prev is malformed or incomplete; refusing to derive a replay floor"
-    read -r pg pe psch psg <<< "$hdr"
-    case "$psch" in
-        1|2) ;;
-        *) die "previous index $prev has an unknown or missing schema version (got '$psch'); refusing to derive a replay floor" ;;
-    esac
-    case "$pg" in
-        ""|0|*[!0-9]*) die "previous index $prev has no usable generation" ;;
-    esac
-    if [ "$psch" -eq 2 ]; then
-        case "$pe" in
-            ""|0|*[!0-9]*) die "previous schema 2 index $prev has no usable epoch" ;;
-        esac
-    fi
-    # Same monotonic ordering the publisher and clients enforce: epoch first,
-    # then generation. A diverged bucket with a lower epoch must not win.
-    if [ "$pe" -gt "$prev_epoch" ] || { [ "$pe" -eq "$prev_epoch" ] && [ "$pg" -gt "$prev_gen" ]; }; then
-        prev_gen="$pg"; prev_epoch="$pe"; prev_schema="$psch"; prev_index="$prev"; prev_sane_gen="$psg"
+
+# Saved publisher state is an extra guard against reusing a generation after
+# the live index was removed or rolled back on disk. Convert it to the same
+# summary format as an index (schema 2).
+STATE_FILE="$OUT_DIR/.publish-state"
+if [ -e "$STATE_FILE" ]; then
+    [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || \
+        die "publisher state is not a regular file: $STATE_FILE"
+    state_gen="$(sed -n 's/^generation=//p' "$STATE_FILE" | head -n1)"
+    state_epoch="$(sed -n 's/^epoch=//p' "$STATE_FILE" | head -n1)"
+    state_sane_gen="$(sed -n 's/^sane_generation=//p' "$STATE_FILE" | head -n1)"
+    state_sane_sha="$(sed -n 's/^sane_base_sha256=//p' "$STATE_FILE" | head -n1)"
+    numeric_string "$state_gen" && [ "$state_gen" -gt 0 ] || die "publisher state has invalid generation: $STATE_FILE"
+    numeric_string "$state_epoch" && [ "$state_epoch" -gt 0 ] || die "publisher state has invalid epoch: $STATE_FILE"
+    numeric_string "$state_sane_gen" || die "publisher state has invalid sane_generation: $STATE_FILE"
+    {
+        printf 'HEADER\t2\t%s\t%s\t%s\n' "$state_epoch" "$state_gen" "$state_sane_gen"
+        if [ -n "$state_sane_sha" ]; then
+            printf 'PACKAGE\tsane-base\t0\t0-0\tx86_64\t%s\t\n' "$state_sane_sha"
+        fi
+        sed -n 's/^component=//p' "$STATE_FILE" | while IFS= read -r comp || [ -n "$comp" ]; do
+            [ -n "$comp" ] || continue
+            case "$comp" in *=*:*) ;; *) die "publisher state has malformed component line: $comp" ;; esac
+            cname="${comp%%=*}"; crest="${comp#*=}"
+            cepoch="${crest%%:*}"; crest="${crest#*:}"
+            case "$crest" in */*) ;; *) die "publisher state has malformed component line: $comp" ;; esac
+            cverrel="${crest%%/*}"; crest="${crest#*/}"
+            carch="${crest%%/*}"; csha="${crest#*/}"
+            [ -n "$cname" ] && [ -n "$cepoch" ] && [ -n "$cverrel" ] && \
+                [ -n "$carch" ] && [ -n "$csha" ] || \
+                die "publisher state has malformed component line: $comp"
+            printf 'PACKAGE\t%s\t%s\t%s\t%s\t%s\t\n' \
+                "$cname" "$cepoch" "$cverrel" "$carch" "$csha"
+        done
+    } > "$STAGE/prev-state.txt"
+    add_prev_candidate "state:$STATE_FILE" "$STAGE/prev-state.txt"
+fi
+
+# Reconcile floors independently: the client rejects any decrease in epoch OR
+# generation, so taking the maximum of each counter across all sources is the
+# only safe floor when targets diverge.
+prev_gen=0; prev_epoch=0; prev_schema=0; prev_sane_gen=0
+for cand_idx in "${!CAND_SUMMARIES[@]}"; do
+    cand_hdr="$(awk -F'\t' '$1=="HEADER" { print $2 "\t" $3 "\t" $4 "\t" $5; exit }' "${CAND_SUMMARIES[$cand_idx]}")"
+    IFS="$(printf '\t')" read -r c_schema c_epoch c_gen c_sane <<< "$cand_hdr"
+    [ -n "$c_schema" ] && [ -n "$c_epoch" ] && [ -n "$c_gen" ] && [ -n "$c_sane" ] || \
+        die "previous publication source ${CAND_LABELS[$cand_idx]} is malformed or incomplete"
+    numeric_string "$c_schema" && numeric_string "$c_epoch" && \
+        numeric_string "$c_gen" && numeric_string "$c_sane" || \
+        die "previous publication source ${CAND_LABELS[$cand_idx]} has invalid counters"
+    [ "$c_epoch" -gt "$prev_epoch" ] && prev_epoch="$c_epoch"
+    [ "$c_gen" -gt "$prev_gen" ] && prev_gen="$c_gen"
+    [ "$c_sane" -gt "$prev_sane_gen" ] && prev_sane_gen="$c_sane"
+    [ "$c_schema" -gt "$prev_schema" ] && prev_schema="$c_schema"
+done
+
+# Use the component set of the source that established the highest sane-base
+# generation (tie-break on highest generation, then epoch) for the
+# component-change gate below.
+best_gen=-1; best_epoch=-1; best_summary=""
+for cand_idx in "${!CAND_SUMMARIES[@]}"; do
+    cand_hdr="$(awk -F'\t' '$1=="HEADER" { print $2 "\t" $3 "\t" $4 "\t" $5; exit }' "${CAND_SUMMARIES[$cand_idx]}")"
+    IFS="$(printf '\t')" read -r c_schema c_epoch c_gen c_sane <<< "$cand_hdr"
+    [ "$c_sane" -eq "$prev_sane_gen" ] || continue
+    if [ "$c_gen" -gt "$best_gen" ] || \
+       { [ "$c_gen" -eq "$best_gen" ] && [ "$c_epoch" -gt "$best_epoch" ]; }; then
+        best_gen="$c_gen"; best_epoch="$c_epoch"
+        best_summary="${CAND_SUMMARIES[$cand_idx]}"
     fi
 done
-# Local publisher state is an extra guard against reusing a generation after
-# the live index was removed or rolled back on disk. The saved state is always
-# schema 2 (this publisher never wrote anything else), so restoring it also
-# restores the schema-2 explicit epoch/generation checks.
-STATE_FILE="$OUT_DIR/.publish-state"
-state_gen=0; state_epoch=0; state_sane_gen=0
-state_prev_non_sane=""; state_prev_sane_sha=""
-if [ -f "$STATE_FILE" ]; then
-    state_gen="$(sed -n 's/^generation=//p' "$STATE_FILE" | head -n1)"; state_gen="${state_gen:-0}"
-    state_epoch="$(sed -n 's/^epoch=//p' "$STATE_FILE" | head -n1)"; state_epoch="${state_epoch:-0}"
-    state_sane_gen="$(sed -n 's/^sane_generation=//p' "$STATE_FILE" | head -n1)"; state_sane_gen="${state_sane_gen:-0}"
-    state_prev_non_sane="$(sed -n 's/^component=//p' "$STATE_FILE" | LC_ALL=C sort)"
-    state_prev_sane_sha="$(sed -n 's/^sane_base_sha256=//p' "$STATE_FILE" | head -n1)"
-    if [ "$state_epoch" -gt "$prev_epoch" ] || { [ "$state_epoch" -eq "$prev_epoch" ] && [ "$state_gen" -gt "$prev_gen" ]; }; then
-        prev_gen="$state_gen"; prev_epoch="$state_epoch"; prev_sane_gen="$state_sane_gen"; prev_schema=2; prev_index=""
-    fi
+prev_non_sane=""; prev_sane_sha=""
+if [ -n "$best_summary" ]; then
+    prev_non_sane="$(awk -F'\t' '
+        $1=="PACKAGE" && $2!="sane-base" { print $2 "=" $3 ":" $4 "/" $5 "/" $6 }
+    ' "$best_summary" | LC_ALL=C sort)"
+    prev_sane_sha="$(awk -F'\t' '$1=="PACKAGE" && $2=="sane-base" { print $6; exit }' "$best_summary")"
 fi
 
 # 1. Collect and validate package metadata from private staged copies.
@@ -425,6 +523,17 @@ if [ -n "$sane_sha" ]; then
         awk '$1 !~ /\/$/ { print $1 }' "$STAGE/files-$closure_entry" >> "$STAGE/sane-inspect/owned.paths"
         awk '$1 ~  /\/$/ { print $1 }' "$STAGE/files-$closure_entry" >> "$STAGE/sane-inspect/owned.dirs"
     done < "$STAGE/sane-inspect/declared.closure"
+    # Any non-directory claim also implies all of its parent directories.
+    # Generate those prefixes so a file-versus-directory conflict is rejected
+    # even if an archive listing omits the explicit directory entries.
+    awk '{
+        n = split($1, parts, "/")
+        p = ""
+        for (i = 1; i < n; i++) {
+            p = (i == 1 ? parts[i] : p "/" parts[i])
+            print p "/"
+        }
+    }' "$STAGE/sane-inspect/owned.paths" >> "$STAGE/sane-inspect/owned.dirs"
     owned_conflicts="$(LC_ALL=C sort "$STAGE/sane-inspect/owned.paths" | uniq -d)"
     [ -z "$owned_conflicts" ] || \
         die "sane-base closure file ownership conflict between members: $owned_conflicts"
@@ -464,17 +573,6 @@ fi
 
 # 3b. Compare with previous publication: no component change without a
 #     sane-base generation bump, and no reuse of a generation pair.
-prev_non_sane=""; prev_sane_sha=""
-if [ -n "$prev_index" ]; then
-    prev_summary="$(parse_index_summary "$prev_index")"
-    prev_non_sane="$(printf '%s\n' "$prev_summary" | awk -F'\t' '
-        $1=="PACKAGE" && $2!="sane-base" { print $2 "=" $3 ":" $4 "/" $5 "/" $6 }
-    ' | LC_ALL=C sort)"
-    prev_sane_sha="$(printf '%s\n' "$prev_summary" | awk -F'\t' '$1=="PACKAGE" && $2=="sane-base" { print $6; exit }')"
-else
-    prev_non_sane="$state_prev_non_sane"
-    prev_sane_sha="$state_prev_sane_sha"
-fi
 if [ "$sane_gen" -gt 0 ] || [ "$prev_sane_gen" -gt 0 ]; then
     if [ "$sane_gen" -eq 0 ] && [ "$prev_sane_gen" -gt 0 ]; then
         die "sane-base package missing from candidate while previous index had generation $prev_sane_gen"
@@ -566,14 +664,25 @@ mkdir -p "$OUT_DIR/packages"
     done
 } > "$STAGE/publish-state.content"
 
-# Local output: objects first, index last.
-cp -f "$STAGE"/packages/* "$OUT_DIR/packages/"
-cp "$STAGE/index.json" "$OUT_DIR/index.json.new"
-cp "$STAGE/index.json.sig" "$OUT_DIR/index.json.sig.new"
-mv -f "$OUT_DIR/index.json.new" "$OUT_DIR/index.json"
-mv -f "$OUT_DIR/index.json.sig.new" "$OUT_DIR/index.json.sig"
-printf 'Published %d package(s) to %s (channel %s epoch %s generation %s sane_generation %s)\n' \
-    "$count" "$OUT_DIR" "$CHANNEL" "$EPOCH" "$GENERATION" "$sane_gen"
+# Local output: immutable package objects are safe to copy now, but the
+# signed index is only switched after every requested S3 publication succeeds
+# so a failed S3 run does not advance the local replay floor.
+cp -f "$STAGE"/packages/* "$OUT_DIR/packages/" || die "cannot copy package objects to $OUT_DIR"
+
+s3_object_exists() {
+    local bucket="$1" key="$2" err="$STAGE/head-object.err" rc
+    if aws s3api head-object --bucket "$bucket" --key "$key" >/dev/null 2>"$err"; then
+        return 0
+    fi
+    rc=$?
+    if grep -qiE 'NoSuchKey|Not Found|NotFound|\(404\)' "$err"; then
+        return 1
+    fi
+    printf 'ERROR: cannot check existing S3 object s3://%s/%s (exit %d)\n' \
+        "$bucket" "$key" "$rc" >&2
+    cat "$err" >&2 || true
+    exit 1
+}
 
 # 6. Optional S3 upload to one or more buckets: upload every package object
 #    first, then switch signed index+sig and verify the live pair.
@@ -582,7 +691,7 @@ if [ "${#S3_TARGETS[@]}" -gt 0 ]; then
         bucket="${S3_BUCKETS[$i]}"; key_prefix="${S3_PREFIXES[$i]}"
         for pkg in "$STAGE"/packages/*; do
             key="$(basename "$pkg")"
-            if aws s3api head-object --bucket "$bucket" --key "${key_prefix}packages/$key" >/dev/null 2>&1; then
+            if s3_object_exists "$bucket" "${key_prefix}packages/$key"; then
                 remote="$STAGE/remote-$key"
                 aws s3 cp "s3://$bucket/${key_prefix}packages/$key" "$remote" --only-show-errors
                 remote_sha="$(sha256sum "$remote" | cut -d' ' -f1)"
@@ -624,6 +733,14 @@ if [ "${#S3_TARGETS[@]}" -gt 0 ]; then
     done
     printf 'Uploaded index and %d package(s) to %s\n' "$count" "${S3_TARGETS[*]}"
 fi
+
+# Switch the local signed index only after all S3 work succeeded.
+cp "$STAGE/index.json" "$OUT_DIR/index.json.new" || die "cannot stage local index"
+cp "$STAGE/index.json.sig" "$OUT_DIR/index.json.sig.new" || die "cannot stage local index signature"
+mv -f "$OUT_DIR/index.json.new" "$OUT_DIR/index.json" || die "cannot install local index"
+mv -f "$OUT_DIR/index.json.sig.new" "$OUT_DIR/index.json.sig" || die "cannot install local index signature"
+printf 'Published %d package(s) to %s (channel %s epoch %s generation %s sane_generation %s)\n' \
+    "$count" "$OUT_DIR" "$CHANNEL" "$EPOCH" "$GENERATION" "$sane_gen"
 
 # Every publication step succeeded: only now record the replay state.
 mv -fT "$STAGE/publish-state.content" "$STATE_FILE" || die "cannot record publisher state"

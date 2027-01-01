@@ -585,6 +585,80 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# 8b. Explicit install of an already-installed package records world intent.
+# -----------------------------------------------------------------------------
+rootW="$TEST_TMP/rootW"
+set --
+for f in "$GEN1"/*.spm.tar.xz; do set -- "$@" "$f"; done
+run_spm --root "$rootW" upgrade "$@" >/dev/null 2>&1 || bad "install rootW gen1" "failed"
+# Re-planning the same exact generation keeps all dependency members and must
+# keep world root-only.
+rc=0
+run_spm --root "$rootW" upgrade "$@" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$rootW/var/lib/spm/world" 2>/dev/null)" = "sane-base" ]; then
+    ok "dependency-only keep actions do not enter world"
+else
+    bad "dependency-only keep actions do not enter world" "rc=$rc world=$(cat "$rootW/var/lib/spm/world" 2>/dev/null)"
+fi
+rc=0
+keep_out="$(run_spm --root "$rootW" install "$GEN1/libx-1.0-1-x86_64.spm.tar.xz" 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s\n' "$keep_out" | grep -q "already installed; keeping it" && \
+   grep -qx 'libx' "$rootW/var/lib/spm/world" && \
+   grep -qx 'sane-base' "$rootW/var/lib/spm/world"; then
+    ok "explicitly installing an already-installed package records it as a world root"
+else
+    bad "explicitly installing an already-installed package records it as a world root" "rc=$rc out=$keep_out world=$(cat "$rootW/var/lib/spm/world" 2>/dev/null)"
+fi
+
+# -----------------------------------------------------------------------------
+# 8c. Live destination/base-claim and file-vs-directory preflight before plan
+# -----------------------------------------------------------------------------
+pre_dir="$TEST_TMP/preflight"
+mkdir -p "$pre_dir"
+mkpkg "$pre_dir/aaa-1.0-1-x86_64.spm.tar.xz" aaa 1.0 1 x86_64 false "aaa" "" package ""
+mkpkg "$pre_dir/bbb-1.0-1-x86_64.spm.tar.xz" bbb 1.0 1 x86_64 true "bbb" $'aaa>=1.0-1' package ""
+mkpkg "$pre_dir/sane-base-1-1-x86_64.spm.tar.xz" sane-base 1 1 x86_64 true "preflight" $'aaa=1.0-1\nbbb=1.0-1' meta 1
+root_pre="$TEST_TMP/rootPre"
+run_spm --root "$root_pre" init >/dev/null 2>&1 || bad "init rootPre" "failed"
+mkdir -p "$root_pre/usr/bin"
+printf 'different\n' > "$root_pre/usr/bin/bbb"
+chmod 0755 "$root_pre/usr/bin/bbb"
+rc=0
+err="$(run_spm --root "$root_pre" upgrade "$pre_dir"/aaa-1.0-1-x86_64.spm.tar.xz \
+    "$pre_dir"/bbb-1.0-1-x86_64.spm.tar.xz \
+    "$pre_dir"/sane-base-1-1-x86_64.spm.tar.xz 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$err" | grep -q 'content/hash mismatch' && \
+   [ ! -d "$root_pre/var/lib/spm/installed/aaa" ] && \
+   [ ! -d "$root_pre/var/lib/spm/plan" ] && \
+   [ "$(cat "$root_pre/usr/bin/bbb")" = "different" ]; then
+    ok "planner preflights base-claim mismatches before activating any plan member"
+else
+    bad "planner preflights base-claim mismatches before activating any plan member" "rc=$rc err=$err"
+fi
+# Same check for a file-versus-directory conflict across target members.
+fd_dir="$TEST_TMP/fdconflict"
+mkdir -p "$fd_dir"
+EMPTY_PAYLOAD=1 EXTRA_PAYLOAD='{"usr/share/node":"node file\n"}' \
+    mkpkg "$fd_dir/aaa-1.0-1-x86_64.spm.tar.xz" aaa 1.0 1 x86_64 false "aaa" "" package ""
+EMPTY_PAYLOAD=1 EXTRA_PAYLOAD='{"usr/share/node/item":"child file\n"}' \
+    mkpkg "$fd_dir/bbb-1.0-1-x86_64.spm.tar.xz" bbb 1.0 1 x86_64 false "bbb" "" package ""
+mkpkg "$fd_dir/sane-base-1-1-x86_64.spm.tar.xz" sane-base 1 1 x86_64 true "fd" $'aaa=1.0-1\nbbb=1.0-1' meta 1
+root_fd="$TEST_TMP/rootFd"
+run_spm --root "$root_fd" init >/dev/null 2>&1 || bad "init rootFd" "failed"
+rc=0
+err="$(run_spm --root "$root_fd" upgrade "$fd_dir"/aaa-1.0-1-x86_64.spm.tar.xz \
+    "$fd_dir"/bbb-1.0-1-x86_64.spm.tar.xz \
+    "$fd_dir"/sane-base-1-1-x86_64.spm.tar.xz 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$err" | grep -q 'file/directory conflict' && \
+   [ ! -d "$root_fd/var/lib/spm/installed/aaa" ] && \
+   [ ! -d "$root_fd/var/lib/spm/plan" ] && \
+   [ ! -e "$root_fd/usr/share/node" ]; then
+    ok "planner rejects file-versus-directory conflicts before activating the plan"
+else
+    bad "planner rejects file-versus-directory conflicts before activating the plan" "rc=$rc err=$err"
+fi
+
+# -----------------------------------------------------------------------------
 # 9. Meta-package negative cases: empty regular package and non-empty meta payload
 # -----------------------------------------------------------------------------
 EMPTY_PAYLOAD=1 mkpkg "$TEST_TMP/regempty-1.0-1-x86_64.spm.tar.xz" regempty 1.0 1 x86_64 false "empty regular" "" package ""
@@ -713,13 +787,18 @@ pending_count=0
 for d in "$rootP/var/lib/spm/staging"/tx-*; do
     [ -d "$d" ] && pending_count=$((pending_count + 1))
 done
+interrupted_before="$(cat "$rootP/usr/bin/interrupted" 2>/dev/null || true)"
+staging_before="$(find "$rootP/var/lib/spm/staging" -mindepth 1 -print 2>/dev/null | LC_ALL=C sort)"
 set --
 for f in "$GEN1"/*.spm.tar.xz; do set -- "$@" "$f"; done
 rc=0
 plan_err="$(run_spm --root "$rootP" plan "$@" 2>&1 >/dev/null)" || rc=$?
 if [ "$rc" -ne 0 ] && [ "$pending_count" -ge 1 ] && \
    printf '%s\n' "$plan_err" | grep -q 'unfinished spm transaction' && \
-   [ ! -d "$rootP/var/lib/spm/installed/interrupted" ]; then
+   [ ! -d "$rootP/var/lib/spm/installed/interrupted" ] && \
+   [ -f "$rootP/usr/bin/interrupted" ] && \
+   [ "$(cat "$rootP/usr/bin/interrupted" 2>/dev/null || true)" = "$interrupted_before" ] && \
+   [ "$(find "$rootP/var/lib/spm/staging" -mindepth 1 -print 2>/dev/null | LC_ALL=C sort)" = "$staging_before" ]; then
     ok "spm plan refuses pending transactions instead of running recovery"
 else
     bad "spm plan refuses pending transactions instead of running recovery" "rc=$rc pending=$pending_count err=$plan_err"
@@ -860,6 +939,70 @@ else
         "crash_rc=$rc recover_rc=$rc2 reboot=$(cat "$rootR/var/lib/spm/reboot-required" 2>/dev/null)"
 fi
 
+# If reboot-required recording fails during recovery, the committed staging
+# tree (the only copy of .reboot-intent) is retained for a later retry.
+rootR2="$TEST_TMP/rootR2"
+run_spm --root "$rootR2" init >/dev/null 2>&1 || bad "init rootR2" "failed"
+touch "$rootR2/.spm-test-root"
+rc=0
+SPM_TEST_CRASH_AT=commit-sentinel SPM_TEST_CRASH_MODE=kill \
+    run_spm --root "$rootR2" install "$GEN1/kernel-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
+mkdir -p "$rootR2/var/lib/spm/reboot-required"
+rc2=0
+run_spm --root "$rootR2" recover > "$TEST_TMP/recoverR2a.out" 2>&1 || rc2=$?
+intent_left="$(find "$rootR2/var/lib/spm/staging" -name '.reboot-intent' 2>/dev/null | head -n1)"
+if [ "$rc" -eq 137 ] && [ "$rc2" -ne 0 ] && [ -n "$intent_left" ] && \
+   [ "$(cat "$rootR2/var/lib/spm/installed/kernel/version" 2>/dev/null)" = "1.0-1" ]; then
+    ok "failed reboot-required replay retains the committed staging intent"
+else
+    bad "failed reboot-required replay retains the committed staging intent" \
+        "crash_rc=$rc recover_rc=$rc2 intent=$intent_left out=$(cat "$TEST_TMP/recoverR2a.out" 2>/dev/null)"
+fi
+rm -rf "$rootR2/var/lib/spm/reboot-required"
+rc3=0
+run_spm --root "$rootR2" recover > "$TEST_TMP/recoverR2b.out" 2>&1 || rc3=$?
+if [ "$rc3" -eq 0 ] && \
+   grep -q "^kernel$(printf '\t')1.0-1" "$rootR2/var/lib/spm/reboot-required" 2>/dev/null && \
+   [ -z "$(find "$rootR2/var/lib/spm/staging" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    ok "recovery retries the retained reboot intent and cleans staging"
+else
+    bad "recovery retries the retained reboot intent and cleans staging" \
+        "recover_rc=$rc3 out=$(cat "$TEST_TMP/recoverR2b.out" 2>/dev/null) reboot=$(cat "$rootR2/var/lib/spm/reboot-required" 2>/dev/null)"
+fi
+
+# Plain install/remove also retain staging when post-commit reboot-required
+# recording fails, instead of deleting the intent during cleanup.
+rootQ="$TEST_TMP/rootQ"
+run_spm --root "$rootQ" init >/dev/null 2>&1 || bad "init rootQ" "failed"
+mkdir -p "$rootQ/var/lib/spm/reboot-required"
+rc=0
+run_spm --root "$rootQ" install "$GEN1/kernel-1.0-1-x86_64.spm.tar.xz" > "$TEST_TMP/instQ.out" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] && \
+   [ "$(cat "$rootQ/var/lib/spm/installed/kernel/version" 2>/dev/null)" = "1.0-1" ] && \
+   [ -n "$(find "$rootQ/var/lib/spm/staging" -name '.reboot-intent' 2>/dev/null | head -n1)" ]; then
+    ok "plain install retains committed staging when reboot-required cannot be recorded"
+else
+    bad "plain install retains committed staging when reboot-required cannot be recorded" "rc=$rc out=$(cat "$TEST_TMP/instQ.out")"
+fi
+rm -rf "$rootQ/var/lib/spm/reboot-required"
+run_spm --root "$rootQ" recover >/dev/null 2>&1 || bad "recover rootQ" "failed"
+# Standalone kernel package removal with a failing reboot-required path.
+rootQ2="$TEST_TMP/rootQ2"
+run_spm --root "$rootQ2" init >/dev/null 2>&1 || bad "init rootQ2" "failed"
+run_spm --root "$rootQ2" install "$GEN1/kernel-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || bad "install rootQ2 kernel" "failed"
+rm -f "$rootQ2/var/lib/spm/reboot-required"
+mkdir -p "$rootQ2/var/lib/spm/reboot-required"
+rc=0
+run_spm --root "$rootQ2" remove kernel > "$TEST_TMP/remQ2.out" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -d "$rootQ2/var/lib/spm/installed/kernel" ] && \
+   [ -n "$(find "$rootQ2/var/lib/spm/staging" -name '.reboot-intent' 2>/dev/null | head -n1)" ]; then
+    ok "removal retains committed staging when reboot-required cannot be recorded"
+else
+    bad "removal retains committed staging when reboot-required cannot be recorded" "rc=$rc out=$(cat "$TEST_TMP/remQ2.out")"
+fi
+rm -rf "$rootQ2/var/lib/spm/reboot-required"
+run_spm --root "$rootQ2" recover >/dev/null 2>&1 || bad "recover rootQ2" "failed"
+
 # -----------------------------------------------------------------------------
 # 10. Manifest generator: closure, provenance, stale output and validation failures
 # -----------------------------------------------------------------------------
@@ -924,6 +1067,20 @@ garm="$TEST_TMP/genarm"
 mkdir -p "$garm"
 mkpkg "$garm/armpkg-1.0-1-arm64.spm.tar.xz" armpkg 1.0 1 arm64 false "arm" "" package ""
 gen_expect_fail "arch mismatch" $'generation=1\narch=x86_64\nmember|armpkg|1.0-1|boot|r' 'invalid arch' "$garm"
+gen_expect_fail "duplicate generation after empty value" $'generation=\ngeneration=1\narch=x86_64\nmember|app|1.0-1|shell-core|r' 'duplicate generation'
+gen_expect_fail "duplicate arch after empty value" $'generation=1\narch=\narch=x86_64\nmember|app|1.0-1|shell-core|r' 'duplicate arch'
+g_link_parent="$TEST_TMP/gen-link-parent"
+g_link_real="$TEST_TMP/gen-link-real"
+mkdir -p "$g_link_parent" "$g_link_real/sub"
+ln -s "$g_link_real/sub" "$g_link_parent/out"
+rc=0
+err="$(bash "$REPO_ROOT/scripts/sane-base-gen.sh" --packages "$gpack" --manifest "$TEST_TMP/gmanifest" --out "$g_link_parent/out" 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$err" | grep -q 'must not be a symlink' && \
+   [ ! -e "$g_link_real/x" ] && [ ! -e "$g_link_parent/x" ]; then
+    ok "sane-base generator rejects a symlinked output before creating directories"
+else
+    bad "sane-base generator rejects a symlinked output before creating directories" "rc=$rc err=$err"
+fi
 # Closure change without bumping generation.
 gen_expect_fail "closure change without generation bump" \
 $'generation=1\narch=x86_64\nmember|app|1.0-1|shell-core|app reason\nmember|extra|1.0-1|network-download|extra reason\nmember|newdep|1.0-1|runtime|new reason' \

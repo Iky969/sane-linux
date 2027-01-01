@@ -62,6 +62,8 @@ packages/*/x/etc/ssl/cert.pem
 # generated package manifests (build-package.sh regenerates deterministically)
 packages/*/.META/files
 packages/*/.META/sha256
+# generated at build time from the actual payload; never committed
+packages/*/.META/glibc-provenance
 # sane-base generated metadata is checked in as the manifest/closure baseline
 !packages/sane-base/.META/files
 !packages/sane-base/.META/sha256

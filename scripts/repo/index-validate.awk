@@ -266,21 +266,33 @@ NR == 1 { if ($0 != "{") fail("first line is not an opening brace"); next }
 /^"epoch":/ {
     if (schema != 2) fail("epoch field only allowed in schema 2")
     if (epoch_seen) fail("duplicate epoch field")
-    epoch = value(substr($0, 1, length($0) - 1), "epoch")
-    if ($0 !~ /^"epoch":[1-9][0-9]*,$/ || length(epoch) > 18) fail("invalid epoch field")
+    if ($0 !~ /^"epoch":[1-9][0-9]*,$/) fail("invalid epoch field")
+    epoch_val = $0
+    sub(/^"epoch":/, "", epoch_val)
+    sub(/,$/, "", epoch_val)
+    if (length(epoch_val) > 18) fail("invalid epoch field")
+    epoch = epoch_val
     epoch_seen = 1; next
 }
 /^"generation":/ {
     if (gen_counter_seen) fail("duplicate generation field")
-    gen_counter = value(substr($0, 1, length($0) - 1), "generation")
-    if ($0 !~ /^"generation":[1-9][0-9]*,$/ || length(gen_counter) > 18) fail("invalid generation field")
+    if ($0 !~ /^"generation":[1-9][0-9]*,$/) fail("invalid generation field")
+    gen_val = $0
+    sub(/^"generation":/, "", gen_val)
+    sub(/,$/, "", gen_val)
+    if (length(gen_val) > 18) fail("invalid generation field")
+    gen_counter = gen_val
     gen_counter_seen = 1; next
 }
 /^"sane_generation":/ {
     if (schema != 2) fail("sane_generation field only allowed in schema 2")
     if (sane_gen_seen) fail("duplicate sane_generation field")
-    sane_generation = value(substr($0, 1, length($0) - 1), "sane_generation")
-    if ($0 !~ /^"sane_generation":[0-9][0-9]*,$/ || length(sane_generation) > 18) fail("invalid sane_generation field")
+    if ($0 !~ /^"sane_generation":[0-9][0-9]*,$/) fail("invalid sane_generation field")
+    sgen_val = $0
+    sub(/^"sane_generation":/, "", sgen_val)
+    sub(/,$/, "", sgen_val)
+    if (length(sgen_val) > 18) fail("invalid sane_generation field")
+    sane_generation = sgen_val
     sane_gen_seen = 1; next
 }
 /^"expires":/ {

@@ -657,7 +657,7 @@ flowchart TD
 - **`base=true`**: Foundational distro components. It grants exactly two things:
   1. `spm remove` refuses removal without `--force`.
   2. During bootstrap/provisioning, the package may claim a pre-existing **unowned** file on disk only when type, mode, symlink target and content/SHA-256 match the package payload exactly. A mismatch fails before mutation. It never authorizes overwriting a file owned by another package (provider collision stays an error), and the claim is recorded in the rollback journal and `providers`.
-- **`base=false`**: Standard user-space packages. They can neither overwrite owned/unowned pre-existing files nor claim unowned files.
+- **`base=false`**: Standard user-space packages. They may replace files already owned by the same package during a self-upgrade, but can neither overwrite files owned by another package nor claim unowned pre-existing files.
 - **Sane-base member**: A package selected into the supported `sane-base` generation. Membership is separate from `base=true` (though critical members should also be `base=true` so they remain protected if `sane-base` is force-removed). `sane-base` itself is `type=meta`, `base=true`, with no payload paths to claim.
 
 ---

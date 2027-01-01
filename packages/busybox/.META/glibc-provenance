@@ -1,9 +1,0 @@
-variant=host-rebuild
-binary_path=packages/busybox/x/bin/busybox
-sha256=e3f17ea2ff1f6b4b6050aba485cdb2419ad3442e3e8b967096bf61e8de77abc1
-glibc_version=2.41-12+deb13u4
-glibc_distro=debian-13
-glibc_source_package=glibc
-glibc_source_version=2.41-12+deb13u4
-glibc_source=https://sources.debian.org/src/glibc/2.41-12+deb13u4/
-compiler=cc (Debian 14.2.0-19) 14.2.0

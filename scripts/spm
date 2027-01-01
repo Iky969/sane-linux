@@ -1634,12 +1634,20 @@ recover_interrupted_journals() {
             if [ "$commit_kept" = true ] && [ -f "$staging_dir/.reboot-intent" ]; then
                 # The transaction committed: replay the reboot intent that was
                 # persisted inside the transaction before the commit sentinel.
-                local intent_pkg="" intent_full=""
+                # If recording fails, retain the staging tree: it holds the only
+                # remaining copy of the intent for a later recovery attempt.
+                local intent_pkg="" intent_full="" intent_failed=0
                 while IFS="$(printf '\t')" read -r intent_pkg intent_full || [ -n "$intent_pkg" ]; do
                     [ -n "$intent_pkg" ] || continue
-                    reboot_record_entry "$intent_pkg" "$intent_full" || \
-                        warn "could not replay reboot intent for $intent_pkg=$intent_full"
+                    if ! reboot_record_entry "$intent_pkg" "$intent_full"; then
+                        warn "could not replay reboot intent for $intent_pkg=$intent_full; staging retained"
+                        intent_failed=1
+                    fi
                 done < "$staging_dir/.reboot-intent"
+                if [ "$intent_failed" -eq 1 ]; then
+                    FAILED_TX=$((FAILED_TX + 1))
+                    continue
+                fi
             fi
             if rm -f "$staging_dir/.rollback-incomplete" 2>/dev/null && \
                rm -rf "$staging_dir" 2>/dev/null; then
@@ -3382,6 +3390,125 @@ verify_plan_archive_payload() {
     return 0
 }
 
+# Preflight every planned destination against the live target filesystem
+# before the plan is activated: existing directory/symlink types, provider
+# ownership, and strict base=true claims for unowned existing paths. A
+# predictable failure here must be rejected before any plan member commits.
+preflight_plan_live_destinations() {
+    local work="$1"
+    local action name epoch up rel arch full sha old_full src_rel manifest_rel deps_rel
+    local vbase vdir manifest p_type p_base archive fline dir_disk norm_path disk_path
+    local owner staged staged_mode disk_mode clean_path parent_rel parent_disk
+    vbase="$(host_pin_temp_base)" || \
+        die "No writable host temp directory outside target root for live preflight"
+
+    while IFS="$(printf '\t')" read -r action name epoch up rel arch full sha old_full src_rel manifest_rel deps_rel; do
+        [ -n "$action" ] || continue
+        [ "$action" = "keep" ] && continue
+        case "$action" in
+            install|upgrade|downgrade) ;;
+            *) die "Internal plan error: invalid action '$action' for '$name'" ;;
+        esac
+        manifest="$work/$manifest_rel"
+        [ -f "$manifest" ] || die "Internal plan error: missing manifest for '$name'"
+        p_type="$(get_val "$manifest" "type")"; [ -n "$p_type" ] || p_type="package"
+        p_base="$(get_val "$manifest" "base")"; [ -n "$p_base" ] || p_base="false"
+        [ "$p_type" = "meta" ] && continue
+        archive="$work/$src_rel"
+        [ -f "$archive" ] || die "Internal plan error: missing archive for '$name'"
+        vdir="$(mktemp -d "$vbase/spm-plan-preflight.XXXXXX")" || \
+            die "Cannot create plan live-preflight directory"
+        PLAN_VERIFY_DIR="$vdir"
+        if ! tar -C "$vdir" --no-same-owner -xf "$archive"; then
+            rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+            die "Cannot extract target archive for live preflight: $name"
+        fi
+        [ -f "$vdir/.META/files" ] || {
+            rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+            die "Target archive for '$name' is missing .META/files"
+        }
+        while IFS= read -r fline || [ -n "$fline" ]; do
+            [ -n "$fline" ] || continue
+            validate_manifest_entry "$fline"
+            verify_destination_path_safety "$fline"
+            # Existing parent components must be directories (symlinks inside
+            # the target root are allowed by verify_destination_path_safety).
+            clean_path="${fline%/}"
+            parent_rel="$(dirname "$clean_path")"
+            while [ "$parent_rel" != "." ] && [ "$parent_rel" != "/" ]; do
+                parent_disk="${TARGET_ROOT}/${parent_rel}"
+                if [ -e "$parent_disk" ] || [ -L "$parent_disk" ]; then
+                    if [ ! -d "$parent_disk" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Target closure destination conflict: parent '$parent_rel/' for '$fline' in '$name' is not a directory on disk: $parent_disk"
+                    fi
+                fi
+                parent_rel="$(dirname "$parent_rel")"
+            done
+            case "$fline" in
+                */)
+                    dir_disk="${TARGET_ROOT}/${fline%/}"
+                    if [ -f "$dir_disk" ] || [ -L "$dir_disk" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Target closure destination conflict: directory '$fline' for '$name' clashes with existing non-directory on disk: $dir_disk"
+                    fi
+                    continue
+                    ;;
+            esac
+            norm_path="/$fline"
+            disk_path="${TARGET_ROOT}/${fline}"
+            if [ -d "$disk_path" ]; then
+                rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                if [ -L "$disk_path" ]; then
+                    die "Target closure destination conflict: non-directory '$fline' for '$name' clashes with existing symlink-to-directory on disk: $disk_path"
+                fi
+                die "Target closure destination conflict: non-directory '$fline' for '$name' clashes with existing directory on disk: $disk_path"
+            fi
+            owner="$(awk -v p="$norm_path" -F'\t' '$1 == p { print $2; exit }' "$PROVIDERS_FILE" 2>/dev/null || true)"
+            if [ -n "$owner" ]; then
+                if [ "$owner" != "$name" ]; then
+                    rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                    die "Target package '$name' file collision: $norm_path is already owned by package '$owner'"
+                fi
+                continue
+            fi
+            if [ -e "$disk_path" ] || [ -L "$disk_path" ]; then
+                if [ "$norm_path" = "/usr/bin/doas" ] && doas_existing_is_trusted "$disk_path"; then
+                    continue
+                fi
+                if [ "$p_base" != "true" ]; then
+                    rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                    die "Target package '$name' cannot claim unowned existing path '$norm_path' (base=false)"
+                fi
+                staged="$vdir/x/$fline"
+                if [ -L "$staged" ]; then
+                    if [ ! -L "$disk_path" ] || \
+                       [ "$(readlink "$staged")" != "$(readlink "$disk_path")" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Base package '$name' cannot claim unowned symlink '$norm_path': type/target mismatch"
+                    fi
+                else
+                    if [ ! -f "$staged" ] || [ -L "$disk_path" ] || [ ! -f "$disk_path" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Base package '$name' cannot claim unowned path '$norm_path': type mismatch"
+                    fi
+                    staged_mode="$(stat -c '%a' "$staged" 2>/dev/null || true)"
+                    disk_mode="$(stat -c '%a' "$disk_path" 2>/dev/null || true)"
+                    if [ -z "$staged_mode" ] || [ "$staged_mode" != "$disk_mode" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Base package '$name' cannot claim unowned path '$norm_path': mode mismatch ($disk_mode != $staged_mode)"
+                    fi
+                    if ! cmp -s "$staged" "$disk_path"; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Base package '$name' cannot claim unowned path '$norm_path': content/hash mismatch"
+                    fi
+                fi
+            fi
+        done < "$vdir/.META/files"
+        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+    done < "$work/actions.tsv"
+}
+
 # Build a plan in a host temp directory. Sets BUILD_WORK_DIR. Reads global
 # BUILD_INDEX_FILE, BUILD_ALLOW_DOWNGRADE and the archive arguments "$@".
 # All validation happens before any target root mutation.
@@ -3530,6 +3657,17 @@ build_upgrade_plan_work() {
         awk '$1 !~ /\/$/ { print $1 }' "$c_work/files" >> "$work/owned.paths"
         awk '$1 ~  /\/$/ { print $1 }' "$c_work/files" >> "$work/owned.dirs"
     done < "$work/candidates.tsv"
+    # A non-directory claim also implies all of its parent directories; add
+    # those prefixes so file-vs-directory conflicts are caught before the plan
+    # is activated even when .META/files omits explicit directory entries.
+    awk '{
+        n = split($1, parts, "/")
+        p = ""
+        for (i = 1; i < n; i++) {
+            p = (i == 1 ? parts[i] : p "/" parts[i])
+            print p "/"
+        }
+    }' "$work/owned.paths" >> "$work/owned.dirs"
     if [ -s "$work/owned.paths" ]; then
         owned_dup="$(LC_ALL=C sort "$work/owned.paths" | uniq -d)"
         [ -z "$owned_dup" ] || \
@@ -3807,6 +3945,8 @@ EOF
 $flist
 EOF
     done < "$work/candidates.tsv"
+
+    preflight_plan_live_destinations "$work"
 
     # Initial persisted state (relative paths in actions are resolved under
     # PLAN_DIR when the plan is committed/applied).
@@ -4551,6 +4691,17 @@ cmd_install() {
                     display_version="$p_epoch:$p_up-$p_rel"
                 fi
                 log "Package '$p_name' ($display_version) is already installed; keeping it"
+                if grep -qxF "$p_name" "$PLAN_TMP/roots"; then
+                    if [ ! -f "$WORLD_FILE" ] || \
+                       ! awk -v p="$p_name" 'NF && $1==p {found=1} END {exit !found}' "$WORLD_FILE"; then
+                        local keep_world_tmp="${SPM_DB_DIR}/.world.tmp.$$"
+                        { if [ -f "$WORLD_FILE" ]; then cat "$WORLD_FILE"; fi; printf '%s\n' "$p_name"; } | \
+                            awk 'NF && !seen[$0]++' | LC_ALL=C sort -u > "$keep_world_tmp" || \
+                            die "Cannot prepare world update for kept package '$p_name'"
+                        world_publish_tmp "$keep_world_tmp"
+                        log "Added explicit world entry: $p_name"
+                    fi
+                fi
                 ;;
             install|upgrade|downgrade)
                 verify_candidate_before_apply "$action" "$p_name" "$p_epoch" "$p_up" \
@@ -5301,7 +5452,7 @@ EOF
     if package_requires_reboot "$pkg_name" && [ "$pre_commit_old_full" != "$pkg_full" ]; then
         printf '%s\t%s\n' "$pkg_name" "$pkg_full" > "$STAGING_DIR/.reboot-intent" || rollback_transaction
         fsync_exec_paths "$STAGING_DIR/.reboot-intent" "$STAGING_DIR" >/dev/null 2>&1 || \
-            warn "reboot intent durability barrier failed; post-commit recording still applies: $STAGING_DIR"
+            durability_abort "reboot intent preparation"
     fi
 
     # Two-phase commit sentinel: atomically rename .journal -> .committed BEFORE cleanup
@@ -5677,9 +5828,9 @@ cmd_remove() {
     # and discards it together with the staging tree on rollback.
     if package_requires_reboot "$pkg_name" && [ -n "$removed_full" ]; then
         printf '%s\t%s\n' "$pkg_name" "$removed_full" > "$STAGING_DIR/.reboot-intent" || \
-            warn "could not write removal reboot intent: $STAGING_DIR"
+            rollback_transaction
         fsync_exec_paths "$STAGING_DIR/.reboot-intent" "$STAGING_DIR" >/dev/null 2>&1 || \
-            warn "removal reboot intent durability barrier failed: $STAGING_DIR"
+            durability_abort "removal reboot intent preparation"
     fi
 
     log "Step 3/3: Committing removal..."
@@ -5722,7 +5873,7 @@ cmd_remove() {
     # must still keep the notice.
     if package_requires_reboot "$pkg_name" && [ -n "$removed_full" ]; then
         reboot_record_entry "$pkg_name" "$removed_full" || \
-            warn "could not persist reboot-required after removal commit; staging retained: $STAGING_DIR"
+            leave_for_recovery "cannot persist reboot-required after removal commit"
     fi
 
     # Directory list for the post-commit prune (the staging tree goes away).

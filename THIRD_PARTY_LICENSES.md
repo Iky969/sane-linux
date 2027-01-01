@@ -21,7 +21,7 @@ license.
 
 | Binary containing embedded static glibc | SHA-256 | Recorded toolchain | Recorded glibc source |
 |---|---|---|---|
-| `packages/busybox/x/bin/busybox` | `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7` (prebuilt; host-rebuild digest in `.META/glibc-provenance`) | prebuilt: GCC `Ubuntu 15.2.0-16ubuntu1`; host-rebuild: recorded in sidecar | prebuilt: glibc 2.43, Ubuntu `2.43-2ubuntu2.9`; host-rebuild: exact version/source in `packages/busybox/.META/glibc-provenance` |
+| `packages/busybox/x/bin/busybox` | `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7` (explicit opt-in prebuilt 1.37.0; default source build 1.36.1 has host-rebuild digest in `.META/glibc-provenance`) | default source build: build-host GCC, recorded in sidecar; opt-in prebuilt: GCC `Ubuntu 15.2.0-16ubuntu1` | opt-in prebuilt: glibc 2.43, Ubuntu `2.43-2ubuntu2.9`; default source build: exact build-host version/source in `packages/busybox/.META/glibc-provenance` |
 | `packages/ninit/x/sbin/init` | `dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838` (prebuilt; host-rebuild differs, see `.META/glibc-provenance`) | prebuilt: GCC `Ubuntu 15.2.0-16ubuntu1`; host-rebuild: recorded in sidecar | prebuilt: glibc 2.43, Ubuntu `2.43-2ubuntu2.9`; host-rebuild: exact version/source in `packages/ninit/.META/glibc-provenance` |
 | `packages/disk-tools/x/usr/sbin/mkfs.fat` | `3bded05c428857023571416308f0ecf0fce2f9d44f0e5b7ec3b371c1350f45a4` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
 | `packages/disk-tools/x/usr/sbin/mke2fs` | `7256c63115d8de8215924b81e6c7da445337954d5666d6c88c41288abdb6f6ed` | GCC `Ubuntu 15.2.0-16ubuntu1` | glibc 2.43, Ubuntu `2.43-2ubuntu2.9` |
@@ -40,27 +40,38 @@ host rebuild of `ninit` or `limine`, or `spm-fsync`/`spm-resolve` built by
 covers the exact matching build-host glibc source as well. See
 [`SOURCE-OFFER.md`](SOURCE-OFFER.md) for version identification details.
 
-### ninit prebuilt and host-rebuild provenance
+### ninit and BusyBox prebuilt and host-rebuild provenance
 
-`packages/ninit/.META/glibc-provenance` distinguishes the two distributed ninit
-variants and records the exact metadata file shipped alongside the artifact:
+`packages/ninit/.META/glibc-provenance` and
+`packages/busybox/.META/glibc-provenance` are generated at build time by the
+package recipes and are not committed to git. Each distinguishes the prebuilt
+and host-rebuild variants and records the exact metadata shipped alongside the
+compiled artifact:
 
 - `variant=prebuilt` requires the published prebuilt payload SHA-256 and the
-  Ubuntu glibc `2.43-2ubuntu2.9` source package.
+  Ubuntu glibc `2.43-2ubuntu2.9` source package. For BusyBox this is the
+  explicit `BUSYBOX_MODE=prebuilt` opt-in (Ubuntu 1.37.0); the default BusyBox
+  package build is the source-built 1.36.1 variant.
 - `variant=host-rebuild` is written by `packages/ninit/build.sh` when it
-  compiles `ninit.c` with the build host toolchain. It records the actual
-  payload SHA-256, `glibc_version`, `glibc_distro`, `glibc_source_package`,
-  `glibc_source_version`, `glibc_source` URL (or the written-offer anchor), and
-  compiler string. The same sidecar is installed as
-  `/usr/share/doc/sane-linux/ninit-glibc-provenance.txt` and bundled in every
-  package archive.
+  compiles `ninit.c`, and by `packages/busybox/build.sh` when it builds or
+  accepts a source-built BusyBox with the build host toolchain. It records the
+  actual payload SHA-256, `glibc_version`, `glibc_distro`,
+  `glibc_source_package`, `glibc_source_version`, `glibc_source` URL (or the
+  written-offer anchor), and compiler string. A cached BusyBox binary is reused
+  only with a strictly valid sidecar matching its exact digest; otherwise it is
+  rebuilt from source before recording host metadata. The ninit recipe also
+  installs its sidecar as
+  `/usr/share/doc/sane-linux/ninit-glibc-provenance.txt`; both packages bundle
+  their sidecar in the package archive under `.META/glibc-provenance`.
 
-`scripts/check-license-artifacts.py` validates the sidecar fields, checks that
-the variant matches the prebuilt digest, verifies the sidecar SHA-256 against
-the scanned artifact, and requires the written offer to cover the build-host
-glibc source for host-rebuilt payloads. The written offer therefore covers the
-exact matching build-host glibc source and relink kit for whichever ninit
-variant is distributed.
+`scripts/check-license-artifacts.py` validates the sidecar fields when its ELF
+payload is scanned, checks that the variant matches the prebuilt digest,
+verifies the sidecar SHA-256 against the scanned artifact, and requires the
+written offer to cover the build-host glibc source for host-rebuilt payloads.
+Documentation checks pass on a clean checkout where these build-time sidecars
+are absent. The written offer therefore covers the exact matching build-host
+glibc source and relink kit for whichever ninit or BusyBox variant is
+distributed.
 
 Bundled glibc/LGPL texts and upstream provenance:
 
@@ -99,8 +110,8 @@ whose original build objects are not committed to this repository.
 
 | Component | S.A.N.E package version | License | Upstream source / bundled text |
 |---|---|---|---|
-| BusyBox (SPM package binary, Ubuntu build) | 1.37.0 (`1:1.37.0-7ubuntu1`) | GPL-2.0-only + LGPL-2.1 (embedded static glibc) | Ubuntu source package in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source) as `busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz`; texts [`licenses/GPL-2.0.txt`](licenses/GPL-2.0.txt), [`licenses/LGPL-2.1.txt`](licenses/LGPL-2.1.txt) |
-| BusyBox (source-built rootfs path) | 1.36.1 | GPL-2.0-only + LGPL-2.1 (embedded static build-host glibc) | <https://busybox.net/downloads/busybox-1.36.1.tar.bz2> (mirror asset in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source)); texts [`licenses/GPL-2.0.txt`](licenses/GPL-2.0.txt), [`licenses/LGPL-2.1.txt`](licenses/LGPL-2.1.txt) |
+| BusyBox (SPM package and rootfs binary, default source build) | 1.36.1 | GPL-2.0-only + LGPL-2.1 (embedded static build-host glibc) | <https://busybox.net/downloads/busybox-1.36.1.tar.bz2> (mirror asset in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source)); texts [`licenses/GPL-2.0.txt`](licenses/GPL-2.0.txt), [`licenses/LGPL-2.1.txt`](licenses/LGPL-2.1.txt) |
+| BusyBox (explicit opt-in prebuilt payload) | 1.37.0 (`1:1.37.0-7ubuntu1`) | GPL-2.0-only + LGPL-2.1 (embedded static glibc) | Ubuntu source package in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source) as `busybox-ubuntu-1.37.0-7ubuntu1-source.tar.gz`; texts [`licenses/GPL-2.0.txt`](licenses/GPL-2.0.txt), [`licenses/LGPL-2.1.txt`](licenses/LGPL-2.1.txt) |
 | Linux kernel (`bzImage`/`vmlinuz-virt`) | 6.6.134 | GPL-2.0-only WITH Linux-syscall-note (kernel) | <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.134.tar.xz>; binary from Alpine v3.20.10 netboot, patches in <https://git.alpinelinux.org/aports/>; full bundle in [v1.2.1-source](https://github.com/Iky969/sane-linux/releases/tag/v1.2.1-source); texts [`licenses/linux-COPYING.txt`](licenses/linux-COPYING.txt), [`licenses/linux-syscall-note.txt`](licenses/linux-syscall-note.txt), [`licenses/GPL-2.0.txt`](licenses/GPL-2.0.txt) |
 | LibreSSL | 3.9.2 | ISC (includes OpenSSL-derived code) | <https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.9.2.tar.gz>; text [`licenses/libressl.txt`](licenses/libressl.txt) |
 | curl | 8.11.0 | curl license (MIT/X derivative) | <https://curl.se/download/curl-8.11.0.tar.xz>; text [`licenses/curl.txt`](licenses/curl.txt) |

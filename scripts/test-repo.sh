@@ -23,7 +23,7 @@ trap cleanup EXIT INT TERM
 
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS + 1)); printf 'ok   - %s\n' "$1"; }
-bad()  { FAIL=$((FAIL + 1)); printf 'FAIL - %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf 'FAIL - %s%s\n' "$1" "${2:+: $2}"; }
 
 command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 not installed"; exit 0; }
 
@@ -33,10 +33,9 @@ if ! command -v minisign >/dev/null 2>&1; then
     mkdir -p "$WORK/fakebin"
     cat > "$WORK/fakebin/minisign" <<'SH'
 #!/bin/sh
-# Test-only minisign shim. It binds every signature to the public key tag:
-# signing records the tag from the matching public key (or secret key when no
-# public key is given), and verification fails closed unless that tag matches
-# the public key supplied with -p.
+# Test-only minisign shim. Secret and public keys share one generated identity:
+# signing refuses a mismatched secret/public key pair, and verification fails
+# closed unless the signature's key identity matches the public key given with -p.
 set -eu
 cmd=""; key=""; msg=""; sig=""; pub=""
 while [ $# -gt 0 ]; do
@@ -55,16 +54,25 @@ done
 key_tag() { grep -v -e '^untrusted comment:' -e '^$' "$1" | head -n1; }
 case "$cmd" in
   G)
-    [ -f "$pub" ] || printf 'untrusted comment: public key\nFAKEPUBKEY-test\n' > "$pub"
-    [ -f "$key" ] || printf 'untrusted comment: secret key\nFAKESECRETKEY-test\n' > "$key"
+    if [ ! -f "$key" ] || [ ! -f "$pub" ]; then
+      id="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+      [ -n "$id" ] || id="$$$(date +%s)"
+      printf 'untrusted comment: public key\nFAKEPUBKEY-%s\n' "$id" > "$pub"
+      printf 'untrusted comment: secret key\nFAKESECRETKEY-%s\n' "$id" > "$key"
+    fi
     ;;
   S)
     [ -f "$key" ] || exit 1
+    secret_line="$(key_tag "$key")"
+    case "$secret_line" in
+      FAKESECRETKEY-*) id="${secret_line#FAKESECRETKEY-}" ;;
+      *) exit 1 ;;
+    esac
+    if [ -n "$pub" ] && [ -f "$pub" ]; then
+      [ "$(key_tag "$pub")" = "FAKEPUBKEY-$id" ] || exit 1
+    fi
     h="$(sha256sum "$msg" | cut -d' ' -f1)"
-    # Prefer the public key tag when available so verification against it
-    # succeeds; fall back to the secret key tag.
-    if [ -n "$pub" ] && [ -f "$pub" ]; then k="$(key_tag "$pub")"; else k="$(key_tag "$key")"; fi
-    printf 'untrusted comment: fake signature\n%s:%s\n' "$h" "$k" > "$sig"
+    printf 'untrusted comment: fake signature\n%s:%s\n' "$h" "$id" > "$sig"
     ;;
   V)
     [ -f "$sig" ] && [ -f "$msg" ] && [ -f "$pub" ] || exit 1
@@ -74,7 +82,7 @@ case "$cmd" in
     sk="$(printf '%s' "$line" | cut -d: -f2)"
     pk="$(key_tag "$pub")"
     [ "$h" = "$sh" ] || exit 1
-    [ "$sk" = "$pk" ] || exit 1
+    [ "FAKEPUBKEY-$sk" = "$pk" ] || exit 1
     ;;
   *) exit 1;;
 esac
@@ -88,6 +96,24 @@ minisign -G -W -p "$WORK/test.pub" -s "$WORK/test.key" >/dev/null 2>&1 || {
     echo "FAIL: cannot generate throwaway minisign key"; exit 1;
 }
 sign() { minisign -S -s "$WORK/test.key" -p "$WORK/test.pub" -m "$1" -x "$1.sig" >/dev/null; }
+
+# The fallback shim must bind signatures to the supplied public key and reject
+# a mismatched secret/public key pair (like real minisign does).
+if [ -x "$WORK/fakebin/minisign" ]; then
+    minisign -G -W -p "$WORK/other.pub" -s "$WORK/other.key" >/dev/null 2>&1
+    printf 'probe\n' > "$WORK/probe.txt"
+    if minisign -S -s "$WORK/test.key" -p "$WORK/other.pub" -m "$WORK/probe.txt" -x "$WORK/probe.sig" >/dev/null 2>&1; then
+        bad "fallback minisign shim rejects mismatched signing/public keys"
+    else
+        ok "fallback minisign shim rejects mismatched signing/public keys"
+    fi
+    sign "$WORK/probe.txt"
+    if minisign -V -m "$WORK/probe.txt" -x "$WORK/probe.txt.sig" -p "$WORK/other.pub" >/dev/null 2>&1; then
+        bad "fallback minisign shim rejects verification with an unrelated public key"
+    else
+        ok "fallback minisign shim rejects verification with an unrelated public key"
+    fi
+fi
 
 cat > "$WORK/mkpkg.py" <<'PYEOF'
 import sys, os, io, tarfile, lzma, hashlib, json
@@ -506,14 +532,15 @@ esac
 PATH="$WORK/bin:$PATH" SPM_REPO_STATE_DIR="$WORK/state-inst-sb" \
     sh "$FETCH" -r "$URL" -k "$WORK/test.pub" --insecure --install sane-base >/dev/null 2>&1 \
     && ok "--install of sane-base uses the planner" || bad "--install of sane-base uses the planner"
-if [ "$(wc -l < "$WORK/spm.log")" -eq 1 ] && \
-   head -n1 "$WORK/spm.log" | grep -q '^upgrade --index ' && \
-   head -n1 "$WORK/spm.log" | grep -q 'sane-base-2-1-x86_64.spm.tar.xz' && \
-   head -n1 "$WORK/spm.log" | grep -q 'alpha-2.0-1-x86_64.spm.tar.xz' && \
+if [ "$(wc -l < "$WORK/spm.log")" -eq 2 ] && \
+   head -n1 "$WORK/spm.log" | grep -qx 'upgrade --resume' && \
+   sed -n '2p' "$WORK/spm.log" | grep -q '^upgrade --index ' && \
+   sed -n '2p' "$WORK/spm.log" | grep -q 'sane-base-2-1-x86_64.spm.tar.xz' && \
+   sed -n '2p' "$WORK/spm.log" | grep -q 'alpha-2.0-1-x86_64.spm.tar.xz' && \
    ! grep -q '^install ' "$WORK/spm.log"; then
-    ok "--install of sane-base passes the verified closure to spm upgrade in one call"
+    ok "--install resumes any saved plan before passing the verified closure to spm upgrade"
 else
-    bad "--install of sane-base passes the verified closure to spm upgrade in one call: $(cat "$WORK/spm.log")"
+    bad "--install resumes any saved plan before passing the verified closure to spm upgrade: $(cat "$WORK/spm.log")"
 fi
 
 # Extra requested packages outside the sane-base closure are separated from the
@@ -546,11 +573,21 @@ cat > "$WORK/aws-bin/aws" <<SHIM
 #!/bin/sh
 printf '%s\n' "\$*" >> "$WORK/aws.log"
 case "\$1 \$2" in
-    "s3api head-object") exit "\${FAKE_HEAD_EXISTS:-1}" ;;
+    "s3api head-object")
+        if [ "\${FAKE_HEAD_EXISTS:-1}" = "0" ]; then exit 0; fi
+        if [ -n "\${FAKE_HEAD_ERROR:-}" ]; then
+            printf '%s\n' "\$FAKE_HEAD_ERROR" >&2
+            exit 255
+        fi
+        printf 'An error occurred (404) when calling the HeadObject operation: Not Found\n' >&2
+        exit 254 ;;
     "s3api copy-object")
         if [ -n "\${FAKE_COPY_FAIL:-}" ]; then
             printf 'copy-object failed\\n' >&2
             exit 1
+        fi
+        if [ -f "$WORK/s3-local/index.json.tmp" ]; then
+            cp "$WORK/s3-local/index.json.tmp" "$WORK/s3-local/index.json"
         fi
         exit 0 ;;
     "s3 rm") exit 0 ;;
@@ -586,7 +623,7 @@ case "\$1 \$2" in
             exit 1
         fi
         case "\$dst" in
-            *index.json.tmp) cp "\$src" "$WORK/s3-local/index.json"; exit 0 ;;
+            *index.json.tmp) cp "\$src" "$WORK/s3-local/index.json.tmp"; exit 0 ;;
             *index.json.sig) cp "\$src" "$WORK/s3-local/index.json.sig"; exit 0 ;;
             *packages/*) exit 0 ;;
         esac
@@ -595,6 +632,20 @@ esac
 exit 0
 SHIM
 chmod 0755 "$WORK/aws-bin/aws"
+: > "$WORK/aws.log"
+# A non-404 head-object failure (permission/transient error) must stop
+# publication instead of treating the immutable object as absent.
+if FAKE_HEAD_ERROR="An error occurred (AccessDenied) when calling the HeadObject operation: Access Denied" \
+   PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-head-error" \
+   --s3 s3://testbucket1/testprefix1 > "$WORK/head-error.out" 2>&1; then
+    bad "a non-404 head-object failure stops publication"
+else
+    if grep -q "cannot check existing S3 object" "$WORK/head-error.out"; then
+        ok "a non-404 head-object failure stops publication"
+    else
+        bad "a non-404 head-object failure stops publication: $(cat "$WORK/head-error.out")"
+    fi
+fi
 : > "$WORK/aws.log"
 PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-s3" \
     --s3 s3://testbucket1/testprefix1 --s3 s3://testbucket2/testprefix2 \
@@ -631,25 +682,29 @@ else
     fi
 fi
 
-# A failed index-switch upload leaves no publisher state: the next run can
-# republish the same generation after fixing the transient error.
+# A failed index-switch upload leaves neither publisher state nor a local
+# index floor: the next run can republish the same generation explicitly.
 : > "$WORK/aws.log"
 if FAKE_COPY_FAIL=1 PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-fail" \
-   --s3 s3://testbucket1/testprefix1 > "$WORK/s3-fail.log" 2>&1; then
+   --s3 s3://testbucket1/testprefix1 --generation 2 > "$WORK/s3-fail.log" 2>&1; then
     bad "failed s3 index switch aborts publication"
 else
-    if [ ! -f "$WORK/pub-fail/.publish-state" ]; then
-        ok "publisher state is not recorded when publication fails"
+    if [ ! -f "$WORK/pub-fail/.publish-state" ] && \
+       [ ! -f "$WORK/pub-fail/index.json" ] && \
+       [ ! -f "$WORK/pub-fail/index.json.sig" ]; then
+        ok "failed s3 publication records no state and does not advance the local index"
     else
-        bad "publisher state is not recorded when publication fails" "state file exists after failure"
+        bad "failed s3 publication records no state and does not advance the local index" \
+            "state=$(ls -la "$WORK/pub-fail" 2>/dev/null)"
     fi
 fi
 : > "$WORK/aws.log"
 if PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-fail" \
-   --s3 s3://testbucket1/testprefix1 > "$WORK/s3-retry.log" 2>&1; then
-    ok "publication can be retried after a failed index switch"
+   --s3 s3://testbucket1/testprefix1 --generation 2 > "$WORK/s3-retry.log" 2>&1 && \
+   grep -q '^"generation":2,$' "$WORK/pub-fail/index.json"; then
+    ok "publication can be retried with the same generation after a failed index switch"
 else
-    bad "publication can be retried after a failed index switch: $(cat "$WORK/s3-retry.log")"
+    bad "publication can be retried with the same generation after a failed index switch: $(cat "$WORK/s3-retry.log")"
 fi
 
 # A previous-index read failure other than NoSuchKey must stop publication.
@@ -706,6 +761,106 @@ if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'file ownership conflict'; 
     ok "publish rejects closure members claiming the same path"
 else
     bad "publish rejects closure members claiming the same path" "rc=$rc out=$out"
+fi
+
+# File-versus-directory conflicts between closure members are rejected even
+# when directory entries are implicit in the non-directory paths.
+mkdir -p "$WORK/fdconf"
+EXTRA_PAYLOAD='{"usr/share/node":"node file\n"}' \
+    mkpkg "$WORK/fdconf/alpha-1.0-1-x86_64.spm.tar.xz" alpha 1.0 1 x86_64 false "beta>=1.0-1" package ""
+EXTRA_PAYLOAD='{"usr/share/node/item":"child file\n"}' \
+    mkpkg "$WORK/fdconf/beta-1.0-1-x86_64.spm.tar.xz" beta 1.0 1 x86_64 false "" package ""
+cat > "$WORK/fdconf/sane.manifest" <<'EOF'
+generation=1
+arch=x86_64
+member|alpha|1.0-1|shell-core|alpha fixture
+member|beta|1.0-1|shell-core|beta fixture
+EOF
+fd_sane_deps="$(printf '%s\n' 'alpha=1.0-1' 'beta=1.0-1')"
+mkpkg "$WORK/fdconf/sane-base-1-1-x86_64.spm.tar.xz" sane-base 1 1 x86_64 true \
+    "$fd_sane_deps" meta 1 "$(cat "$WORK/fdconf/sane.manifest")"
+out="$(publish_dir "$WORK/fdconf" "$WORK/pub-fdconf" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'file/directory conflict'; then
+    ok "publish rejects file-versus-directory conflicts between closure members"
+else
+    bad "publish rejects file-versus-directory conflicts between closure members" "rc=$rc out=$out"
+fi
+
+# A previous index truncated after its header must be rejected, not treated as
+# a repository with no components.
+mkdir -p "$WORK/pub-trunc"
+sed -n '1,/^"sane_generation":/p' "$WORK/index1.json" > "$WORK/pub-trunc/index.json"
+out="$(publish_dir "$GEN3" "$WORK/pub-trunc" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -qE 'malformed or incomplete|unknown or missing schema'; then
+    ok "truncated previous index is rejected before component gates"
+else
+    bad "truncated previous index is rejected before component gates" "rc=$rc out=$out"
+fi
+
+# Large decimal counter strings must not be rounded through awk numbers.
+mkdir -p "$WORK/pub-big"
+sed 's/^"generation":1,$/"generation":100000000000000001,/' \
+    "$WORK/index1.json" > "$WORK/pub-big/index.json"
+sign "$WORK/pub-big/index.json"
+out="$(publish_dir "$GEN1" "$WORK/pub-big" 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q '^"generation":100000000000000002,$' "$WORK/pub-big/index.json"; then
+    ok "previous generation is preserved as a decimal string without rounding"
+else
+    bad "previous generation is preserved as a decimal string without rounding" "rc=$rc out=$out gen=$(grep '^"generation"' "$WORK/pub-big/index.json" 2>/dev/null)"
+fi
+
+# Independent floors: local (epoch 2, generation 2) and remote (epoch 1,
+# generation 10) must publish (epoch 2, generation 11), not roll back either.
+mkdir -p "$WORK/pub-div"
+sed -e 's/^"epoch":1,$/"epoch":2,/' -e 's/^"generation":1,$/"generation":2,/' \
+    "$WORK/index1.json" > "$WORK/pub-div/index.json"
+sign "$WORK/pub-div/index.json"
+sed 's/^"generation":1,$/"generation":10,/' \
+    "$WORK/index1.json" > "$WORK/s3-local/index.json"
+sign "$WORK/s3-local/index.json"
+out="$(PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-div" \
+    --s3 s3://divbucket/prefix 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q '^"epoch":2,$' "$WORK/pub-div/index.json" && \
+   grep -q '^"generation":11,$' "$WORK/pub-div/index.json"; then
+    ok "publisher keeps independent epoch and generation maxima across local and S3 targets"
+else
+    bad "publisher keeps independent epoch and generation maxima across local and S3 targets" "rc=$rc out=$out"
+fi
+
+# Publisher waits for the exclusive publication lock held by another process.
+mkdir -p "$WORK/pub-locktest"
+(
+    exec 9>>"$WORK/pub-locktest/.publish.lock"
+    flock -x 9 || exit 1
+    : > "$WORK/lock-held"
+    while [ ! -f "$WORK/lock-release" ]; do sleep 0.05; done
+) &
+lock_holder=$!
+lock_tries=0
+while [ ! -f "$WORK/lock-held" ] && [ "$lock_tries" -lt 100 ]; do
+    lock_tries=$((lock_tries + 1))
+    sleep 0.02
+done
+publish_dir "$GEN1" "$WORK/pub-locktest" > "$WORK/lock-publish.out" 2>&1 &
+lock_publisher=$!
+sleep 0.5
+if kill -0 "$lock_publisher" 2>/dev/null && [ ! -d "$WORK/pub-locktest/packages" ]; then
+    ok "publisher waits for the exclusive publication lock"
+else
+    bad "publisher waits for the exclusive publication lock" \
+        "publisher completed or created output while lock was held"
+fi
+: > "$WORK/lock-release"
+wait "$lock_holder" 2>/dev/null || true
+if wait "$lock_publisher" && [ -f "$WORK/pub-locktest/index.json" ]; then
+    ok "publisher proceeds after the publication lock is released"
+else
+    bad "publisher proceeds after the publication lock is released" \
+        "$(cat "$WORK/lock-publish.out" 2>/dev/null)"
 fi
 
 printf '\nRepo tests: %d passed, %d failed\n' "$PASS" "$FAIL"

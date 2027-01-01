@@ -363,6 +363,11 @@ if [ "$DO_INSTALL" -eq 1 ]; then
                 printf '%s\n' "$name" >> "$TMP/extra.order"
             fi
         done < "$ORDER"
+        # Finish a saved plan first: 'spm upgrade' resumes an unfinished plan
+        # and returns before looking at the supplied index/archives. An explicit
+        # resume here guarantees the newly downloaded generation is applied
+        # after the saved target completes, never mistaken for it.
+        spm upgrade --resume
         printf 'Installing sane-base generation via persisted planner (%s package(s))\n' "$#"
         if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
             spm upgrade --index "$TMP/index.json" --allow-downgrade "$@"

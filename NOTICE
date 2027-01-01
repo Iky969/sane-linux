@@ -29,12 +29,14 @@ The published prebuilt binaries were linked against glibc 2.43 from
 Ubuntu 2.43-2ubuntu2.9. Source-built variants may link the build
 host's glibc: BusyBox 1.36.1, limine, spm-fsync and spm-resolve (built
 statically by packages/spm/build.sh) and any host rebuild of ninit then embed that
-build host's glibc. For ninit, the exact prebuilt or
+build host's glibc (BusyBox 1.36.1 is the default BusyBox package build;
+the Ubuntu 1.37.0 payload is an explicit opt-in). For ninit and busybox, the package recipes generate
+packages/<pkg>/.META/glibc-provenance at build time from the actual payload;
+these sidecars are never committed to git. They record the exact prebuilt or
 host-rebuild variant, payload SHA-256, glibc version, distro, source
-package/version and source URL are recorded in
-packages/ninit/.META/glibc-provenance (and installed as
-/usr/share/doc/sane-linux/ninit-glibc-provenance.txt). The written
-offer covers the exact matching build-host glibc source on request.
+package/version and source URL. The ninit recipe also installs its sidecar as
+/usr/share/doc/sane-linux/ninit-glibc-provenance.txt. The written offer
+covers the exact matching build-host glibc source on request.
 Full version identification, upstream source URLs, SHA-256 digests
 and the object-file/relink kit details are in
 THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md.
