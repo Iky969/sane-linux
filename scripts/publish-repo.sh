@@ -55,12 +55,18 @@ esac
 for n in "$GENERATION" "$EPOCH"; do
     [ -n "$n" ] || continue
     case "$n" in
-        0|0*|*[!0-9]*) printf 'ERROR: generation/epoch must be a positive integer without leading zeros\n' >&2; exit 1 ;;
+        *[!0-9]*) printf 'ERROR: generation/epoch must be a positive integer\n' >&2; exit 1 ;;
     esac
-    if [ "${#n}" -gt 18 ]; then
+    n_norm="$(printf '%s' "$n" | sed 's/^0*//')"
+    if [ -z "$n_norm" ]; then
+        printf 'ERROR: generation/epoch must be a positive integer\n' >&2; exit 1
+    fi
+    if [ "${#n_norm}" -gt 18 ]; then
         printf 'ERROR: generation/epoch must be at most 18 digits\n' >&2; exit 1
     fi
 done
+[ -z "$GENERATION" ] || GENERATION="$(printf '%s' "$GENERATION" | sed 's/^0*//')"
+[ -z "$EPOCH" ] || EPOCH="$(printf '%s' "$EPOCH" | sed 's/^0*//')"
 case "$EXPIRES_DAYS" in
     ""|0|*[!0-9]*) printf 'ERROR: --expires-days must be a positive integer\n' >&2; exit 1 ;;
 esac
@@ -77,6 +83,7 @@ STAGE="$(mktemp -d)"
 REMOTE_LOCK_BUCKETS=()
 REMOTE_LOCK_KEYS=()
 REMOTE_LOCK_ETAGS=()
+LOCAL_OBJ_TMP=""
 release_remote_locks() {
     local i
     for i in "${!REMOTE_LOCK_BUCKETS[@]}"; do
@@ -97,6 +104,7 @@ release_remote_locks() {
     done
 }
 cleanup_stage() {
+    [ -z "$LOCAL_OBJ_TMP" ] || rm -f "$LOCAL_OBJ_TMP" 2>/dev/null || true
     release_remote_locks
     rm -rf "$STAGE"
 }
@@ -225,11 +233,54 @@ if [ "${#REMOTE_LOCK_SPECS[@]}" -gt 0 ]; then
 fi
 
 # Verify that .META/files is an exact 1:1 record of the actual ./x payload
-# before using it for closure ownership/collision checks.
+# and that the archive obeys the payload contract before using its paths for
+# closure ownership/collision checks.
 verify_archive_files_parity() {
-    local archive="$1" files="$2"
-    local pdir declared actual missing unrecorded
+    local archive="$1" files="$2" ptype="$3"
+    local pdir declared actual missing unrecorded fline clean
     pdir="$(mktemp -d "$STAGE/parity.XXXXXX")" || die "cannot create payload parity directory"
+    while IFS= read -r fline || [ -n "$fline" ]; do
+        [ -n "$fline" ] || { rm -rf "$pdir"; die "archive .META/files contains an empty entry: $archive"; }
+        case "$fline" in
+            /*|*//*)
+                rm -rf "$pdir"; die "invalid path in .META/files for $archive: $fline" ;;
+        esac
+        if printf '%s\n' "$fline" | grep -qE '(^|/)\.\.(/|$)'; then
+            rm -rf "$pdir"; die "path traversal in .META/files for $archive: $fline"
+        fi
+        if printf '%s\n' "$fline" | grep -qE '(^|/)\.(/|$)'; then
+            rm -rf "$pdir"; die "invalid dot component in .META/files for $archive: $fline"
+        fi
+        if ! printf '%s\n' "$fline" | grep -qE '^[a-zA-Z0-9._/+-]+$'; then
+            rm -rf "$pdir"; die "invalid characters in .META/files for $archive: $fline"
+        fi
+        clean="${fline%/}"
+        case "$clean" in
+            var/lib/spm|var/lib/spm/*)
+                rm -rf "$pdir"; die "reserved package-manager path forbidden in payload: $fline" ;;
+        esac
+    done < "$files"
+
+    case "$ptype" in
+        meta)
+            if [ -s "$files" ]; then
+                rm -rf "$pdir"; die "meta package $archive must have an empty .META/files"
+            fi
+            if ! tar -xOf "$archive" ./.META/sha256 > "$pdir/.sha256" 2>/dev/null; then
+                rm -rf "$pdir"; die "meta package $archive is missing .META/sha256"
+            fi
+            if [ -s "$pdir/.sha256" ]; then
+                rm -rf "$pdir"; die "meta package $archive must have an empty .META/sha256"
+            fi
+            ;;
+        package)
+            if [ ! -s "$files" ]; then
+                rm -rf "$pdir"; die "regular package $archive must have a non-empty .META/files and ./x payload"
+            fi
+            ;;
+        *) rm -rf "$pdir"; die "invalid package type '$ptype' in $archive" ;;
+    esac
+
     if ! tar -C "$pdir" --no-same-owner -xf "$archive"; then
         rm -rf "$pdir"
         die "cannot extract archive for payload parity check: $archive"
@@ -237,6 +288,10 @@ verify_archive_files_parity() {
     if [ -L "$pdir/x" ] || [ ! -d "$pdir/x" ]; then
         rm -rf "$pdir"
         die "archive missing payload root ./x/: $archive"
+    fi
+    if [ "$ptype" = "meta" ] && [ -n "$(find "$pdir/x" -mindepth 1 -print -quit)" ]; then
+        rm -rf "$pdir"
+        die "meta package $archive must have an empty ./x payload"
     fi
     declared="$pdir/.declared"
     actual="$pdir/.actual"
@@ -261,8 +316,10 @@ verify_archive_files_parity() {
 # summary is used. This rejects truncated documents whose header alone would
 # otherwise skip the component/generation gates.
 validate_index_file() {
-    local file="$1" roots
+    local file="$1" sig="$2" roots
     [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    [ -f "$sig" ] && [ ! -L "$sig" ] || return 1
+    minisign -V -m "$file" -x "$sig" -p "$PUBKEY" >/dev/null 2>&1 || return 1
     roots="$(sed -n 's/^{"name":"\([A-Za-z0-9._+-]*\)".*/\1/p' "$file" | tr '\n' ' ')"
     [ -n "$roots" ] || return 1
     awk -v roots="$roots" -v expected_channel="$CHANNEL" \
@@ -275,8 +332,8 @@ validate_index_file() {
 # Header counters stay decimal strings (no awk numeric conversion), so values
 # near the 18-digit validator limit are not rounded.
 parse_index_summary() {
-    local file="$1" schema generation epoch sane_generation
-    validate_index_file "$file" || return 1
+    local file="$1" sig="$2" schema generation epoch sane_generation
+    validate_index_file "$file" "$sig" || return 1
     schema="$(sed -n 's/^"schema":\([12]\),$/\1/p' "$file" | head -n1)"
     generation="$(sed -n 's/^"generation":\([1-9][0-9]*\),$/\1/p' "$file" | head -n1)"
     [ -n "$schema" ] && [ -n "$generation" ] || return 1
@@ -316,17 +373,28 @@ add_prev_candidate() {
 # publisher state. Every present source must validate completely; only a
 # confirmed missing object is absent.
 if [ -e "$OUT_DIR/index.json" ]; then
-    parse_index_summary "$OUT_DIR/index.json" > "$STAGE/prev-local.txt" || \
-        die "previous index $OUT_DIR/index.json is malformed or incomplete; refusing to derive a replay floor"
+    parse_index_summary "$OUT_DIR/index.json" "$OUT_DIR/index.json.sig" > "$STAGE/prev-local.txt" || \
+        die "previous index $OUT_DIR/index.json is malformed or incomplete or has an invalid signature; refusing to derive a replay floor"
     add_prev_candidate "local:$OUT_DIR/index.json" "$STAGE/prev-local.txt"
 fi
 for i in "${!S3_BUCKETS[@]}"; do
     b="${S3_BUCKETS[$i]}"; pref="${S3_PREFIXES[$i]}"
     prev_file="$STAGE/prev-s3-$i.json"
+    prev_sig="$STAGE/prev-s3-$i.json.sig"
     prev_err="$STAGE/prev-s3-$i.err"
+    prev_sig_err="$STAGE/prev-s3-$i-sig.err"
     if aws s3 cp "s3://$b/${pref}index.json" "$prev_file" --only-show-errors 2>"$prev_err"; then
-        parse_index_summary "$prev_file" > "$STAGE/prev-s3-$i.summary" || \
-            die "previous index s3://$b/${pref}index.json is malformed or incomplete; refusing to derive a replay floor"
+        if aws s3 cp "s3://$b/${pref}index.json.sig" "$prev_sig" --only-show-errors 2>"$prev_sig_err"; then
+            :
+        else
+            sig_rc=$?
+            printf 'ERROR: cannot read previous index signature from s3://%s/%sindex.json.sig (exit %d)\n' \
+                "$b" "$pref" "$sig_rc" >&2
+            cat "$prev_sig_err" >&2 || true
+            exit 1
+        fi
+        parse_index_summary "$prev_file" "$prev_sig" > "$STAGE/prev-s3-$i.summary" || \
+            die "previous index s3://$b/${pref}index.json is malformed or incomplete or has an invalid signature; refusing to derive a replay floor"
         add_prev_candidate "s3://$b/${pref}index.json" "$STAGE/prev-s3-$i.summary"
     else
         prev_rc=$?
@@ -512,7 +580,7 @@ for archive in "${archives[@]}"; do
     entry_line[$archive_sha256]="{\"name\":\"$name\",\"version\":\"$version\",\"release\":\"$release\",\"epoch\":\"$epoch\",\"arch\":\"$arch\",\"base\":\"$base\",\"type\":\"$type\",\"depends\":\"$depends\",\"sha256\":\"$archive_sha256\",\"file\":\"packages/$archive_name\"}"
     tar -xOf "$staged" ./.META/files > "$STAGE/files-$archive_sha256" || \
         die "cannot read .META/files from $archive"
-    verify_archive_files_parity "$staged" "$STAGE/files-$archive_sha256"
+    verify_archive_files_parity "$staged" "$STAGE/files-$archive_sha256" "$type"
     cp "$staged" "$STAGE/packages/$archive_name"
     rm -f "$staged"
 done
@@ -813,7 +881,18 @@ for pkg in "$STAGE"/packages/*; do
     if [ -e "$local_obj" ]; then
         continue
     fi
-    cp -f "$pkg" "$local_obj" || die "cannot copy package object $key to $OUT_DIR/packages"
+    LOCAL_OBJ_TMP="$(mktemp "${OUT_DIR}/packages/.spm-object.XXXXXX")" || \
+        die "cannot create temporary package object in $OUT_DIR/packages"
+    if ! cp "$pkg" "$LOCAL_OBJ_TMP"; then
+        rm -f "$LOCAL_OBJ_TMP"; LOCAL_OBJ_TMP=""
+        die "cannot copy package object $key to $OUT_DIR/packages"
+    fi
+    chmod 0644 "$LOCAL_OBJ_TMP" 2>/dev/null || true
+    if ! mv -fT "$LOCAL_OBJ_TMP" "$local_obj"; then
+        rm -f "$LOCAL_OBJ_TMP"; LOCAL_OBJ_TMP=""
+        die "cannot install package object $key in $OUT_DIR/packages"
+    fi
+    LOCAL_OBJ_TMP=""
 done
 
 s3_object_exists() {

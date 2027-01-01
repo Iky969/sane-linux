@@ -1,6 +1,6 @@
 name=spm
 version=1.3.0
-release=2
+release=3
 arch=x86_64
 description=S.A.N.E package manager (offline-first, atomic installs)
 dependencies=busybox

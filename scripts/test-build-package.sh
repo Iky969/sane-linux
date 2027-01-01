@@ -706,40 +706,68 @@ test_busybox_static_elf() {
     local scratch_pkg="$tdir/repo/packages/busybox"
     local sidecar="$scratch_pkg/.META/glibc-provenance"
 
-    # Case A: Dynamic binary rejection (host gcc creates dynamic binary with PT_INTERP)
+    local rc err fixture_sha
+    write_fixture_sidecar() {
+        local target="$1" sha glibc src
+        sha="$(sha256sum "$target" | cut -d' ' -f1)"
+        glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+        [ -n "$glibc" ] || glibc="2.0-fixture"
+        src="https://sources.debian.org/src/glibc/${glibc}/"
+        cat > "${target}.glibc-provenance" <<EOF
+variant=host-rebuild
+binary_path=packages/busybox/x/bin/busybox
+sha256=$sha
+glibc_version=$glibc
+glibc_distro=test-host
+glibc_source_package=glibc
+glibc_source_version=$glibc
+glibc_source=$src
+compiler=test fixture compiler
+EOF
+        chmod 0644 "${target}.glibc-provenance"
+    }
+
+    # Case A: Dynamic binary rejection (host gcc creates dynamic binary with PT_INTERP).
+    # Give it valid matching provenance so the rejection comes from the ELF check,
+    # not from the explicit-binary provenance gate.
     cat > "$tdir/dyn.c" <<'EOF'
 int main(void) { return 0; }
 EOF
     gcc "$tdir/dyn.c" -o "$tdir/dynamic_bin"
-
-    if BUSYBOX_BIN="$tdir/dynamic_bin" "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder accepted dynamically linked binary"
+    write_fixture_sidecar "$tdir/dynamic_bin"
+    rc=0
+    err="$(BUSYBOX_BIN="$tdir/dynamic_bin" "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -q 'not a statically linked ELF binary'; then
+        test_fail "BusyBox ELF verification" "dynamic binary was not rejected by the static ELF check (rc=$rc): $err"
         return
     fi
 
-    # Case B: Non-ELF executable rejection (shell script)
+    # Case B: Non-ELF executable rejection (shell script), also with matching
+    # provenance so the ELF check is what rejects it.
     cat > "$tdir/fake_bb.sh" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
     chmod 755 "$tdir/fake_bb.sh"
-
-    if BUSYBOX_BIN="$tdir/fake_bb.sh" "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder accepted non-ELF script"
+    write_fixture_sidecar "$tdir/fake_bb.sh"
+    rc=0
+    err="$(BUSYBOX_BIN="$tdir/fake_bb.sh" "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -q 'not a statically linked ELF binary'; then
+        test_fail "BusyBox ELF verification" "non-ELF script was not rejected by the static ELF check (rc=$rc): $err"
         return
     fi
 
     # BB_VERSION is used in build/cache paths; reject traversal before it can
-    # reach a cleanup path.
+    # reach a cleanup path, and require the specific diagnostic.
     mkdir -p "$tdir/repo/sentinel"
     printf 'sentinel\n' > "$tdir/repo/sentinel/keep"
-    if BB_VERSION=../../../sentinel BUSYBOX_BIN="$tdir/dynamic_bin" \
-       "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder accepted a traversal BB_VERSION"
-        return
-    fi
-    if [ ! -f "$tdir/repo/sentinel/keep" ]; then
-        test_fail "BusyBox ELF verification" "traversal BB_VERSION path was touched"
+    rc=0
+    err="$(BB_VERSION=../../../sentinel BUSYBOX_BIN="$tdir/dynamic_bin" \
+       "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || \
+       ! printf '%s\n' "$err" | grep -q "BB_VERSION must be a plain version string" || \
+       [ ! -f "$tdir/repo/sentinel/keep" ]; then
+        test_fail "BusyBox ELF verification" "traversal BB_VERSION was not rejected before cleanup (rc=$rc): $err"
         return
     fi
 
@@ -764,11 +792,10 @@ EOF
         printf '[SKIP] BusyBox static fixtures (gcc -static unsupported)\n'
         return
     fi
-    local fixture_sha
     fixture_sha="$(sha256sum "$tdir/busybox-static" | cut -d' ' -f1)"
 
-    # Case C: Static BusyBox without the flock applet must be rejected even
-    # through an explicit BUSYBOX_BIN (spm relies on flock for locking).
+    # Case C: Static BusyBox without the flock applet must be rejected by the
+    # flock check even with matching provenance (spm relies on flock for locking).
     cat > "$tdir/bb_noflock.c" <<'EOF'
 #include <stdio.h>
 #include <string.h>
@@ -783,15 +810,20 @@ int main(int argc, char **argv) {
 }
 EOF
     gcc -static "$tdir/bb_noflock.c" -o "$tdir/busybox-noflock"
-    if BUSYBOX_BIN="$tdir/busybox-noflock" "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder accepted a binary without the flock applet"
+    write_fixture_sidecar "$tdir/busybox-noflock"
+    rc=0
+    err="$(BUSYBOX_BIN="$tdir/busybox-noflock" "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -q 'lacks the flock applet'; then
+        test_fail "BusyBox ELF verification" "binary without flock was not rejected by the flock check (rc=$rc): $err"
         return
     fi
 
     # Case C2: an external BUSYBOX_BIN without digest-matching build-time
     # provenance must be rejected instead of receiving fabricated host metadata.
-    if BUSYBOX_BIN="$tdir/busybox-static" "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder fabricated host provenance for an unattributed external binary"
+    rc=0
+    err="$(BUSYBOX_BIN="$tdir/busybox-static" "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -q 'cannot attribute build provenance'; then
+        test_fail "BusyBox ELF verification" "unattributed external binary was not rejected by the provenance gate (rc=$rc): $err"
         return
     fi
     local fixture_glibc fixture_source

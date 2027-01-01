@@ -4227,13 +4227,10 @@ EOF
             die "Plan incomplete: '$tc_name' is $have_full/$have_arch, expected $tc_full/$tc_arch"
     done < "$PLAN_DIR/target-closure.tsv"
 
-    # Ensure reboot-required entries exist for every changed boot/runtime
-    # member, including a resume after a crash before the first record.
-    while IFS="$tmp_tab" read -r action name epoch up rel arch full sha old_full src_rel manifest_rel deps_rel; do
-        [ -n "$action" ] || continue
-        plan_reboot_entry_for_action "$action" "$name" "$full" "$old_full"
-    done < "$PLAN_ACTIONS"
-
+    # Do not replay reboot notices during finalization: each package records
+    # its notice at commit (and committed staging retains .reboot-intent for
+    # recovery when recording failed). Replaying here would recreate a notice
+    # that a successful reboot already cleared before this resume.
     plan_set_or_die phase "done"
     rm -rf "$PLAN_DIR" 2>/dev/null || die "Cannot remove finalized upgrade plan directory"
     fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || warn "finalized plan cleanup durability barrier failed"

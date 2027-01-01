@@ -705,7 +705,7 @@ else
 fi
 : > "$WORK/aws.log"
 PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-s3" \
-    --s3 s3://testbucket1/testprefix1 --s3 s3://testbucket2/testprefix2 \
+    --s3 s3://testbucket2/testprefix2 --s3 s3://testbucket1/testprefix1 \
     > "$WORK/s3.out" 2>&1 && ok "publish accepts repeatable s3://bucket/prefix targets" \
     || bad "publish accepts repeatable s3://bucket/prefix targets: $(cat "$WORK/s3.out")"
 if grep -q -- "--bucket testbucket1 --key testprefix1/packages/" "$WORK/aws.log" && \
@@ -726,16 +726,19 @@ if awk '
 else
     bad "s3 publication uploads package objects before switching the signed index"
 fi
-# S3 conditional-create lock was acquired for both targets in sorted order and
-# released after successful publication.
+# S3 conditional-create locks were requested in reverse caller order; they
+# must still be acquired in sorted target order and released after success.
+lock_order="$(grep 's3api put-object' "$WORK/aws.log" | \
+    sed -n 's/.*--bucket \([^ ]*\) --key \([^ ]*\).*/\1\/\2/p')"
+expected_lock_order="$(printf '%s\n' 'testbucket1/testprefix1/.sane-publish.lock' 'testbucket2/testprefix2/.sane-publish.lock')"
 if [ -z "$(find "$WORK/s3-locks" -type f 2>/dev/null)" ] && \
-   grep -q -- "s3api put-object --bucket testbucket1 --key testprefix1/.sane-publish.lock .*--if-none-match \*" "$WORK/aws.log" && \
-   grep -q -- "s3api put-object --bucket testbucket2 --key testprefix2/.sane-publish.lock .*--if-none-match \*" "$WORK/aws.log" && \
+   [ "$lock_order" = "$expected_lock_order" ] && \
    grep -q -- "s3api delete-object --bucket testbucket1 --key testprefix1/.sane-publish.lock" "$WORK/aws.log" && \
    grep -q -- "s3api delete-object --bucket testbucket2 --key testprefix2/.sane-publish.lock" "$WORK/aws.log"; then
-    ok "publisher acquires and releases conditional S3 publication locks"
+    ok "publisher acquires conditional S3 publication locks in sorted order and releases them"
 else
-    bad "publisher acquires and releases conditional S3 publication locks" "$(cat "$WORK/aws.log")"
+    bad "publisher acquires conditional S3 publication locks in sorted order and releases them" \
+        "order=$(printf '%s' "$lock_order" | tr '\n' ' ') log=$(cat "$WORK/aws.log")"
 fi
 
 # A lock held by another publisher blocks publication after the timeout.
@@ -1073,6 +1076,113 @@ for counter_field in epoch generation sane_generation; do
         fi
     done
 done
+
+# Existing previous indexes must carry a valid signature before their replay
+# floor is trusted (local and S3).
+mkdir -p "$WORK/pub-badsig"
+cp "$WORK/index1.json" "$WORK/pub-badsig/index.json"
+cp "$WORK/index1.json.sig" "$WORK/pub-badsig/index.json.sig"
+sed 's/^"generated":".*",$/"generated":"2099-12-31T23:59:59Z",/' \
+    "$WORK/index1.json" > "$WORK/pub-badsig/index.json"
+out="$(publish_dir "$GEN1" "$WORK/pub-badsig" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "invalid signature"; then
+    ok "publisher rejects a locally signed previous index with an invalid signature"
+else
+    bad "publisher rejects a locally signed previous index with an invalid signature" "rc=$rc out=$out"
+fi
+
+mkdir -p "$WORK/pub-nosig"
+cp "$WORK/index1.json" "$WORK/pub-nosig/index.json"
+out="$(publish_dir "$GEN1" "$WORK/pub-nosig" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "invalid signature"; then
+    ok "publisher rejects a local previous index with no signature"
+else
+    bad "publisher rejects a local previous index with no signature" "rc=$rc out=$out"
+fi
+
+printf 'other message\n' > "$WORK/other-prev-msg"
+sign "$WORK/other-prev-msg"
+cp "$WORK/s3-local/index.json.sig" "$WORK/s3-local/index.json.sig.bak"
+cp "$WORK/other-prev-msg.sig" "$WORK/s3-local/index.json.sig"
+out="$(PATH="$WORK/aws-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-s3-badsig" \
+    --s3 s3://testbucket1/testprefix1 2>&1)"
+rc=$?
+cp "$WORK/s3-local/index.json.sig.bak" "$WORK/s3-local/index.json.sig"
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "invalid signature"; then
+    ok "publisher rejects an S3 previous index with an invalid signature"
+else
+    bad "publisher rejects an S3 previous index with an invalid signature" "rc=$rc out=$out"
+fi
+
+# Meta-package payload contract: a type=meta archive whose .META/files matches a
+# non-empty ./x payload must be rejected before signing.
+mkdir -p "$WORK/metapayload"
+cp "$GEN1"/*.spm.tar.xz "$GEN1/sane.manifest" "$WORK/metapayload/"
+meta_deps="$(printf '%s\n' 'allpkg=1.0-1' 'alpha=1.0-1' 'beta=1.0-1')"
+EXTRA_PAYLOAD='{"usr/bin/badmeta":"x\n"}' \
+    mkpkg "$WORK/metapayload/sane-base-1-1-x86_64.spm.tar.xz" sane-base 1 1 x86_64 true \
+    "$meta_deps" meta 1 "$(cat "$WORK/metapayload/sane.manifest")"
+out="$(publish_dir "$WORK/metapayload" "$WORK/pub-metapayload" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "meta package .*must have an empty"; then
+    ok "publisher rejects a type=meta archive with a matching non-empty payload"
+else
+    bad "publisher rejects a type=meta archive with a matching non-empty payload" "rc=$rc out=$out"
+fi
+
+# Reserved package-manager paths are rejected even when .META/files matches the
+# actual payload.
+mkdir -p "$WORK/reservedpath"
+cp "$GEN1"/*.spm.tar.xz "$GEN1/sane.manifest" "$WORK/reservedpath/"
+EXTRA_PAYLOAD='{"var/lib/spm/foo":"x\n"}' \
+    mkpkg "$WORK/reservedpath/beta-1.0-1-x86_64.spm.tar.xz" beta 1.0 1 x86_64 false "" package ""
+out="$(publish_dir "$WORK/reservedpath" "$WORK/pub-reservedpath" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "reserved package-manager path forbidden in payload"; then
+    ok "publisher rejects a payload path under var/lib/spm"
+else
+    bad "publisher rejects a payload path under var/lib/spm" "rc=$rc out=$out"
+fi
+
+# A failing copy into the local objects directory must not leave a partial
+# immutable object or temporary file at the final path.
+mkdir -p "$WORK/failcp-bin"
+cat > "$WORK/failcp-bin/cp" <<EOF
+#!/bin/sh
+for last do :; done
+case "\$last" in
+    "$WORK/pub-atomic-fail/packages/.spm-object."*)
+        printf 'partial-write' > "\$last"
+        printf 'injected local copy failure\n' >&2
+        exit 1 ;;
+esac
+exec /bin/cp "\$@"
+EOF
+chmod 0755 "$WORK/failcp-bin/cp"
+out="$(PATH="$WORK/failcp-bin:$PATH" publish_dir "$GEN1" "$WORK/pub-atomic-fail" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "cannot copy package object" && \
+   [ -z "$(find "$WORK/pub-atomic-fail/packages" -type f 2>/dev/null)" ] && \
+   [ ! -e "$WORK/pub-atomic-fail/index.json" ] && \
+   [ ! -e "$WORK/pub-atomic-fail/.publish-state" ]; then
+    ok "failed local object copy leaves no partial object or temp file"
+else
+    bad "failed local object copy leaves no partial object or temp file" \
+        "rc=$rc out=$out files=$(find "$WORK/pub-atomic-fail" -maxdepth 3 -print 2>/dev/null | tr '\n' ' ')"
+fi
+
+# Zero-padded counters remain accepted and normalized to canonical decimals.
+out="$(publish_dir "$GEN1" "$WORK/pub-leadingzero" --epoch 0001 --generation 0001 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && \
+   grep -q '^"epoch":1,$' "$WORK/pub-leadingzero/index.json" && \
+   grep -q '^"generation":1,$' "$WORK/pub-leadingzero/index.json"; then
+    ok "publisher accepts and normalizes zero-padded epoch/generation"
+else
+    bad "publisher accepts and normalizes zero-padded epoch/generation" "rc=$rc out=$out"
+fi
 
 printf '\nRepo tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

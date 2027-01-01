@@ -738,6 +738,38 @@ else
     bad "resume after sane-base record finalizes idempotently" "rc=$rc out=$(cat "$TEST_TMP/resumeF.out" 2>/dev/null) err=$(cat "$TEST_TMP/resumeF.err")"
 fi
 
+# A successful reboot clears reboot notices for an unfinished plan; resuming
+# and finalizing that plan must not recreate a second reboot notice.
+rootRF="$TEST_TMP/rootRF"
+mkdir -p "$rootRF/proc/sys/kernel/random" "$rootRF/run"
+printf 'old-boot-id\n' > "$rootRF/proc/sys/kernel/random/boot_id"
+set --
+for f in "$GEN1"/*.spm.tar.xz; do set -- "$@" "$f"; done
+run_spm --root "$rootRF" upgrade "$@" >/dev/null 2>&1 || bad "install rootRF gen1" "failed"
+set --
+for f in "$GEN2"/*.spm.tar.xz; do set -- "$@" "$f"; done
+touch "$rootRF/.spm-test-root"
+rc=0
+SPM_TEST_CRASH_AT=upgrade-after-sane-base SPM_TEST_CRASH_MODE=exit \
+    run_spm --root "$rootRF" upgrade "$@" >/dev/null 2>&1 || rc=$?
+printf 'new-boot-id\n' > "$rootRF/proc/sys/kernel/random/boot_id"
+printf 'ok\n' > "$rootRF/run/sane-boot-success"
+run_spm --root "$rootRF" status > "$TEST_TMP/rootRF-status.out" 2>&1 || true
+cleared_before_resume=1
+[ ! -f "$rootRF/var/lib/spm/reboot-required" ] || cleared_before_resume=0
+rc2=0
+run_spm --root "$rootRF" upgrade --resume > "$TEST_TMP/rootRF-resume.out" 2> "$TEST_TMP/rootRF-resume.err" || rc2=$?
+after_status="$(run_spm --root "$rootRF" status 2>&1 || true)"
+if [ "$rc" -eq 137 ] && [ "$cleared_before_resume" -eq 1 ] && [ "$rc2" -eq 0 ] && \
+   [ ! -f "$rootRF/var/lib/spm/reboot-required" ] && \
+   [ ! -d "$rootRF/var/lib/spm/plan" ] && \
+   printf '%s\n' "$after_status" | grep -q 'Reboot required: no'; then
+    ok "finalizing an interrupted plan does not recreate reboot-required cleared by boot success"
+else
+    bad "finalizing an interrupted plan does not recreate reboot-required cleared by boot success" \
+        "crash_rc=$rc cleared=$cleared_before_resume resume_rc=$rc2 status=$after_status out=$(cat "$TEST_TMP/rootRF-resume.out" 2>/dev/null)"
+fi
+
 # File-ownership collision against an unrelated installed package fails during
 # planning, before any mutation.
 rootG="$TEST_TMP/rootG"
