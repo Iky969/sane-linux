@@ -706,6 +706,43 @@ test_busybox_static_elf() {
     local scratch_pkg="$tdir/repo/packages/busybox"
     local sidecar="$scratch_pkg/.META/glibc-provenance"
 
+    # Case A: Dynamic binary rejection (host gcc creates dynamic binary with PT_INTERP)
+    cat > "$tdir/dyn.c" <<'EOF'
+int main(void) { return 0; }
+EOF
+    gcc "$tdir/dyn.c" -o "$tdir/dynamic_bin"
+
+    if BUSYBOX_BIN="$tdir/dynamic_bin" "$bb_script" "$odir" >/dev/null 2>&1; then
+        test_fail "BusyBox ELF verification" "BusyBox builder accepted dynamically linked binary"
+        return
+    fi
+
+    # Case B: Non-ELF executable rejection (shell script)
+    cat > "$tdir/fake_bb.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod 755 "$tdir/fake_bb.sh"
+
+    if BUSYBOX_BIN="$tdir/fake_bb.sh" "$bb_script" "$odir" >/dev/null 2>&1; then
+        test_fail "BusyBox ELF verification" "BusyBox builder accepted non-ELF script"
+        return
+    fi
+
+    # BB_VERSION is used in build/cache paths; reject traversal before it can
+    # reach a cleanup path.
+    mkdir -p "$tdir/repo/sentinel"
+    printf 'sentinel\n' > "$tdir/repo/sentinel/keep"
+    if BB_VERSION=../../../sentinel BUSYBOX_BIN="$tdir/dynamic_bin" \
+       "$bb_script" "$odir" >/dev/null 2>&1; then
+        test_fail "BusyBox ELF verification" "BusyBox builder accepted a traversal BB_VERSION"
+        return
+    fi
+    if [ ! -f "$tdir/repo/sentinel/keep" ]; then
+        test_fail "BusyBox ELF verification" "traversal BB_VERSION path was touched"
+        return
+    fi
+
     # Static fixture that implements the two BusyBox interfaces the recipe
     # validates: `--list` advertises flock and the embedded version string is
     # discoverable for package metadata.
@@ -729,29 +766,6 @@ EOF
     fi
     local fixture_sha
     fixture_sha="$(sha256sum "$tdir/busybox-static" | cut -d' ' -f1)"
-
-    # Case A: Dynamic binary rejection (host gcc creates dynamic binary with PT_INTERP)
-    cat > "$tdir/dyn.c" <<'EOF'
-int main(void) { return 0; }
-EOF
-    gcc "$tdir/dyn.c" -o "$tdir/dynamic_bin"
-
-    if BUSYBOX_BIN="$tdir/dynamic_bin" "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder accepted dynamically linked binary"
-        return
-    fi
-
-    # Case B: Non-ELF executable rejection (shell script)
-    cat > "$tdir/fake_bb.sh" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod 755 "$tdir/fake_bb.sh"
-
-    if BUSYBOX_BIN="$tdir/fake_bb.sh" "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder accepted non-ELF script"
-        return
-    fi
 
     # Case C: Static BusyBox without the flock applet must be rejected even
     # through an explicit BUSYBOX_BIN (spm relies on flock for locking).
@@ -878,6 +892,33 @@ EOF
     if grep -q 'Ubuntu 1:1.37.0-7ubuntu1' <<< "$src_manifest"; then
         test_fail "BusyBox ELF verification" "Source-built BusyBox manifest leaked prebuilt Ubuntu description"
         return
+    fi
+
+    # Case G: the explicit BUSYBOX_MODE=prebuilt path is covered too. The
+    # published Ubuntu prebuilt lacks flock, so it must be rejected rather
+    # than packaged as a broken guest shell. Uses a fresh scratch tree so the
+    # cached rootfs fixture above cannot satisfy the selection first.
+    local prebuilt_tar="$REPO_ROOT/distro/cache/prebuilt/sane-packages-prebuilt-v1.2.1.tar.xz"
+    if [ -f "$prebuilt_tar" ]; then
+        setup_scratch_repo "$tdir/repo-prebuilt" "busybox"
+        if tar -xJOf "$prebuilt_tar" packages/busybox/x/bin/busybox \
+                > "$tdir/repo-prebuilt/packages/busybox/x/bin/busybox" 2>/dev/null; then
+            chmod 0755 "$tdir/repo-prebuilt/packages/busybox/x/bin/busybox"
+            if env -u BUSYBOX_BIN BUSYBOX_MODE=prebuilt \
+                    "$tdir/repo-prebuilt/packages/busybox/build.sh" "$odir" \
+                    > "$tdir/prebuilt.out" 2>&1; then
+                test_fail "BusyBox ELF verification" "explicit prebuilt mode accepted the flock-less published BusyBox"
+                return
+            fi
+            if ! grep -q 'lacks the flock applet' "$tdir/prebuilt.out"; then
+                test_fail "BusyBox ELF verification" "explicit prebuilt mode failed for an unexpected reason: $(cat "$tdir/prebuilt.out")"
+                return
+            fi
+        else
+            printf '[SKIP] prebuilt BusyBox fixture (published prebuilt asset cache unavailable)\n'
+        fi
+    else
+        printf '[SKIP] prebuilt BusyBox fixture (published prebuilt asset cache unavailable)\n'
     fi
 
     test_pass "BusyBox static ELF verification, flock enforcement, applet symlinks, variant metadata, and build-time provenance"

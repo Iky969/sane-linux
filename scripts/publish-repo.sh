@@ -53,9 +53,13 @@ case "$CHANNEL" in
     ""|*[!a-z0-9-]*) printf 'ERROR: invalid channel: %s\n' "$CHANNEL" >&2; exit 1 ;;
 esac
 for n in "$GENERATION" "$EPOCH"; do
+    [ -n "$n" ] || continue
     case "$n" in
-        ""|0|*[!0-9]*) [ -n "$n" ] && { printf 'ERROR: generation/epoch must be a positive integer\n' >&2; exit 1; } ;;
+        0|0*|*[!0-9]*) printf 'ERROR: generation/epoch must be a positive integer without leading zeros\n' >&2; exit 1 ;;
     esac
+    if [ "${#n}" -gt 18 ]; then
+        printf 'ERROR: generation/epoch must be at most 18 digits\n' >&2; exit 1
+    fi
 done
 case "$EXPIRES_DAYS" in
     ""|0|*[!0-9]*) printf 'ERROR: --expires-days must be a positive integer\n' >&2; exit 1 ;;
@@ -70,7 +74,33 @@ if [ "${#S3_TARGETS[@]}" -gt 0 ]; then
 fi
 
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+REMOTE_LOCK_BUCKETS=()
+REMOTE_LOCK_KEYS=()
+REMOTE_LOCK_ETAGS=()
+release_remote_locks() {
+    local i
+    for i in "${!REMOTE_LOCK_BUCKETS[@]}"; do
+        if [ -n "${REMOTE_LOCK_ETAGS[$i]}" ]; then
+            if ! aws s3api delete-object --bucket "${REMOTE_LOCK_BUCKETS[$i]}" \
+                    --key "${REMOTE_LOCK_KEYS[$i]}" \
+                    --if-match "${REMOTE_LOCK_ETAGS[$i]}" >/dev/null 2>&1; then
+                printf 'WARNING: could not release remote publisher lock s3://%s/%s; remove it manually only if no publication is running\n' \
+                    "${REMOTE_LOCK_BUCKETS[$i]}" "${REMOTE_LOCK_KEYS[$i]}" >&2
+            fi
+        else
+            if ! aws s3api delete-object --bucket "${REMOTE_LOCK_BUCKETS[$i]}" \
+                    --key "${REMOTE_LOCK_KEYS[$i]}" >/dev/null 2>&1; then
+                printf 'WARNING: could not release remote publisher lock s3://%s/%s; remove it manually only if no publication is running\n' \
+                    "${REMOTE_LOCK_BUCKETS[$i]}" "${REMOTE_LOCK_KEYS[$i]}" >&2
+            fi
+        fi
+    done
+}
+cleanup_stage() {
+    release_remote_locks
+    rm -rf "$STAGE"
+}
+trap cleanup_stage EXIT
 mkdir -p "$STAGE/packages"
 
 # Resolver helper: same grammar/comparator as spm and sane-base-gen.
@@ -139,6 +169,92 @@ fi
 numeric_string() {
     case "$1" in ''|*[!0-9]*) return 1 ;; esac
     return 0
+}
+
+# Cross-host serialization for S3 targets uses an S3 conditional-create lock
+# object (PutObject If-None-Match: *) under each target prefix. Targets are
+# locked in sorted order, and release uses the ETag obtained at acquisition.
+acquire_remote_lock() {
+    local bucket="$1" key="$2"
+    local err="$STAGE/remote-lock.err"
+    local timeout="${SANE_PUBLISH_LOCK_TIMEOUT:-300}"
+    local poll="${SANE_PUBLISH_LOCK_POLL:-2}"
+    local deadline rc etag
+    numeric_string "$timeout" && [ "$timeout" -gt 0 ] || \
+        die "SANE_PUBLISH_LOCK_TIMEOUT must be a positive integer"
+    numeric_string "$poll" && [ "$poll" -gt 0 ] || \
+        die "SANE_PUBLISH_LOCK_POLL must be a positive integer"
+    deadline=$((SECONDS + timeout))
+    while :; do
+        printf 'spm-publisher pid=%s host=%s time=%s\n' \
+            "$$" "$(hostname 2>/dev/null || printf unknown)" \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STAGE/remote-lock-body"
+        if etag="$(aws s3api put-object --bucket "$bucket" --key "$key" \
+                --body "$STAGE/remote-lock-body" --if-none-match '*' \
+                --query ETag --output text 2>"$err")"; then
+            REMOTE_LOCK_BUCKETS+=("$bucket")
+            REMOTE_LOCK_KEYS+=("$key")
+            REMOTE_LOCK_ETAGS+=("$etag")
+            return 0
+        else
+            rc=$?
+        fi
+        if grep -qiE 'PreconditionFailed|ConditionalRequestConflict|\(412\)' "$err"; then
+            if [ "$SECONDS" -ge "$deadline" ]; then
+                cat "$err" >&2 || true
+                die "timed out waiting for remote publication lock s3://$bucket/$key (remove it manually only if no publisher is running)"
+            fi
+            sleep "$poll"
+            continue
+        fi
+        printf 'ERROR: cannot acquire remote publication lock s3://%s/%s (exit %d)\n' \
+            "$bucket" "$key" "$rc" >&2
+        cat "$err" >&2 || true
+        exit 1
+    done
+}
+REMOTE_LOCK_SPECS=()
+for i in "${!S3_BUCKETS[@]}"; do
+    REMOTE_LOCK_SPECS+=("${S3_BUCKETS[$i]}"$'\t'"${S3_PREFIXES[$i]}.sane-publish.lock")
+done
+if [ "${#REMOTE_LOCK_SPECS[@]}" -gt 0 ]; then
+    while IFS="$(printf '\t')" read -r remote_bucket remote_key; do
+        [ -n "$remote_bucket" ] || continue
+        acquire_remote_lock "$remote_bucket" "$remote_key"
+    done < <(printf '%s\n' "${REMOTE_LOCK_SPECS[@]}" | LC_ALL=C sort -u)
+fi
+
+# Verify that .META/files is an exact 1:1 record of the actual ./x payload
+# before using it for closure ownership/collision checks.
+verify_archive_files_parity() {
+    local archive="$1" files="$2"
+    local pdir declared actual missing unrecorded
+    pdir="$(mktemp -d "$STAGE/parity.XXXXXX")" || die "cannot create payload parity directory"
+    if ! tar -C "$pdir" --no-same-owner -xf "$archive"; then
+        rm -rf "$pdir"
+        die "cannot extract archive for payload parity check: $archive"
+    fi
+    if [ -L "$pdir/x" ] || [ ! -d "$pdir/x" ]; then
+        rm -rf "$pdir"
+        die "archive missing payload root ./x/: $archive"
+    fi
+    declared="$pdir/.declared"
+    actual="$pdir/.actual"
+    LC_ALL=C sort "$files" > "$declared" || { rm -rf "$pdir"; die "cannot sort declared payload list: $archive"; }
+    (
+        cd "$pdir/x" || exit 1
+        {
+            find . -mindepth 1 -type d | sed 's|^\./||' | sed 's|$|/|'
+            find . -mindepth 1 ! -type d | sed 's|^\./||'
+        } | LC_ALL=C sort > "$actual"
+    ) || { rm -rf "$pdir"; die "cannot enumerate archive payload: $archive"; }
+    if ! cmp -s "$declared" "$actual"; then
+        missing="$(comm -23 "$declared" "$actual" | head -n 1)"
+        unrecorded="$(comm -13 "$declared" "$actual" | head -n 1)"
+        rm -rf "$pdir"
+        die "archive payload parity violation in $archive (declared-not-in-payload='$missing', payload-not-declared='$unrecorded')"
+    fi
+    rm -rf "$pdir"
 }
 
 # Validate an existing index with the same strict client validator before its
@@ -394,7 +510,9 @@ for archive in "${archives[@]}"; do
     m_type[$archive_sha256]="$type"; m_depends[$archive_sha256]="$depends"
     m_generation[$archive_sha256]="$generation_field"
     entry_line[$archive_sha256]="{\"name\":\"$name\",\"version\":\"$version\",\"release\":\"$release\",\"epoch\":\"$epoch\",\"arch\":\"$arch\",\"base\":\"$base\",\"type\":\"$type\",\"depends\":\"$depends\",\"sha256\":\"$archive_sha256\",\"file\":\"packages/$archive_name\"}"
-    tar -xOf "$staged" ./.META/files > "$STAGE/files-$archive_sha256" 2>/dev/null || : > "$STAGE/files-$archive_sha256"
+    tar -xOf "$staged" ./.META/files > "$STAGE/files-$archive_sha256" || \
+        die "cannot read .META/files from $archive"
+    verify_archive_files_parity "$staged" "$STAGE/files-$archive_sha256"
     cp "$staged" "$STAGE/packages/$archive_name"
     rm -f "$staged"
 done
@@ -596,13 +714,15 @@ if [ "$sane_gen" -gt 0 ] || [ "$prev_sane_gen" -gt 0 ]; then
     fi
 fi
 
-# Resolve requested generation/epoch pair.
+# Resolve requested generation/epoch pair. Keep both within the validator's
+# 18-digit bound before and after any automatic increment or Bash arithmetic.
 if [ -z "$GENERATION" ]; then
     GENERATION=$((prev_gen + 1))
 else
     GENERATION=$((10#$GENERATION))
     [ "$GENERATION" -gt "$prev_gen" ] || die "--generation $GENERATION must be greater than the published $prev_gen (same generation may not be reused)"
 fi
+[ "${#GENERATION}" -le 18 ] || die "generation exceeds the 18-digit limit: $GENERATION"
 sane_changed=0
 if [ "$sane_gen" -gt "$prev_sane_gen" ]; then sane_changed=1; fi
 if [ -z "$EPOCH" ]; then
@@ -622,6 +742,7 @@ else
         fi
     fi
 fi
+[ "${#EPOCH}" -le 18 ] || die "epoch exceeds the 18-digit limit: $EPOCH"
 
 expires="$(date -u -d "+$EXPIRES_DAYS days" +%Y-%m-%dT%H:%M:%SZ)"
 generated="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

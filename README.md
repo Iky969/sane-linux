@@ -2,7 +2,7 @@
 
 # S.A.N.E
 
-Minimal Linux Distribution with ninit Init System
+Custom Linux Distribution with ninit Init System and SPM Package Manager
 
 </div>
 
@@ -22,12 +22,12 @@ Minimal Linux Distribution with ninit Init System
 
 *[English](README.md) | [Bahasa Indonesia](README.id.md)*
 
-**S.A.N.E** is a minimal Linux distribution built from scratch in this repository.
-At its core is `ninit`, a compact init system (PID 1) written in C as a unity
-build (`ninit.c` plus the `ninit_*.c` modules) with zero dependencies beyond
-libc: it parses service configurations, spawns and supervises services, moves
-processes into cgroup v2 leaves, mounts filesystems declared in `/etc/fstab`,
-and orchestrates clean system shutdown.
+**S.A.N.E** is a custom Linux distribution assembled in this repository with a
+minimal `ninit` init system (PID 1) and the `spm` package manager. `ninit` is a
+compact init system written in C as a unity build (`ninit.c` plus the `ninit_*.c`
+modules) with zero dependencies beyond libc: it parses service configurations,
+spawns and supervises services, moves processes into cgroup v2 leaves, mounts
+filesystems declared in `/etc/fstab`, and orchestrates clean system shutdown.
 
 This repository contains the complete S.A.N.E Linux distribution:
 - **`ninit`**: A compact, static init system (PID 1) in [`ninit.c`](ninit.c) and its `ninit_*.c` modules (~4200 lines) with cgroup v2 resource limits, fail-closed privilege drop (`:user=`/`:group=`), line-by-line `/run/initctl` IPC, stop grace escalation, and supervised emergency shell.
@@ -116,7 +116,7 @@ Detailed outputs and test explanations are available in [doc/build-and-test.md](
 
 ### Distro Boot Verification in QEMU
 
-`make rootfs` builds a minimal rootfs from scratch (static BusyBox + `ninit` as `/sbin/init`), and `make qemu` boots it in `qemu-system-x86_64` with a serial console:
+`make rootfs` builds a minimal rootfs (static BusyBox + `ninit` as `/sbin/init`), and `make qemu` boots it in `qemu-system-x86_64` with a serial console:
 
 ```bash
 make rootfs               # Assemble distro/rootfs and package initramfs
@@ -247,10 +247,9 @@ LICENSE                       MIT License
 
 Current release: **v1.2.0** (See full release details in [RELEASE-NOTES-v1.2.0.md](RELEASE-NOTES-v1.2.0.md) and changelog history in [CHANGELOG.md](CHANGELOG.md)).
 
-### Core Feature Freeze Notice (v1.3.0 Milestone)
+### Development Update (v1.3.0 Milestone)
 > [!IMPORTANT]
-> The core engine binaries (`ninit` PID 1 and `spm` package manager engine) are **FEATURE-FROZEN** for the v1.3.0 cycle.
-> Development has pivoted from an experimental "root lab" appliance to a **Daily Terminal Workstation**, prioritizing userspace networking, outbound TLS (`ca-certificates`, `mbedtls`, `curl`), and multi-user login (`getty`, `udhcpc`, `doas`). Window manager and graphical desktop environments are deferred to v2.0/v3.0.
+> The core engine binaries (`ninit` PID 1 and `spm` package manager engine) are **not feature-frozen**; updates to the core may simply feel slow because development is focused on the **Daily Terminal Workstation** milestone, prioritizing userspace networking, outbound TLS (`ca-certificates`, `mbedtls`, `curl`), and multi-user login (`getty`, `udhcpc`, `doas`). Window manager and graphical desktop environments are deferred to v2.0/v3.0.
 
 ## Contributors
 

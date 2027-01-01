@@ -950,6 +950,57 @@ def test_make_command_parsing() -> str | None:
     return None
 
 
+def test_image_boot_archive_links() -> str | None:
+    """Archived boot reports link to the console logs produced by the same run."""
+    with tempfile.TemporaryDirectory(prefix="sane-boot-archive-") as tmp_name:
+        tmp = Path(tmp_name)
+        distro = tmp / "distro"
+        report_dir = tmp / "report"
+        fakebin = tmp / "bin"
+        distro.mkdir()
+        report_dir.mkdir()
+        fakebin.mkdir()
+        image = distro / "test.img"
+        image.write_bytes(b"\0" * 4096)
+        fake_qemu = fakebin / "qemu-system-x86_64"
+        fake_qemu.write_text("#!/bin/sh\nexit 0\n")
+        fake_qemu.chmod(0o755)
+        env = os.environ.copy()
+        env["DISTRO_DIR"] = str(distro)
+        env["REPORT_DIR"] = str(report_dir)
+        env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        proc = subprocess.run(
+            ["bash", str(ROOT / "scripts/test-image-boot.sh"),
+             "--image", str(image), "--bios"],
+            env=env, text=True, capture_output=True, timeout=30,
+        )
+        reports = sorted(report_dir.glob("boot-test-report-*.md"))
+        if len(reports) != 1:
+            return (f"expected one timestamped boot report, found {[p.name for p in report_dir.iterdir()]}"
+                    f"\n{proc.stdout}{proc.stderr}")
+        report_text = reports[0].read_text()
+        links = re.findall(r"\]\(\./([^)]+)\)", report_text)
+        if len(links) < 2:
+            return f"boot report does not contain console log links\n{report_text}"
+        for link in links:
+            if link in ("qemu-image-console-bios.log", "qemu-image-console-uefi.log"):
+                return f"boot report links to a stale static console log: {link}"
+            if not (report_dir / link).is_file():
+                return f"boot report links to missing console log: {link}"
+        if not any(name.startswith("qemu-image-console-bios-") for name in links):
+            return f"boot report BIOS link is not timestamped: {links}"
+        if not any(name.startswith("qemu-image-console-uefi-") for name in links):
+            return f"boot report UEFI link is not timestamped: {links}"
+
+    archive_dir = ROOT / "doc/archives"
+    for md in sorted(archive_dir.glob("*.md")):
+        text = md.read_text(errors="replace")
+        for target in re.findall(r"\]\(\./([^)]+)\)", text):
+            if not (md.parent / target).exists():
+                return f"{md.name} links to missing archive file: ./{target}"
+    return None
+
+
 def main() -> int:
     tests = [
         ("static gate rejects missing artifact and accepts a static build", test_static_gate),
@@ -962,6 +1013,7 @@ def main() -> int:
         ("installer license notice preflight runs before partitioning", test_installer_license_preflight_order),
         ("security policy covers all components and freezes SPM signing", test_security_scope_and_signing_freeze),
         ("documentation index and IPC list are current", test_docs_sync),
+        ("boot archive reports link to this run's timestamped console logs", test_image_boot_archive_links),
         ("community and dependabot files exist", test_community_files),
         ("image/rootfs CI jobs build a BusyBox with the flock applet", test_image_jobs_build_busybox_with_flock),
         ("static analysis and UBSan gates are configured", test_static_analysis_gates),

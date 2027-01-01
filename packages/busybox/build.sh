@@ -7,6 +7,13 @@ REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd -P)"
 OUT_DIR="${1:-$REPO_ROOT/distro/packages}"
 
 BB_VERSION="${BB_VERSION:-1.36.1}"
+# BB_VERSION is embedded in $BUILD_DIR/busybox-$BB_VERSION (removed with
+# rm -rf) and in the tarball/cache paths: a '/' or '..' escapes those dirs.
+case "$BB_VERSION" in
+    ''|*/*|*..*)
+        printf "ERROR: BB_VERSION must be a plain version string without '/' or '..': '%s'\n" "$BB_VERSION" >&2
+        exit 1 ;;
+esac
 # Official tarball checksum; an empty value fails the build (same policy as
 # scripts/build-rootfs.sh).
 BB_SHA256="${BB_SHA256-b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314}"

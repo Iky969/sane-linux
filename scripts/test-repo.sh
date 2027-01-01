@@ -133,6 +133,13 @@ for p in payload:
     for i in range(1, len(parts)):
         dirs.add('/'.join(parts[:i]) + '/')
 files_txt = "".join(p + "\n" for p in sorted(dirs | set(payload)))
+omit_files = os.environ.get("OMIT_FILES_ENTRY", "")
+if omit_files:
+    files_txt = "".join(line for line in files_txt.splitlines(True)
+                         if line.strip() != omit_files)
+extra_files = os.environ.get("EXTRA_FILES_ENTRY", "")
+if extra_files:
+    files_txt += extra_files + "\n"
 sha_txt = "".join(
     f"{hashlib.sha256(v.encode()).hexdigest()}  {p}\n" for p, v in sorted(payload.items()))
 deps = [d for d in deps_raw.splitlines() if d.strip() != ""]
@@ -571,11 +578,58 @@ fi
 # -----------------------------------------------------------------------------
 # 5. S3 publication: repeatable targets, objects before index, immutability
 # -----------------------------------------------------------------------------
-mkdir -p "$WORK/aws-bin" "$WORK/s3-local"
+mkdir -p "$WORK/aws-bin" "$WORK/s3-local" "$WORK/s3-locks"
 cat > "$WORK/aws-bin/aws" <<SHIM
 #!/bin/sh
 printf '%s\n' "\$*" >> "$WORK/aws.log"
 case "\$1 \$2" in
+    "s3api put-object")
+        bucket=""; key=""; body=""; if_none=""
+        shift 2
+        while [ "\$#" -gt 0 ]; do
+            case "\$1" in
+                --bucket) bucket="\$2"; shift 2 ;;
+                --key) key="\$2"; shift 2 ;;
+                --body) body="\$2"; shift 2 ;;
+                --if-none-match) if_none="\$2"; shift 2 ;;
+                --query|--output) shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        mkdir -p "$WORK/s3-locks"
+        safe_key="\$(printf '%s' "\$bucket/\$key" | tr '/' '_')"
+        lock_path="$WORK/s3-locks/\$safe_key"
+        if [ -e "\$lock_path" ] && [ "\$if_none" = "*" ]; then
+            printf 'An error occurred (PreconditionFailed) when calling the PutObject operation: At least one of the pre-conditions you specified did not hold\n' >&2
+            exit 254
+        fi
+        cp "\$body" "\$lock_path" || exit 1
+        etag="\$(sha256sum "\$lock_path" | cut -d' ' -f1)"
+        printf '"%s"\n' "\$etag"
+        exit 0 ;;
+    "s3api delete-object")
+        bucket=""; key=""; if_match=""
+        shift 2
+        while [ "\$#" -gt 0 ]; do
+            case "\$1" in
+                --bucket) bucket="\$2"; shift 2 ;;
+                --key) key="\$2"; shift 2 ;;
+                --if-match) if_match="\$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        safe_key="\$(printf '%s' "\$bucket/\$key" | tr '/' '_')"
+        lock_path="$WORK/s3-locks/\$safe_key"
+        [ -e "\$lock_path" ] || exit 0
+        if [ -n "\$if_match" ]; then
+            etag="\$(sha256sum "\$lock_path" | cut -d' ' -f1)"
+            if [ "\$if_match" != "\\"\$etag\\"" ] && [ "\$if_match" != "\$etag" ]; then
+                printf 'PreconditionFailed\n' >&2
+                exit 254
+            fi
+        fi
+        rm -f "\$lock_path"
+        exit 0 ;;
     "s3api head-object")
         if [ "\${FAKE_HEAD_EXISTS:-1}" = "0" ]; then exit 0; fi
         if [ -n "\${FAKE_HEAD_ERROR:-}" ]; then
@@ -672,6 +726,34 @@ if awk '
 else
     bad "s3 publication uploads package objects before switching the signed index"
 fi
+# S3 conditional-create lock was acquired for both targets in sorted order and
+# released after successful publication.
+if [ -z "$(find "$WORK/s3-locks" -type f 2>/dev/null)" ] && \
+   grep -q -- "s3api put-object --bucket testbucket1 --key testprefix1/.sane-publish.lock .*--if-none-match \*" "$WORK/aws.log" && \
+   grep -q -- "s3api put-object --bucket testbucket2 --key testprefix2/.sane-publish.lock .*--if-none-match \*" "$WORK/aws.log" && \
+   grep -q -- "s3api delete-object --bucket testbucket1 --key testprefix1/.sane-publish.lock" "$WORK/aws.log" && \
+   grep -q -- "s3api delete-object --bucket testbucket2 --key testprefix2/.sane-publish.lock" "$WORK/aws.log"; then
+    ok "publisher acquires and releases conditional S3 publication locks"
+else
+    bad "publisher acquires and releases conditional S3 publication locks" "$(cat "$WORK/aws.log")"
+fi
+
+# A lock held by another publisher blocks publication after the timeout.
+printf 'other-publisher\n' > "$WORK/s3-locks/testbucket1_testprefix1_.sane-publish.lock"
+if SANE_PUBLISH_LOCK_TIMEOUT=1 SANE_PUBLISH_LOCK_POLL=1 PATH="$WORK/aws-bin:$PATH" \
+   publish_dir "$GEN1" "$WORK/pub-remote-lock" --s3 s3://testbucket1/testprefix1 \
+   > "$WORK/remote-lock.out" 2>&1; then
+    bad "publisher waits for and times out on a held S3 lock"
+else
+    if grep -q "timed out waiting for remote publication lock" "$WORK/remote-lock.out" && \
+       [ ! -f "$WORK/pub-remote-lock/index.json" ]; then
+        ok "publisher waits for and times out on a held S3 lock"
+    else
+        bad "publisher waits for and times out on a held S3 lock: $(cat "$WORK/remote-lock.out")"
+    fi
+fi
+rm -f "$WORK/s3-locks/testbucket1_testprefix1_.sane-publish.lock"
+
 printf 'garbage' > "$WORK/garbage.bin"
 if FAKE_HEAD_EXISTS=0 FAKE_REMOTE_PKG="$WORK/garbage.bin" PATH="$WORK/aws-bin:$PATH" \
    publish_dir "$GEN1" "$WORK/pub-s3-mismatch" --s3 s3://testbucket1/testprefix1 \
@@ -913,6 +995,84 @@ else
     bad "publisher proceeds after the publication lock is released" \
         "$(cat "$WORK/lock-publish.out" 2>/dev/null)"
 fi
+
+# The publisher must not trust .META/files without proving it matches the
+# actual ./x payload.
+mkdir -p "$WORK/parityomit"
+cp "$GEN1"/allpkg-*.spm.tar.xz "$GEN1"/sane-base-*.spm.tar.xz "$GEN1/sane.manifest" "$WORK/parityomit/"
+OMIT_FILES_ENTRY="usr/bin/alpha" \
+    mkpkg "$WORK/parityomit/alpha-1.0-1-x86_64.spm.tar.xz" alpha 1.0 1 x86_64 false "beta>=1.0-1" package ""
+mkpkg "$WORK/parityomit/beta-1.0-1-x86_64.spm.tar.xz" beta 1.0 1 x86_64 false "" package ""
+out="$(publish_dir "$WORK/parityomit" "$WORK/pub-parityomit" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "payload parity violation" && \
+   printf '%s\n' "$out" | grep -q "payload-not-declared='usr/bin/alpha'"; then
+    ok "publish rejects a closure member with an unrecorded payload file"
+else
+    bad "publish rejects a closure member with an unrecorded payload file" "rc=$rc out=$out"
+fi
+
+mkdir -p "$WORK/parityghost"
+cp "$GEN1"/beta-*.spm.tar.xz "$GEN1"/allpkg-*.spm.tar.xz "$GEN1"/sane-base-*.spm.tar.xz "$GEN1/sane.manifest" "$WORK/parityghost/"
+EXTRA_FILES_ENTRY="usr/bin/ghost" \
+    mkpkg "$WORK/parityghost/alpha-1.0-1-x86_64.spm.tar.xz" alpha 1.0 1 x86_64 false "beta>=1.0-1" package ""
+out="$(publish_dir "$WORK/parityghost" "$WORK/pub-parityghost" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "payload parity violation" && \
+   printf '%s\n' "$out" | grep -q "declared-not-in-payload='usr/bin/ghost'"; then
+    ok "publish rejects a closure member with a ghost .META/files entry"
+else
+    bad "publish rejects a closure member with a ghost .META/files entry" "rc=$rc out=$out"
+fi
+
+# Explicit --generation/--epoch values must fit the validator's 18-digit bound
+# and automatic increments must not cross it.
+for bad_counter in generation epoch; do
+    out="$(publish_dir "$GEN1" "$WORK/pub-counter-$bad_counter" "--$bad_counter" 1000000000000000000 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "at most 18 digits"; then
+        ok "publisher rejects a 19-digit --$bad_counter"
+    else
+        bad "publisher rejects a 19-digit --$bad_counter" "rc=$rc out=$out"
+    fi
+done
+
+mkdir -p "$WORK/pub-auto-bound"
+sed -e 's/^"generation":1,$/"generation":999999999999999999,/' \
+    "$WORK/index1.json" > "$WORK/pub-auto-bound/index.json"
+sign "$WORK/pub-auto-bound/index.json"
+out="$(publish_dir "$GEN1" "$WORK/pub-auto-bound" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "generation exceeds the 18-digit limit"; then
+    ok "publisher rejects automatic generation increment beyond 18 digits"
+else
+    bad "publisher rejects automatic generation increment beyond 18 digits" "rc=$rc out=$out"
+fi
+
+# index-validate header replay counters: 18 digits accepted, 19 rejected.
+for counter_field in epoch generation sane_generation; do
+    for counter_len in 18 19; do
+        if [ "$counter_len" -eq 18 ]; then val=999999999999999999; else val=1000000000000000000; fi
+        idx="$WORK/idx-$counter_field-$counter_len.json"
+        { header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; footer; } > "$idx"
+        sed "s/^\"$counter_field\":[0-9]*,$/\"$counter_field\":$val,/" "$idx" > "$idx.tmp"
+        mv "$idx.tmp" "$idx"
+        if awk -v roots=aaa -v expected_channel=stable \
+            -f "$REPO_ROOT/scripts/repo/index-validate.awk" "$idx" >/dev/null 2>"$idx.err"; then
+            if [ "$counter_len" -eq 18 ]; then
+                ok "index validator accepts an 18-digit $counter_field"
+            else
+                bad "index validator rejects a 19-digit $counter_field" "unexpectedly accepted"
+            fi
+        else
+            if [ "$counter_len" -eq 19 ] && grep -q "invalid $counter_field field" "$idx.err"; then
+                ok "index validator rejects a 19-digit $counter_field"
+            else
+                bad "index validator 18/19-digit $counter_field boundary" "len=$counter_len err=$(cat "$idx.err")"
+            fi
+        fi
+    done
+done
 
 printf '\nRepo tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

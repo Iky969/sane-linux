@@ -296,7 +296,9 @@ printf '%s\n' "$generation" > "$LEGACY_NEW" || { printf 'ERROR: cannot write gen
 mv -f "$LEGACY_NEW" "$LEGACY_STATE_FILE"
 # Keep the replay lock held through download and install: an older accepted
 # fetch must not apply its archives after a newer generation was accepted and
-# installed. The lock is released automatically when this process exits.
+# installed. The lock is held by this shell and is inherited by its synchronous
+# child commands; it is released when this process and those children exit.
+# fetch-repo.sh starts no detached daemons or package hooks.
 
 # 4. Download every package into private staging and verify it against the
 # signed index. Verified files are only exposed after the whole set is good,

@@ -33,5 +33,5 @@
 - **Kernel panic check**: Zero panics (OK)
 
 ## Console Logs
-- BIOS Console Log: [`qemu-image-console-bios.log`](./qemu-image-console-bios.log)
-- UEFI Console Log: [`qemu-image-console-uefi.log`](./qemu-image-console-uefi.log)
+- BIOS Console Log: [`2027-01-01-kvm-qemu-console-bios.log`](./2027-01-01-kvm-qemu-console-bios.log)
+- UEFI Console Log: [`2027-01-01-kvm-qemu-console-uefi.log`](./2027-01-01-kvm-qemu-console-uefi.log)

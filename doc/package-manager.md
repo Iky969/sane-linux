@@ -765,6 +765,8 @@ Client order is fixed: download index + signature, verify the signature with the
 
 `fetch-repo.sh --install` passes a downloaded `sane-base` generation to `spm upgrade --index <verified index>` as one verified archive set; ordinary packages keep the dependency-first per-package install path. Without `--install` it only downloads and verifies.
 
+Publishers serialize the read-floor/assign/publish/state sequence with local `flock` locks (per output directory and per S3 target) plus an S3 conditional-create lock object at `<prefix>.sane-publish.lock` (`PutObject` with `If-None-Match: *`) for each target, acquired in sorted target order. The lock object is deleted using its acquired ETag on exit. If a publisher process is killed before cleanup, the object remains as a stale lock and must be deleted manually only after confirming no publication is running. Header replay counters and the resolved epoch/generation are bounded to 18 decimal digits; package epoch/release/constraint values use the 20-digit canonical grammar shared with `spm-resolve`.
+
 ### 8.3 What `spm` does not do (yet)
 
 - No repository client inside `spm` itself (`spm install <name>` from a repo is the companion script's job).
