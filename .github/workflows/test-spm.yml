@@ -26,3 +26,6 @@ jobs:
 
       - name: Run SPM package manager suite (test-spm)
         run: make test-spm
+
+      - name: Run sane-base generation/world/planner suite
+        run: bash ./scripts/test-sane-base.sh

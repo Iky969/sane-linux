@@ -4,7 +4,18 @@ Two BusyBox variants can be distributed by S.A.N.E Linux; both are static ELF
 executables with glibc code linked into them and are covered by the LGPL-2.1
 obligations in NOTICE, THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md.
 
-## Published package payload (Ubuntu 1:1.37.0-7ubuntu1)
+The package recipe `packages/busybox/build.sh` generates
+`packages/busybox/.META/glibc-provenance` at build time from the selected
+payload; the sidecar is never committed to git. It records the exact variant,
+payload SHA-256, glibc version, distro, source package/version, source URL and
+compiler. A cached or rootfs BusyBox binary is reused only when a strictly
+valid sidecar matches its exact digest; otherwise the recipe rebuilds BusyBox
+from source before recording the current build host's glibc. An explicit
+`BUSYBOX_BIN` override is accepted only when it is the pinned prebuilt digest
+or has a matching valid sidecar; host provenance is never fabricated for an
+unattributed external binary.
+
+## Explicit opt-in prebuilt package payload (Ubuntu 1:1.37.0-7ubuntu1)
 
 - Path: `packages/busybox/x/bin/busybox`
 - SHA-256: `8d4e5a13ce30fb66fa7156a25f738e690b1dfc4823774dfab5a0f1fd7fed48f7`
@@ -20,11 +31,13 @@ obligations in NOTICE, THIRD_PARTY_LICENSES.md and SOURCE-OFFER.md.
   `SOURCE-OFFER.md`, contact `ryuzarza@gmail.com` with subject
   `S.A.N.E glibc relink kit`
 
-## Source-built rootfs variant (1.36.1)
+## Default source-built package and rootfs variant (1.36.1)
 
-The `BUSYBOX_MODE=source` path in `scripts/build-rootfs.sh` compiles BusyBox
-1.36.1 with the build host's toolchain (`make LDFLAGS=-static`); that binary
-also links the build host's static glibc. Its complete source is
+The default `packages/busybox/build.sh` path and the `BUSYBOX_MODE=source`
+path in `scripts/build-rootfs.sh` compile BusyBox 1.36.1 with the build host's
+toolchain (`make LDFLAGS=-static`); that binary also links the build host's
+static glibc. The package recipe records the exact build-host glibc metadata in
+`.META/glibc-provenance`. Its complete source is
 `busybox-1.36.1.tar.bz2` in the same release (SHA-256
 `b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314`), and the
 matching build-host glibc source/relink kit is covered by the same written

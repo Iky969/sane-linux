@@ -1,0 +1,45 @@
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x4,0x0)
+BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x4,0x0)
+[01;01H[01;01H[01;01Hl[01;02Hi[01;03Hn[01;04Hu[01;05Hx[01;06H:[01;07H [01;08HL[01;09Ho[01;10Ha[01;11Hd[01;12Hi[01;13Hn[01;14Hg[01;15H [01;16Hk[01;17He[01;18Hr[01;19Hn[01;20He[01;21Hl[01;22H [01;23H`[01;24Hb[01;25Ho[01;26Ho[01;27Ht[01;28H([01;29H)[01;30H:[01;31H/[01;32Hb[01;33Hz[01;34HI[01;35Hm[01;36Ha[01;37Hg[01;38He[01;39H`[01;40H.[01;41H.[01;42H.[01;43H[01;01H[02;01Hl[02;02Hi[02;03Hn[02;04Hu[02;05Hx[02;06H:[02;07H [02;08HL[02;09Ho[02;10Ha[02;11Hd[02;12Hi[02;13Hn[02;14Hg[02;15H [02;16Hm[02;17Ho[02;18Hd[02;19Hu[02;20Hl[02;21He[02;22H [02;23H`[02;24Hb[02;25Ho[02;26Ho[02;27Ht[02;28H([02;29H)[02;30H:[02;31H/[02;32Hi[02;33Hn[02;34Hi[02;35Ht[02;36Hr[02;37Ha[02;38Hm[02;39Hf[02;40Hs[02;41H.[02;42Hc[02;43Hp[02;44Hi[02;45Ho[02;46H.[02;47Hg[02;48Hz[02;49H`[02;50H.[02;51H.[02;52H.[02;53H[02;01H[03;01Hswitch_root: pivoting to /dev/vda2
+[2027-01-01 17:05:17] ninit: proc: /proc already mounted
+[2027-01-01 17:05:17] ninit: sysfs: /sys already mounted
+[2027-01-01 17:05:17] ninit: devtmpfs: /dev already mounted
+[2027-01-01 17:05:17] ninit: tmpfs: /run already mounted
+[2027-01-01 17:05:17] ninit: cgroup2: /sys/fs/cgroup mounted
+[2027-01-01 17:05:17] ninit: === ninit start (PID 1) v1.2.0 ===
+[2027-01-01 17:05:17] ninit: hostname = S.A.N.E
+[2027-01-01 17:05:17] ninit: reliability: state STOPPED -> STARTING
+[2027-01-01 17:05:17] ninit: reliability: state STARTING -> RUNNING
+[2027-01-01 17:05:17] ninit: started reliability (pid 510)
+[2027-01-01 17:05:17] ninit: cgroup: 'reliability' (pid 510) -> /sys/fs/cgroup/ninit/reliability
+[2027-01-01 17:05:17] ninit: main loop ready
+[2027-01-01 17:05:17] ninit: reliability (pid 510) exit status=0x0
+[2027-01-01 17:05:17] ninit: reliability: state RUNNING -> DONE
+[2027-01-01 17:05:17] ninit: cgroup: cleaned up 'reliability'
+[2027-01-01 17:05:17] ninit: spm-recover: state STOPPED -> STARTING
+[2027-01-01 17:05:17] ninit: spm-recover: state STARTING -> RUNNING
+[2027-01-01 17:05:17] ninit: started spm-recover (pid 593)
+[2027-01-01 17:05:17] ninit: cgroup: 'spm-recover' (pid 593) -> /sys/fs/cgroup/ninit/spm-recover
+[2027-01-01 17:05:17] [service] WARNING: reboot-required retained: boot ID changed but target boot success marker '/run/sane-boot-success' is missing
+[2027-01-01 17:05:17] [service] WARNING: reboot required (boot ID a6929450-833f-462f-b326-8279f6dddc28) for: busybox=1.36.1-1 disk-tools=1.0.0-1 kernel=6.6.134-1 limine-static=12.9.6-1 musl=1.2.5-1 ninit=1.2.0-2 spm=1.3.0-2; reboot, then boot success marker is required to clear it
+[2027-01-01 17:05:17] [service] ==> SPM recovery: nothing to recover
+[2027-01-01 17:05:17] ninit: spm-recover (pid 593) exit status=0x0
+[2027-01-01 17:05:17] ninit: spm-recover: state RUNNING -> DONE
+[2027-01-01 17:05:17] ninit: cgroup: cleaned up 'spm-recover'
+[2027-01-01 17:05:17] ninit: recovery: state STOPPED -> STARTING
+[2027-01-01 17:05:17] ninit: recovery: state STARTING -> RUNNING
+[2027-01-01 17:05:17] ninit: started recovery (pid 630)
+[2027-01-01 17:05:17] ninit: cgroup: 'recovery' (pid 630) -> /sys/fs/cgroup/ninit/recovery
+[2027-01-01 17:05:17] ninit: recovery (pid 630) exit status=0x0
+[2027-01-01 17:05:17] ninit: recovery: state RUNNING -> DONE
+[2027-01-01 17:05:17] ninit: cgroup: cleaned up 'recovery'
+[2027-01-01 17:05:17] ninit: firstboot: state STOPPED -> STARTING
+[2027-01-01 17:05:17] ninit: firstboot: state STARTING -> RUNNING
+[2027-01-01 17:05:17] ninit: started firstboot (pid 688)
+[2027-01-01 17:05:17] ninit: cgroup: 'firstboot' (pid 688) -> /sys/fs/cgroup/ninit/firstboot
+
+=== S.A.N.E Linux first boot ===
+Set a password for root and for the daily user "sane".
+The sane account is in wheel and may use doas after authentication.
+
+New password for root:

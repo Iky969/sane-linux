@@ -189,6 +189,8 @@ PKG_EPOCH="$(get_manifest_val "epoch")"
 PKG_BASE="$(get_manifest_val "base")"
 PKG_DESC="$(get_manifest_val "description")"
 PKG_DEPS="$(get_manifest_val "dependencies")"
+PKG_TYPE="$(get_manifest_val "type")"
+PKG_GENERATION="$(get_manifest_val "generation")"
 
 [ -n "$PKG_NAME" ] || die "Missing mandatory field 'name' in $MANIFEST"
 [ -n "$PKG_VERSION" ] || die "Missing mandatory field 'version' in $MANIFEST"
@@ -222,6 +224,22 @@ fi
 
 if [ "$PKG_BASE" != "true" ] && [ "$PKG_BASE" != "false" ]; then
     die "Invalid base field value '$PKG_BASE': must be 'true' or 'false'"
+fi
+if [ -z "$PKG_TYPE" ]; then
+    PKG_TYPE="package"
+fi
+case "$PKG_TYPE" in
+    package|meta) ;;
+    *) die "Invalid package type '$PKG_TYPE': must be 'package' or 'meta'" ;;
+esac
+if [ "$PKG_TYPE" = "meta" ]; then
+    if find -H "$SOURCE_DIR/x" -mindepth 1 -print -quit | grep -q .; then
+        die "Meta package '$PKG_NAME' must have an empty ./x/ payload (type=meta)"
+    fi
+else
+    if [ -z "$(find -H "$SOURCE_DIR/x" -mindepth 1 -print -quit)" ]; then
+        die "Package '$PKG_NAME' payload ./x/ is empty; only type=meta packages may have an empty payload"
+    fi
 fi
 
 # Validate and sync dependencies= and .META/depends
@@ -270,6 +288,12 @@ release=$PKG_RELEASE
 arch=$PKG_ARCH
 description=$PKG_DESC
 EOF
+if [ "$PKG_TYPE" = "meta" ]; then
+    printf 'type=meta\n' >> "$MANIFEST.tmp"
+fi
+if [ -n "$PKG_GENERATION" ]; then
+    printf 'generation=%s\n' "$PKG_GENERATION" >> "$MANIFEST.tmp"
+fi
 case "$PKG_VERSION" in
     *:*) ;; # epoch already carried as a version prefix
     *)

@@ -289,7 +289,7 @@ run_boot_test() {
         fi
 
         if [ "$service_detected" -eq 0 ]; then
-            if grep -qiE "started sane-hello|started hello|started console|started firstboot|=== S\.A\.N\.E Linux first boot ===|Hello from S.A.N.E Linux" "$console_log" 2>/dev/null; then
+            if grep -qiE "started sane-hello|started hello|started console|started firstboot|started boot-success|=== S\.A\.N\.E Linux first boot ===|Hello from S.A.N.E Linux" "$console_log" 2>/dev/null; then
                 service_detected=1
                 service_ms=$(mark_elapsed)
             fi
@@ -341,7 +341,7 @@ run_boot_test() {
 
     if [ "$service_detected" -eq 1 ]; then
         local matched_svc
-        matched_svc=$(grep -oE "started sane-hello|started hello|started console|started firstboot|=== S\.A\.N\.E Linux first boot ===|Hello from S.A.N.E Linux" "$console_log" 2>/dev/null | head -n 1 || echo "service")
+        matched_svc=$(grep -oE "started sane-hello|started hello|started console|started firstboot|started boot-success|=== S\.A\.N\.E Linux first boot ===|Hello from S.A.N.E Linux" "$console_log" 2>/dev/null | head -n 1 || echo "service")
         printf '  [ OK ]   Execution of service verified: "%s" (%s ms)\n' "$matched_svc" "$service_ms"
     else
         printf '  [FAIL] Execution of hello service or console shell (NOT FOUND)\n'
@@ -438,25 +438,32 @@ archive_test_results() {
         mkdir -p "$archives_dir"
     fi
 
-    # Archive console logs into the report directory
+    # Archive console logs into the report directory with a per-run
+    # timestamp/PID suffix so archived reports never overwrite or link to a
+    # stale static console log from another run.
+    local archive_stamp
+    archive_stamp="$(date -u '+%Y-%m-%dT%H-%M-%SZ')-$$"
+    local bios_archive="qemu-image-console-bios-${archive_stamp}.log"
+    local uefi_archive="qemu-image-console-uefi-${archive_stamp}.log"
+    local report_name="boot-test-report-${archive_stamp}.md"
     local bios_console="$DISTRO_DIR/qemu-image-console-bios.log"
     local uefi_console="$DISTRO_DIR/qemu-image-console-uefi.log"
 
     if [ "$bios_status" != "NOT RUN" ] && [ -f "$bios_console" ]; then
-        cp -f "$bios_console" "$archives_dir/qemu-image-console-bios.log"
+        cp -f "$bios_console" "$archives_dir/$bios_archive"
     else
-        printf 'BIOS boot test was not executed in this run (mode: %s).\n' "$MODE" > "$archives_dir/qemu-image-console-bios.log"
+        printf 'BIOS boot test was not executed in this run (mode: %s).\n' "$MODE" > "$archives_dir/$bios_archive"
     fi
 
     if [ "$uefi_status" = "SKIP" ]; then
-        printf 'UEFI boot test was SKIPPED: %s\n' "${uefi_skip_reason:-OVMF firmware not detected on host}" > "$archives_dir/qemu-image-console-uefi.log"
+        printf 'UEFI boot test was SKIPPED: %s\n' "${uefi_skip_reason:-OVMF firmware not detected on host}" > "$archives_dir/$uefi_archive"
     elif [ "$uefi_status" != "NOT RUN" ] && [ -f "$uefi_console" ]; then
-        cp -f "$uefi_console" "$archives_dir/qemu-image-console-uefi.log"
+        cp -f "$uefi_console" "$archives_dir/$uefi_archive"
     else
-        printf 'UEFI boot test was not executed in this run (mode: %s).\n' "$MODE" > "$archives_dir/qemu-image-console-uefi.log"
+        printf 'UEFI boot test was not executed in this run (mode: %s).\n' "$MODE" > "$archives_dir/$uefi_archive"
     fi
 
-    # Generate boot-test-report.md (always overwrite)
+    # Generate the timestamped boot test report for this run.
     local img_size
     img_size="$(du -h "$IMAGE_FILE" 2>/dev/null | cut -f1 || echo 'unknown')"
     local img_bytes
@@ -471,7 +478,7 @@ archive_test_results() {
         bios_timings_md="- **switch_root to /dev/vda2**: ${bios_switch_root_ms}
 - **ninit PID 1 startup banner**: ${bios_banner_ms}
 - **ninit main loop ready**: ${bios_ready_ms}
-- **Service execution (sane-hello / console)**: ${bios_service_ms}
+- **Service execution (firstboot / console)**: ${bios_service_ms}
 - **Kernel panic check**: ${bios_panic}"
     fi
 
@@ -484,11 +491,11 @@ archive_test_results() {
         uefi_timings_md="- **switch_root to /dev/vda2**: ${uefi_switch_root_ms}
 - **ninit PID 1 startup banner**: ${uefi_banner_ms}
 - **ninit main loop ready**: ${uefi_ready_ms}
-- **Service execution (sane-hello / console)**: ${uefi_service_ms}
+- **Service execution (firstboot / console)**: ${uefi_service_ms}
 - **Kernel panic check**: ${uefi_panic}"
     fi
 
-    cat > "$archives_dir/boot-test-report.md" <<EOF
+    cat > "$archives_dir/$report_name" <<EOF
 # S.A.N.E Linux Boot Verification Report
 
 - **Timestamp**: ${test_date}
@@ -516,11 +523,11 @@ ${bios_timings_md}
 ${uefi_timings_md}
 
 ## Console Logs
-- BIOS Console Log: [\`qemu-image-console-bios.log\`](./qemu-image-console-bios.log)
-- UEFI Console Log: [\`qemu-image-console-uefi.log\`](./qemu-image-console-uefi.log)
+- BIOS Console Log: [\`${bios_archive}\`](./${bios_archive})
+- UEFI Console Log: [\`${uefi_archive}\`](./${uefi_archive})
 EOF
 
-    printf '== Test report archived to %s/boot-test-report.md ==\n\n' "$archives_dir"
+    printf '== Test report archived to %s/%s ==\n\n' "$archives_dir" "$report_name"
 }
 
 case "$MODE" in

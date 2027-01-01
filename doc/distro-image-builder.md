@@ -68,16 +68,11 @@ The disk image is formatted with a standard GUID Partition Table (GPT) to suppor
 ### 2.3 Partition 2: Persistent Root Filesystem
 - **Filesystem**: ext4 (`mkfs.ext4 -F -L sane_root`).
 - **Contents**:
-  - Installed base packages deployed deterministically via `spm install --root <target>`:
-    - `busybox`: Core utilities and shell symlinks in `/bin` and `/usr/bin`.
-    - `ninit`: PID 1 init daemon installed as `/sbin/init` and `/sbin/ninit`.
-    - `limine-static`: Static Limine deployment tools.
-    - `kernel`: Kernel packaging and module hierarchy.
-    - `sane-hello`: Demonstration one-shot service utility.
+  - Installed packages come from the exact sane-base generation closure resolved from the local snapshot by `spm snapshot-archives <packages-dir>` and applied through the persisted planner (`spm --root <target> upgrade <closure archives>`). The closure currently includes `sane-base` (true `type=meta` commit marker), `kernel`, `ninit`, `limine-static`, `disk-tools`, `musl`, `busybox`, `spm`, `doas`, `curl`, `ca-certificates`, `wpa-supplicant`, and the transitive `libressl`; the manifest is the source of truth (`packages/sane-base/sane-base.manifest`). `/var/lib/spm/world` contains only `sane-base`.
   - Configuration files:
     - `/etc/fstab`: Documentation-only table. The root filesystem is mounted by the initramfs through `root=PARTUUID=...`, so there is deliberately no active `/` entry (ninit mounts pseudo-filesystems itself and detaches recorded entries on shutdown).
     - `/etc/hostname`: Host identity (`S.A.N.E`).
-    - `/etc/init.conf`: Service definitions for `reliability`, `spm-recover`, `recovery`, `firstboot`, `network`, `tty1` and `console` (the same definitions are written by `scripts/make-image.sh` and `scripts/sane-install.sh`; both builders verify `spm check-helper` — including host `flock(1)` usability, the durability helper (`spm-fsync`) and the dependency resolver helper (`spm-resolve`) — before their destructive disk/image steps).
+    - `/etc/init.conf`: Service definitions for `reliability`, `spm-recover`, `recovery`, `firstboot`, `boot-success`, `network`, `tty1` and `console` (the same definitions are written by `scripts/make-image.sh` and `scripts/sane-install.sh`; `boot-success` writes `/run/sane-boot-success`, which together with a changed boot ID clears `var/lib/spm/reboot-required`; both builders verify `spm check-helper` — including host `flock(1)` usability, the durability helper (`spm-fsync`) and the dependency resolver helper (`spm-resolve`) — before their destructive disk/image steps).
 
 ### 2.4 Partition 3: BIOS Boot Partition (`bios_boot`)
 - **Partition Type**: BIOS Boot Partition (`ef02`, GUID `21686148-6449-6E6F-744E-656564454649`).

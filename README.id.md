@@ -2,7 +2,7 @@
 
 # S.A.N.E
 
-Distro Linux Minimal dengan Init System ninit
+Distro Linux Kustom dengan Init System ninit dan Manajer Paket SPM
 
 </div>
 
@@ -22,11 +22,11 @@ Distro Linux Minimal dengan Init System ninit
 
 *[Bahasa Indonesia](README.id.md) | [English](README.md)*
 
-**S.A.N.E** adalah distro Linux minimal yang dibangun dari nol di repository
-ini. Jantungnya adalah `ninit`, init system kecil (PID 1) dalam satu translation
-unit C tanpa dependensi selain libc: membaca daftar layanan, menjalankan dan
-menjaganya, memindahkan proses ke cgroup v2, memasang filesystem dari
-`/etc/fstab`, lalu mematikan sistem dengan rapi.
+**S.A.N.E** adalah distro Linux kustom yang dirakit di repository ini dengan init
+system `ninit` (PID 1) dan manajer paket `spm`. `ninit` adalah init system kecil
+dalam satu translation unit C tanpa dependensi selain libc: membaca daftar
+layanan, menjalankan dan menjaganya, memindahkan proses ke cgroup v2, memasang
+filesystem dari `/etc/fstab`, lalu mematikan sistem dengan rapi.
 
 Repository ini berisi distribusi lengkap S.A.N.E Linux:
 - **`ninit`**: Init system ringkas dan statis (PID 1) di [`ninit.c`](ninit.c) beserta modul `ninit_*.c` (±4200 baris) dengan pembatasan cgroup v2, privilege drop fail-closed (`:user=`/`:group=`), IPC `/run/initctl` per baris, eskalasi stop grace period, dan emergency shell tersupervisi.
@@ -152,7 +152,7 @@ Contoh output dan penjelasan tiap pemeriksaan ada di
 
 ### Uji akhir: boot sebagai distro di QEMU
 
-`make rootfs` membangun rootfs minimal dari nol (BusyBox 1.36.1 statis + `ninit`
+`make rootfs` membangun rootfs minimal (BusyBox 1.36.1 statis + `ninit`
 sebagai `/sbin/init`), lalu `make qemu` mem-boot-nya di `qemu-system-x86_64`
 dengan konsol serial:
 
@@ -320,10 +320,9 @@ LICENSE                  MIT
 
 Rilis saat ini: **v1.2.0** (Catatan rilis lengkap ada di [RELEASE-NOTES-v1.2.0.md](RELEASE-NOTES-v1.2.0.md) dan riwayat perubahan di [CHANGELOG.md](CHANGELOG.md)).
 
-### Catatan Core Feature Freeze (Menuju v1.3.0)
+### Catatan Perkembangan (Menuju v1.3.0)
 > [!IMPORTANT]
-> Biner engine inti (`ninit` PID 1 dan engine manajer paket `spm`) saat ini berstatus **FEATURE-FROZEN** untuk siklus v1.3.0.
-> Fokus pengembangan dialihkan dari eksperimen "root lab" menjadi **Daily Terminal Workstation**, memprioritaskan paket jaringan userspace, outbound TLS (`ca-certificates`, `mbedtls`, `curl`), dan autentikasi multi-user (`getty`, `udhcpc`, `doas`). Window manager dan lingkungan desktop grafis ditunda ke rilis v2.0/v3.0.
+> Biner engine inti (`ninit` PID 1 dan engine manajer paket `spm`) **tidak dibekukan fiturnya**; update pada core mungkin terasa lama karena pengembangan sedang difokuskan ke milestone **Daily Terminal Workstation**, dengan prioritas jaringan userspace, outbound TLS (`ca-certificates`, `mbedtls`, `curl`), dan login multi-user (`getty`, `udhcpc`, `doas`). Window manager dan lingkungan desktop grafis ditunda ke rilis v2.0/v3.0.
 
 ## Kontributor
 

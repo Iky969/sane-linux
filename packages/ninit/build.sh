@@ -18,6 +18,12 @@ PREBUILT_GLIBC_SOURCE_VERSION="2.43-2ubuntu2.9"
 PREBUILT_GLIBC_SOURCE="https://launchpad.net/ubuntu/+source/glibc/2.43-2ubuntu2.9"
 PREBUILT_COMPILER="GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0"
 
+PROV_TMP=""
+cleanup_provenance_tmp() {
+    [ -z "$PROV_TMP" ] || rm -f "$PROV_TMP"
+}
+trap cleanup_provenance_tmp EXIT
+
 detect_host_glibc() {
     local os_id="" version_id="" pkg_version="" source_pkg="" source_version=""
     if [ -r /etc/os-release ]; then
@@ -89,7 +95,8 @@ write_glibc_provenance() {
         printf 'ERROR: %s must not be a symlink\n' "$dest" >&2
         exit 1
     }
-    tmp="${dest}.tmp.$$"
+    PROV_TMP="$(mktemp "${dest}.tmp.XXXXXX")"
+    chmod 0644 "$PROV_TMP"
     {
         printf 'variant=%s\n' "$variant"
         printf 'binary_path=packages/ninit/x/sbin/init\n'
@@ -100,8 +107,9 @@ write_glibc_provenance() {
         printf 'glibc_source_version=%s\n' "$glibc_source_version"
         printf 'glibc_source=%s\n' "$glibc_source"
         printf 'compiler=%s\n' "$compiler"
-    } > "$tmp"
-    mv -f "$tmp" "$dest"
+    } > "$PROV_TMP"
+    mv -fT "$PROV_TMP" "$dest"
+    PROV_TMP=""
 }
 
 stage_license_notices() {

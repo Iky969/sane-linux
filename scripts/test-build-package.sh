@@ -703,86 +703,257 @@ test_busybox_static_elf() {
 
     setup_scratch_repo "$tdir/repo" "busybox"
     local bb_script="$tdir/repo/packages/busybox/build.sh"
+    local scratch_pkg="$tdir/repo/packages/busybox"
+    local sidecar="$scratch_pkg/.META/glibc-provenance"
 
-    # Case A: Dynamic binary rejection (host gcc creates dynamic binary with PT_INTERP)
+    local rc err fixture_sha
+    write_fixture_sidecar() {
+        local target="$1" sha glibc src
+        sha="$(sha256sum "$target" | cut -d' ' -f1)"
+        glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+        [ -n "$glibc" ] || glibc="2.0-fixture"
+        src="https://sources.debian.org/src/glibc/${glibc}/"
+        cat > "${target}.glibc-provenance" <<EOF
+variant=host-rebuild
+binary_path=packages/busybox/x/bin/busybox
+sha256=$sha
+glibc_version=$glibc
+glibc_distro=test-host
+glibc_source_package=glibc
+glibc_source_version=$glibc
+glibc_source=$src
+compiler=test fixture compiler
+EOF
+        chmod 0644 "${target}.glibc-provenance"
+    }
+
+    # Case A: Dynamic binary rejection (host gcc creates dynamic binary with PT_INTERP).
+    # Give it valid matching provenance so the rejection comes from the ELF check,
+    # not from the explicit-binary provenance gate.
     cat > "$tdir/dyn.c" <<'EOF'
 int main(void) { return 0; }
 EOF
     gcc "$tdir/dyn.c" -o "$tdir/dynamic_bin"
-
-    if BUSYBOX_BIN="$tdir/dynamic_bin" "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder accepted dynamically linked binary"
+    write_fixture_sidecar "$tdir/dynamic_bin"
+    rc=0
+    err="$(BUSYBOX_BIN="$tdir/dynamic_bin" "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -q 'not a statically linked ELF binary'; then
+        test_fail "BusyBox ELF verification" "dynamic binary was not rejected by the static ELF check (rc=$rc): $err"
         return
     fi
 
-    # Case B: Non-ELF executable rejection (shell script)
+    # Case B: Non-ELF executable rejection (shell script), also with matching
+    # provenance so the ELF check is what rejects it.
     cat > "$tdir/fake_bb.sh" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
     chmod 755 "$tdir/fake_bb.sh"
-
-    if BUSYBOX_BIN="$tdir/fake_bb.sh" "$bb_script" "$odir" >/dev/null 2>&1; then
-        test_fail "BusyBox ELF verification" "BusyBox builder accepted non-ELF script"
+    write_fixture_sidecar "$tdir/fake_bb.sh"
+    rc=0
+    err="$(BUSYBOX_BIN="$tdir/fake_bb.sh" "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -q 'not a statically linked ELF binary'; then
+        test_fail "BusyBox ELF verification" "non-ELF script was not rejected by the static ELF check (rc=$rc): $err"
         return
     fi
 
-    # Case C: Valid static binary acceptance + P1-19 applet symlinks check
-    local valid_bb="$REPO_ROOT/packages/busybox/x/bin/busybox"
-    [ -x "$valid_bb" ] || valid_bb="/bin/busybox"
-    if [ -x "$valid_bb" ]; then
-        if ! BUSYBOX_BIN="$valid_bb" "$bb_script" "$odir" >/dev/null 2>&1; then
-            test_fail "BusyBox ELF verification" "BusyBox builder rejected valid static busybox"
+    # BB_VERSION is used in build/cache paths; reject traversal before it can
+    # reach a cleanup path, and require the specific diagnostic.
+    mkdir -p "$tdir/repo/sentinel"
+    printf 'sentinel\n' > "$tdir/repo/sentinel/keep"
+    rc=0
+    err="$(BB_VERSION=../../../sentinel BUSYBOX_BIN="$tdir/dynamic_bin" \
+       "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || \
+       ! printf '%s\n' "$err" | grep -q "BB_VERSION must be a plain version string" || \
+       [ ! -f "$tdir/repo/sentinel/keep" ]; then
+        test_fail "BusyBox ELF verification" "traversal BB_VERSION was not rejected before cleanup (rc=$rc): $err"
+        return
+    fi
+
+    # Static fixture that implements the two BusyBox interfaces the recipe
+    # validates: `--list` advertises flock and the embedded version string is
+    # discoverable for package metadata.
+    cat > "$tdir/bb_fixture.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+static const char busybox_version[] = "BusyBox v1.36.1 (source fixture)";
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--list") == 0) {
+        puts("ash");
+        puts("flock");
+        return 0;
+    }
+    puts(busybox_version);
+    return 0;
+}
+EOF
+    if ! gcc -static "$tdir/bb_fixture.c" -o "$tdir/busybox-static" 2>/dev/null; then
+        printf '[SKIP] BusyBox static fixtures (gcc -static unsupported)\n'
+        return
+    fi
+    fixture_sha="$(sha256sum "$tdir/busybox-static" | cut -d' ' -f1)"
+
+    # Case C: Static BusyBox without the flock applet must be rejected by the
+    # flock check even with matching provenance (spm relies on flock for locking).
+    cat > "$tdir/bb_noflock.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+static const char busybox_version[] = "BusyBox v1.36.1 (no flock fixture)";
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--list") == 0) {
+        puts("ash");
+        return 0;
+    }
+    puts(busybox_version);
+    return 0;
+}
+EOF
+    gcc -static "$tdir/bb_noflock.c" -o "$tdir/busybox-noflock"
+    write_fixture_sidecar "$tdir/busybox-noflock"
+    rc=0
+    err="$(BUSYBOX_BIN="$tdir/busybox-noflock" "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -q 'lacks the flock applet'; then
+        test_fail "BusyBox ELF verification" "binary without flock was not rejected by the flock check (rc=$rc): $err"
+        return
+    fi
+
+    # Case C2: an external BUSYBOX_BIN without digest-matching build-time
+    # provenance must be rejected instead of receiving fabricated host metadata.
+    rc=0
+    err="$(BUSYBOX_BIN="$tdir/busybox-static" "$bb_script" "$odir" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -q 'cannot attribute build provenance'; then
+        test_fail "BusyBox ELF verification" "unattributed external binary was not rejected by the provenance gate (rc=$rc): $err"
+        return
+    fi
+    local fixture_glibc fixture_source
+    fixture_glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+    [ -n "$fixture_glibc" ] || fixture_glibc="2.0-fixture"
+    fixture_source="https://sources.debian.org/src/glibc/${fixture_glibc}/"
+    cat > "$tdir/busybox-static.glibc-provenance" <<EOF
+variant=host-rebuild
+binary_path=packages/busybox/x/bin/busybox
+sha256=$fixture_sha
+glibc_version=$fixture_glibc
+glibc_distro=test-host
+glibc_source_package=glibc
+glibc_source_version=$fixture_glibc
+glibc_source=$fixture_source
+compiler=test fixture compiler
+EOF
+    chmod 0644 "$tdir/busybox-static.glibc-provenance"
+    cp "$tdir/busybox-static.glibc-provenance" "$tdir/busybox-static.valid-provenance"
+    sed 's|^glibc_source=.*|glibc_source=SOURCE-OFFER.md#missing-anchor|' \
+        "$tdir/busybox-static.valid-provenance" > "$tdir/busybox-static.glibc-provenance"
+    if BUSYBOX_BIN="$tdir/busybox-static" "$bb_script" "$odir" >/dev/null 2>&1; then
+        test_fail "BusyBox ELF verification" "BusyBox builder accepted cached provenance with a missing SOURCE-OFFER anchor"
+        return
+    fi
+    cp "$tdir/busybox-static.valid-provenance" "$tdir/busybox-static.glibc-provenance"
+
+    # Case D: Valid static binary acceptance, P1-19 applet symlinks, clean
+    # generated metadata and reuse of the matching build-time sidecar.
+    if ! BUSYBOX_BIN="$tdir/busybox-static" "$bb_script" "$odir" >/dev/null 2>&1; then
+        test_fail "BusyBox ELF verification" "BusyBox builder rejected valid static busybox"
+        return
+    fi
+    local bb_pkg="$odir/busybox-1.36.1-1-x86_64.spm.tar.xz"
+    if [ ! -f "$bb_pkg" ]; then
+        test_fail "BusyBox ELF verification" "BusyBox builder produced no busybox-1.36.1-1 package archive"
+        return
+    fi
+    local bb_files
+    bb_files="$(tar -xOf "$bb_pkg" ./.META/files)"
+    for req_applet in bin/stty bin/sha256sum bin/gzip bin/mountpoint bin/awk bin/mktemp bin/flock; do
+        if ! printf '%s\n' "$bb_files" | grep -qx "$req_applet"; then
+            test_fail "BusyBox ELF verification" "Missing required symlink '$req_applet' in built busybox package"
             return
         fi
-        local bb_pkg="$odir/busybox-1.37.0-1-x86_64.spm.tar.xz"
-        local bb_files
-        bb_files="$(tar -xOf "$bb_pkg" ./.META/files)"
-        for req_applet in bin/stty bin/sha256sum bin/gzip bin/mountpoint bin/awk bin/mktemp; do
-            if ! printf '%s\n' "$bb_files" | grep -qx "$req_applet"; then
-                test_fail "BusyBox ELF verification" "Missing required symlink '$req_applet' in built busybox package"
+    done
+    if [ ! -f "$sidecar" ] || [ -L "$sidecar" ]; then
+        test_fail "BusyBox ELF verification" "BusyBox recipe did not generate a regular .META/glibc-provenance"
+        return
+    fi
+    if [ "$(stat -c '%a' "$sidecar" 2>/dev/null || stat -f '%Lp' "$sidecar")" != "644" ]; then
+        test_fail "BusyBox ELF verification" "BusyBox provenance sidecar mode is not 0644"
+        return
+    fi
+    if ! grep -qx 'variant=host-rebuild' "$sidecar" || \
+       ! grep -qx "sha256=$fixture_sha" "$sidecar" || \
+       ! grep -qx 'binary_path=packages/busybox/x/bin/busybox' "$sidecar" || \
+       ! cmp -s "$sidecar" "$tdir/busybox-static.glibc-provenance"; then
+        test_fail "BusyBox ELF verification" "BusyBox provenance sidecar does not match the selected fixture"
+        return
+    fi
+    if [ "$(tar -xOf "$bb_pkg" ./.META/glibc-provenance)" != "$(cat "$sidecar")" ]; then
+        test_fail "BusyBox ELF verification" "BusyBox archive sidecar differs from generated sidecar"
+        return
+    fi
+    if [ -n "$(find "$scratch_pkg/.META" -maxdepth 1 \( -name '*.tmp.*' -o -name 'glibc-provenance.tmp.*' \) -print -quit)" ]; then
+        test_fail "BusyBox ELF verification" "BusyBox recipe left temporary metadata files behind"
+        return
+    fi
+
+    # Case E: A cached rootfs binary with a digest-matching sidecar is reused
+    # and keeps its original build-time provenance.
+    cp "$sidecar" "$tdir/original-sidecar"
+    cp "$tdir/busybox-static" "$tdir/repo/distro/rootfs/bin/busybox"
+    if ! env -u BUSYBOX_BIN "$bb_script" "$odir" >/dev/null 2>&1; then
+        test_fail "BusyBox ELF verification" "BusyBox builder failed to reuse cached rootfs binary with matching provenance"
+        return
+    fi
+    if ! cmp -s "$sidecar" "$tdir/original-sidecar"; then
+        test_fail "BusyBox ELF verification" "BusyBox builder rewrote provenance of an unchanged cached binary"
+        return
+    fi
+
+    # Case F: source-built BusyBox gets matching version/description metadata
+    # instead of inheriting the prebuilt Ubuntu 1.37.0 label.
+    local src_manifest src_desc
+    src_manifest="$(tar -xOf "$bb_pkg" ./.META/package)"
+    src_desc="$(printf '%s\n' "$src_manifest" | sed -n 's/^description=//p')"
+    if ! printf '%s\n' "$src_manifest" | grep -qx 'version=1.36.1'; then
+        test_fail "BusyBox ELF verification" "Source-built BusyBox manifest did not record version=1.36.1"
+        return
+    fi
+    if ! grep -q 'BusyBox 1.36.1' <<< "$src_desc" || \
+       grep -q 'Ubuntu 1:1.37.0' <<< "$src_desc"; then
+        test_fail "BusyBox ELF verification" "Source-built BusyBox description still claims Ubuntu 1.37.0: $src_desc"
+        return
+    fi
+    if grep -q 'Ubuntu 1:1.37.0-7ubuntu1' <<< "$src_manifest"; then
+        test_fail "BusyBox ELF verification" "Source-built BusyBox manifest leaked prebuilt Ubuntu description"
+        return
+    fi
+
+    # Case G: the explicit BUSYBOX_MODE=prebuilt path is covered too. The
+    # published Ubuntu prebuilt lacks flock, so it must be rejected rather
+    # than packaged as a broken guest shell. Uses a fresh scratch tree so the
+    # cached rootfs fixture above cannot satisfy the selection first.
+    local prebuilt_tar="$REPO_ROOT/distro/cache/prebuilt/sane-packages-prebuilt-v1.2.1.tar.xz"
+    if [ -f "$prebuilt_tar" ]; then
+        setup_scratch_repo "$tdir/repo-prebuilt" "busybox"
+        if tar -xJOf "$prebuilt_tar" packages/busybox/x/bin/busybox \
+                > "$tdir/repo-prebuilt/packages/busybox/x/bin/busybox" 2>/dev/null; then
+            chmod 0755 "$tdir/repo-prebuilt/packages/busybox/x/bin/busybox"
+            if env -u BUSYBOX_BIN BUSYBOX_MODE=prebuilt \
+                    "$tdir/repo-prebuilt/packages/busybox/build.sh" "$odir" \
+                    > "$tdir/prebuilt.out" 2>&1; then
+                test_fail "BusyBox ELF verification" "explicit prebuilt mode accepted the flock-less published BusyBox"
                 return
             fi
-        done
-    fi
-
-    # Case D: source-built BusyBox gets matching version/description metadata
-    # instead of inheriting the prebuilt Ubuntu 1.37.0 label.
-    cat > "$tdir/bb_source_fixture.c" <<'EOF'
-static const char busybox_version[] = "BusyBox v1.36.1 (source fixture)";
-int main(void) { return busybox_version[0] == 0; }
-EOF
-    if gcc -static "$tdir/bb_source_fixture.c" -o "$tdir/busybox-source" 2>/dev/null; then
-        if ! BUSYBOX_BIN="$tdir/busybox-source" "$bb_script" "$odir" >/dev/null 2>&1; then
-            test_fail "BusyBox ELF verification" "BusyBox builder rejected source-built static fixture"
-            return
-        fi
-        local src_pkg="$odir/busybox-1.36.1-1-x86_64.spm.tar.xz"
-        if [ ! -f "$src_pkg" ]; then
-            test_fail "BusyBox ELF verification" "Source-built BusyBox package was not named busybox-1.36.1"
-            return
-        fi
-        local src_manifest src_desc
-        src_manifest="$(tar -xOf "$src_pkg" ./.META/package)"
-        src_desc="$(printf '%s\n' "$src_manifest" | sed -n 's/^description=//p')"
-        if ! printf '%s\n' "$src_manifest" | grep -qx 'version=1.36.1'; then
-            test_fail "BusyBox ELF verification" "Source-built BusyBox manifest did not record version=1.36.1"
-            return
-        fi
-        if ! grep -q 'BusyBox 1.36.1' <<< "$src_desc" || \
-           grep -q 'Ubuntu 1:1.37.0' <<< "$src_desc"; then
-            test_fail "BusyBox ELF verification" "Source-built BusyBox description still claims Ubuntu 1.37.0: $src_desc"
-            return
-        fi
-        if grep -q 'Ubuntu 1:1.37.0-7ubuntu1' <<< "$src_manifest"; then
-            test_fail "BusyBox ELF verification" "Source-built BusyBox manifest leaked prebuilt Ubuntu description"
-            return
+            if ! grep -q 'lacks the flock applet' "$tdir/prebuilt.out"; then
+                test_fail "BusyBox ELF verification" "explicit prebuilt mode failed for an unexpected reason: $(cat "$tdir/prebuilt.out")"
+                return
+            fi
+        else
+            printf '[SKIP] prebuilt BusyBox fixture (published prebuilt asset cache unavailable)\n'
         fi
     else
-        printf '[SKIP] BusyBox source-built metadata fixture (gcc -static unsupported)\n'
+        printf '[SKIP] prebuilt BusyBox fixture (published prebuilt asset cache unavailable)\n'
     fi
 
-    test_pass "BusyBox static ELF verification, applet symlinks, variant metadata, and dynamic binary rejection (fail-closed)"
+    test_pass "BusyBox static ELF verification, flock enforcement, applet symlinks, variant metadata, and build-time provenance"
 }
 
 # -----------------------------------------------------------------------------
@@ -1260,33 +1431,93 @@ test_ninit_package_legal_and_provenance() {
     local recipe="$tdir/repo/packages/ninit/build.sh"
     local scratch_pkg="$tdir/repo/packages/ninit"
     local pkg="$odir/ninit-1.2.0-2-x86_64.spm.tar.xz"
+    local prebuilt_sha="dcf7b220fec34d5020dd2a7e778014079d65507a275c5ba722db42270e5e5838"
 
-    # Prebuilt variant: the published binary must keep variant=prebuilt.
-    cp -a "$REPO_ROOT/packages/ninit/x/sbin/init" "$tdir/repo/ninit"
+    # Host-rebuild fixture: a static binary produced by this host's toolchain
+    # must record variant=host-rebuild and the exact built payload digest.
+    cat > "$tdir/host_ninit.c" <<'EOF'
+int main(void) { return 0; }
+EOF
+    gcc -static "$tdir/host_ninit.c" -o "$tdir/repo/ninit"
     if ! "$recipe" "$odir" >/dev/null 2>&1; then
-        test_fail "ninit package legal" "ninit recipe failed for the prebuilt fixture"
+        test_fail "ninit package legal" "ninit recipe failed for the host-rebuild fixture"
         return
     fi
     if [ ! -f "$pkg" ]; then
         test_fail "ninit package legal" "ninit package archive missing"
         return
     fi
-    if ! grep -qx 'variant=prebuilt' "$scratch_pkg/.META/glibc-provenance"; then
-        test_fail "ninit package legal" "prebuilt ninit sidecar is not variant=prebuilt"
+    local host_sidecar host_bin_sha
+    host_sidecar="$(cat "$scratch_pkg/.META/glibc-provenance")"
+    if ! printf '%s\n' "$host_sidecar" | grep -qx 'variant=host-rebuild'; then
+        test_fail "ninit package legal" "host-rebuild ninit sidecar is not variant=host-rebuild"
         return
     fi
-    local prebuilt_sha meta_sidecar payload_sidecar
-    prebuilt_sha="$(sha256sum "$REPO_ROOT/packages/ninit/x/sbin/init" | cut -d' ' -f1)"
-    if ! grep -qx "sha256=$prebuilt_sha" "$scratch_pkg/.META/glibc-provenance"; then
-        test_fail "ninit package legal" "prebuilt ninit sidecar sha256 does not match the prebuilt binary"
+    if [ "$(stat -c '%a' "$scratch_pkg/.META/glibc-provenance" 2>/dev/null || stat -f '%Lp' "$scratch_pkg/.META/glibc-provenance")" != "644" ]; then
+        test_fail "ninit package legal" "ninit provenance sidecar mode is not 0644"
         return
     fi
-    meta_sidecar="$(tar -xOf "$pkg" ./.META/glibc-provenance)"
-    payload_sidecar="$(tar -xOf "$pkg" ./x/usr/share/doc/sane-linux/ninit-glibc-provenance.txt)"
-    if [ "$meta_sidecar" != "$payload_sidecar" ]; then
-        test_fail "ninit package legal" "ninit payload provenance copy differs from .META/glibc-provenance"
+    host_bin_sha="$(sha256sum "$scratch_pkg/x/sbin/init" | cut -d' ' -f1)"
+    if ! printf '%s\n' "$host_sidecar" | grep -qx "sha256=$host_bin_sha"; then
+        test_fail "ninit package legal" "host-rebuild sidecar sha256 does not match rebuilt payload"
         return
     fi
+    if printf '%s\n' "$host_sidecar" | grep -q "^sha256=$prebuilt_sha$"; then
+        test_fail "ninit package legal" "host-rebuild sidecar reused the prebuilt sha256"
+        return
+    fi
+    if ! printf '%s\n' "$host_sidecar" | grep -qE '^glibc_version=.+$' || \
+       ! printf '%s\n' "$host_sidecar" | grep -qE '^glibc_source=(https://|http://|SOURCE-OFFER\.md#)'; then
+        test_fail "ninit package legal" "host-rebuild sidecar lacks glibc version/source: $host_sidecar"
+        return
+    fi
+    if [ "$(tar -xOf "$pkg" ./x/usr/share/doc/sane-linux/ninit-glibc-provenance.txt)" != "$host_sidecar" ]; then
+        test_fail "ninit package legal" "host-rebuild payload provenance differs from sidecar"
+        return
+    fi
+    if [ -n "$(find "$scratch_pkg/.META" -maxdepth 1 -name '*.tmp.*' -print -quit)" ]; then
+        test_fail "ninit package legal" "ninit recipe left temporary metadata files behind"
+        return
+    fi
+
+    # Prebuilt fixture extracted from the published prebuilt asset cache
+    # (explicit scratch fixture; the recipe's package tree is independent of
+    # whatever payload may currently be in the working tree).
+    local prebuilt_tar="$REPO_ROOT/distro/cache/prebuilt/sane-packages-prebuilt-v1.2.1.tar.xz"
+    local prebuilt_bin="$tdir/prebuilt-ninit"
+    local have_prebuilt=0
+    if [ -f "$prebuilt_tar" ] && \
+       tar -xJOf "$prebuilt_tar" packages/ninit/x/sbin/init > "$prebuilt_bin" 2>/dev/null; then
+        chmod 0755 "$prebuilt_bin"
+        if [ "$(sha256sum "$prebuilt_bin" | cut -d' ' -f1)" = "$prebuilt_sha" ]; then
+            have_prebuilt=1
+        fi
+    fi
+    if [ "$have_prebuilt" -eq 1 ]; then
+        cp "$prebuilt_bin" "$tdir/repo/ninit"
+        if ! "$recipe" "$odir" >/dev/null 2>&1; then
+            test_fail "ninit package legal" "ninit recipe failed for the prebuilt fixture"
+            return
+        fi
+        if ! grep -qx 'variant=prebuilt' "$scratch_pkg/.META/glibc-provenance"; then
+            test_fail "ninit package legal" "prebuilt ninit sidecar is not variant=prebuilt"
+            return
+        fi
+        if ! grep -qx "sha256=$prebuilt_sha" "$scratch_pkg/.META/glibc-provenance"; then
+            test_fail "ninit package legal" "prebuilt ninit sidecar sha256 does not match the prebuilt binary"
+            return
+        fi
+        local meta_sidecar payload_sidecar
+        meta_sidecar="$(tar -xOf "$pkg" ./.META/glibc-provenance)"
+        payload_sidecar="$(tar -xOf "$pkg" ./x/usr/share/doc/sane-linux/ninit-glibc-provenance.txt)"
+        if [ "$meta_sidecar" != "$payload_sidecar" ]; then
+            test_fail "ninit package legal" "ninit payload provenance copy differs from .META/glibc-provenance"
+            return
+        fi
+    else
+        printf '[SKIP] prebuilt ninit fixture (published prebuilt asset cache unavailable)\n'
+    fi
+
     local doc_rel
     for doc_rel in LICENSE NOTICE THIRD_PARTY_LICENSES.md SOURCE-OFFER.md; do
         if ! tar -xOf "$pkg" "./x/usr/share/doc/sane-linux/$doc_rel" | \
@@ -1343,50 +1574,7 @@ test_ninit_package_legal_and_provenance() {
         return
     fi
 
-    # Host-rebuild variant: sidecar must record the actual built payload and
-    # host glibc source, never the prebuilt metadata unchanged.
-    cat > "$tdir/host_ninit.c" <<'EOF'
-int main(void) { return 0; }
-EOF
-    gcc -static "$tdir/host_ninit.c" -o "$tdir/repo/ninit"
-    local host_odir="$tdir/out-host"
-    mkdir -p "$host_odir"
-    if ! "$recipe" "$host_odir" >/dev/null 2>&1; then
-        test_fail "ninit package legal" "ninit recipe failed for the host-rebuild fixture"
-        return
-    fi
-    local host_pkg="$host_odir/ninit-1.2.0-2-x86_64.spm.tar.xz"
-    if [ ! -f "$host_pkg" ]; then
-        test_fail "ninit package legal" "host-rebuild ninit package archive missing"
-        return
-    fi
-    local host_sidecar
-    host_sidecar="$(cat "$scratch_pkg/.META/glibc-provenance")"
-    if ! printf '%s\n' "$host_sidecar" | grep -qx 'variant=host-rebuild'; then
-        test_fail "ninit package legal" "host-rebuild ninit sidecar is not variant=host-rebuild"
-        return
-    fi
-    local host_bin_sha
-    host_bin_sha="$(sha256sum "$tdir/repo/packages/ninit/x/sbin/init" | cut -d' ' -f1)"
-    if ! printf '%s\n' "$host_sidecar" | grep -qx "sha256=$host_bin_sha"; then
-        test_fail "ninit package legal" "host-rebuild sidecar sha256 does not match rebuilt payload"
-        return
-    fi
-    if printf '%s\n' "$host_sidecar" | grep -q "^sha256=$prebuilt_sha$"; then
-        test_fail "ninit package legal" "host-rebuild sidecar reused the prebuilt sha256"
-        return
-    fi
-    if ! printf '%s\n' "$host_sidecar" | grep -qE '^glibc_version=.+$' || \
-       ! printf '%s\n' "$host_sidecar" | grep -qE '^glibc_source=(https://|http://|SOURCE-OFFER\.md#)'; then
-        test_fail "ninit package legal" "host-rebuild sidecar lacks glibc version/source: $host_sidecar"
-        return
-    fi
-    if [ "$(tar -xOf "$host_pkg" ./x/usr/share/doc/sane-linux/ninit-glibc-provenance.txt)" != "$host_sidecar" ]; then
-        test_fail "ninit package legal" "host-rebuild payload provenance differs from sidecar"
-        return
-    fi
-
-    test_pass "standalone ninit package bundles legal docs and accurate prebuilt/host-rebuild provenance"
+    test_pass "standalone ninit package bundles legal docs and accurate build-time prebuilt/host-rebuild provenance"
 }
 
 # -----------------------------------------------------------------------------

@@ -276,7 +276,6 @@ def test_license_compliance_artifacts() -> str | None:
         "licenses/glibc-2.43-COPYRIGHT.txt",
         "licenses/README.md",
         "licenses/allowlist.json",
-        "packages/ninit/.META/glibc-provenance",
     )
     for rel in required_files:
         if not (ROOT / rel).is_file():
@@ -355,8 +354,12 @@ def test_license_compliance_artifacts() -> str | None:
     if re.search(r"^\| `(?:MIT|ISC|BSD-2-Clause|BSD-3-Clause)\.txt` \|", readme, re.M):
         return "licenses/README.md still lists a removed SPDX placeholder as a bundled file"
 
-    if "version=1.37.0" not in (ROOT / "packages/busybox/.META/package").read_text():
-        return "packages/busybox/.META/package does not record BusyBox 1.37.0"
+    bb_meta = (ROOT / "packages/busybox/.META/package").read_text()
+    bb_fields = dict(line.split("=", 1) for line in bb_meta.splitlines() if "=" in line)
+    if bb_fields.get("version") != "1.36.1":
+        return "packages/busybox/.META/package does not record the source-built BusyBox 1.36.1"
+    if "Ubuntu 1:1.37.0" in bb_meta:
+        return "packages/busybox/.META/package still claims the flock-less Ubuntu 1.37.0 prebuilt"
     if "version=20260816ubuntu0.26.04.2" not in \
             (ROOT / "packages/ca-certificates/.META/package").read_text():
         return "packages/ca-certificates/.META/package has the wrong version"
@@ -441,36 +444,23 @@ def test_license_compliance_artifacts() -> str | None:
 
 
 def test_ninit_glibc_provenance_validation() -> str | None:
-    """Prebuilt and host-rebuilt ninit provenance must stay distinct and validated."""
-    sidecar_rel = "packages/ninit/.META/glibc-provenance"
-    sidecar_text = (ROOT / sidecar_rel).read_text()
-    fields = {}
-    for line in sidecar_text.splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
-            fields[key] = value
+    """Build-time provenance sidecars stay optional at docs time and are validated when present."""
+    if "packages/*/.META/glibc-provenance" not in (ROOT / ".gitignore").read_text():
+        return ".gitignore does not exclude generated packages/*/.META/glibc-provenance sidecars"
     entries = json.loads((ROOT / "licenses/allowlist.json").read_text())
-    ninit_entries = [
-        entry for entry in entries
-        if entry.get("path") == "packages/ninit/x/sbin/init"
-    ]
-    if not ninit_entries:
-        return "licenses/allowlist.json has no ninit entry"
-    ninit_entry = ninit_entries[0]
-    if fields.get("variant") != "prebuilt":
-        return "committed ninit glibc provenance is not variant=prebuilt"
-    if fields.get("sha256") != ninit_entry.get("prebuilt_sha256"):
-        return "ninit sidecar sha256 does not match allowlist prebuilt_sha256"
-    if fields.get("glibc_version") != ninit_entry["static_glibc"]["version"]:
-        return "ninit sidecar glibc_version does not match allowlist static_glibc.version"
-    init_bin = ROOT / "packages/ninit/x/sbin/init"
-    if init_bin.is_file():
-        actual = hashlib.sha256(init_bin.read_bytes()).hexdigest()
-        if fields.get("sha256") != actual:
-            return "ninit sidecar sha256 does not match packages/ninit/x/sbin/init"
+    for path, sidecar_rel in (
+            ("packages/ninit/x/sbin/init", "packages/ninit/.META/glibc-provenance"),
+            ("packages/busybox/x/bin/busybox", "packages/busybox/.META/glibc-provenance")):
+        matching = [entry for entry in entries if entry.get("path") == path]
+        if not matching:
+            return f"licenses/allowlist.json has no entry for {path}"
+        if matching[0].get("glibc_provenance") != sidecar_rel:
+            return f"licenses/allowlist.json {path} does not name {sidecar_rel}"
+        if not matching[0].get("prebuilt_sha256"):
+            return f"licenses/allowlist.json {path} has no prebuilt_sha256"
     for rel in ("NOTICE", "THIRD_PARTY_LICENSES.md", "SOURCE-OFFER.md"):
         if "glibc-provenance" not in (ROOT / rel).read_text():
-            return f"{rel} does not document the ninit glibc-provenance sidecar"
+            return f"{rel} does not document the glibc-provenance sidecar"
     if 'id="build-host-glibc-source"' not in (ROOT / "SOURCE-OFFER.md").read_text():
         return "SOURCE-OFFER.md is missing the build-host-glibc-source anchor"
 
@@ -503,9 +493,14 @@ def test_ninit_glibc_provenance_validation() -> str | None:
         def output(proc) -> str:
             return proc.stdout + proc.stderr
 
-        def run_case(sidecar: str, prebuilt_sha: str, payload: bytes = artifact):
+        def run_case(sidecar: str | None, prebuilt_sha: str,
+                     payload: bytes = artifact):
             artifact_path.write_bytes(payload)
-            sidecar_path.write_text(sidecar)
+            if sidecar is None:
+                if sidecar_path.exists():
+                    sidecar_path.unlink()
+            else:
+                sidecar_path.write_text(sidecar)
             allow_entry = {
                 "path": "packages/demo/x/bin/demo",
                 "license": "MIT + LGPL-2.1 (embedded static glibc)",
@@ -548,6 +543,42 @@ def test_ninit_glibc_provenance_validation() -> str | None:
                 f"compiler={compiler}\n"
             )
 
+        # Clean checkout / docs-only validation: no sidecar exists yet, and no
+        # ELF payload is scanned. Documentation checks must still pass.
+        if sidecar_path.exists():
+            sidecar_path.unlink()
+        clean_root = tmp / "clean"
+        clean_root.mkdir()
+        (tmp / "licenses/allowlist.json").write_text(json.dumps([{
+            "path": "packages/demo/x/bin/demo",
+            "license": "MIT + LGPL-2.1 (embedded static glibc)",
+            "source_ref": "fixture",
+            "glibc_provenance": "packages/demo/.META/glibc-provenance",
+            "prebuilt_sha256": artifact_digest,
+            "static_glibc": {
+                "package": "GNU C Library (glibc)",
+                "version": "2.43-2ubuntu2.9",
+                "source_ref": "fixture",
+                "relink_ref": "SOURCE-OFFER.md#relink-kit-offer",
+                "copyright_refs": ["licenses/LGPL-2.1.txt"],
+            },
+        }]))
+        docs_only = subprocess.run(
+            [
+                sys.executable, str(ROOT / "scripts/check-license-artifacts.py"),
+                "--repo-root", str(tmp), "--root", str(clean_root),
+                "--allowlist", "licenses/allowlist.json",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        if docs_only.returncode != 0:
+            return ("checker rejected docs-only validation without a build-time sidecar\n"
+                    + docs_only.stdout + docs_only.stderr)
+        missing_sidecar = run_case(None, artifact_digest)
+        if missing_sidecar.returncode == 0 or \
+                "glibc provenance sidecar is missing" not in output(missing_sidecar):
+            return "checker accepted a scanned ELF without its build-time provenance sidecar"
         valid_prebuilt = run_case(sidecar("prebuilt", artifact_digest), artifact_digest)
         if valid_prebuilt.returncode != 0:
             return ("checker rejected a valid prebuilt ninit provenance fixture\n"
@@ -919,6 +950,57 @@ def test_make_command_parsing() -> str | None:
     return None
 
 
+def test_image_boot_archive_links() -> str | None:
+    """Archived boot reports link to the console logs produced by the same run."""
+    with tempfile.TemporaryDirectory(prefix="sane-boot-archive-") as tmp_name:
+        tmp = Path(tmp_name)
+        distro = tmp / "distro"
+        report_dir = tmp / "report"
+        fakebin = tmp / "bin"
+        distro.mkdir()
+        report_dir.mkdir()
+        fakebin.mkdir()
+        image = distro / "test.img"
+        image.write_bytes(b"\0" * 4096)
+        fake_qemu = fakebin / "qemu-system-x86_64"
+        fake_qemu.write_text("#!/bin/sh\nexit 0\n")
+        fake_qemu.chmod(0o755)
+        env = os.environ.copy()
+        env["DISTRO_DIR"] = str(distro)
+        env["REPORT_DIR"] = str(report_dir)
+        env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        proc = subprocess.run(
+            ["bash", str(ROOT / "scripts/test-image-boot.sh"),
+             "--image", str(image), "--bios"],
+            env=env, text=True, capture_output=True, timeout=30,
+        )
+        reports = sorted(report_dir.glob("boot-test-report-*.md"))
+        if len(reports) != 1:
+            return (f"expected one timestamped boot report, found {[p.name for p in report_dir.iterdir()]}"
+                    f"\n{proc.stdout}{proc.stderr}")
+        report_text = reports[0].read_text()
+        links = re.findall(r"\]\(\./([^)]+)\)", report_text)
+        if len(links) < 2:
+            return f"boot report does not contain console log links\n{report_text}"
+        for link in links:
+            if link in ("qemu-image-console-bios.log", "qemu-image-console-uefi.log"):
+                return f"boot report links to a stale static console log: {link}"
+            if not (report_dir / link).is_file():
+                return f"boot report links to missing console log: {link}"
+        if not any(name.startswith("qemu-image-console-bios-") for name in links):
+            return f"boot report BIOS link is not timestamped: {links}"
+        if not any(name.startswith("qemu-image-console-uefi-") for name in links):
+            return f"boot report UEFI link is not timestamped: {links}"
+
+    archive_dir = ROOT / "doc/archives"
+    for md in sorted(archive_dir.glob("*.md")):
+        text = md.read_text(errors="replace")
+        for target in re.findall(r"\]\(\./([^)]+)\)", text):
+            if not (md.parent / target).exists():
+                return f"{md.name} links to missing archive file: ./{target}"
+    return None
+
+
 def main() -> int:
     tests = [
         ("static gate rejects missing artifact and accepts a static build", test_static_gate),
@@ -927,10 +1009,11 @@ def main() -> int:
         ("installer boot check uses KVM host CPU or TCG -cpu max", test_installer_boot_uses_cpu_compatible_qemu_args),
         ("third-party license notice covers bundled components", test_third_party_licenses),
         ("license compliance artifacts cover static glibc and fail closed", test_license_compliance_artifacts),
-        ("ninit glibc provenance keeps prebuilt and host-rebuild validated and distinct", test_ninit_glibc_provenance_validation),
+        ("glibc provenance sidecars are build-time only and keep prebuilt/host-rebuild validated and distinct", test_ninit_glibc_provenance_validation),
         ("installer license notice preflight runs before partitioning", test_installer_license_preflight_order),
         ("security policy covers all components and freezes SPM signing", test_security_scope_and_signing_freeze),
         ("documentation index and IPC list are current", test_docs_sync),
+        ("boot archive reports link to this run's timestamped console logs", test_image_boot_archive_links),
         ("community and dependabot files exist", test_community_files),
         ("image/rootfs CI jobs build a BusyBox with the flock applet", test_image_jobs_build_busybox_with_flock),
         ("static analysis and UBSan gates are configured", test_static_analysis_gates),

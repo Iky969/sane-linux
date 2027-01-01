@@ -1,0 +1,20 @@
+{
+    "InstanceId": "i-0bac17cbb07c0d439",
+    "InstanceType": "m7i-flex.large",
+    "ImageId": "ami-04ccd752e0917a978",
+    "AvailabilityZone": "ap-southeast-2a",
+    "PublicIpAddress": "15.135.244.209",
+    "KeyName": "sane-kvm-131-20270101T170253Z",
+    "SecurityGroups": [
+        {
+            "GroupId": "sg-0f3683965b9652725",
+            "GroupName": "sane-kvm-131-20270101T170253Z"
+        }
+    ],
+    "CpuOptions": {
+        "CoreCount": 1,
+        "ThreadsPerCore": 2,
+        "NestedVirtualization": "enabled"
+    },
+    "LaunchTime": "2027-01-01T17:03:05+00:00"
+}

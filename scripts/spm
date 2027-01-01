@@ -11,8 +11,12 @@
 #   spm list [--root <path>]
 #   spm info <pkg-name> [--root <path>]
 #   spm query <path> [--root <path>]
-#   spm install <pkg.spm.tar.xz> [--root <path>]
+#   spm install <pkg.spm.tar.xz>... [--root <path>]
 #   spm remove <pkg-name> [--root <path>]
+#   spm plan [--index FILE] <sane-base snapshot archives...>
+#   spm upgrade [--resume] [--abort] [--allow-downgrade] [--index FILE] <archives...>
+#   spm status
+#   spm world [list|add <pkg>|remove <pkg>|report]
 
 set -eu
 export LC_ALL=C
@@ -41,8 +45,17 @@ Subcommands:
   query <path>             Find which package provides a given file path
   install <archive>...     Install one or more .spm packages atomically with constraint resolution
   remove <pkg-name>        Safely remove a package and clean empty directories bottom-up
+  plan [--index FILE] <archives...>
+                           Preview a sane-base generation upgrade plan (read-only)
+  upgrade [--resume] [--allow-downgrade] [--index FILE] <archives...>
+                           Create/apply a persisted sane-base generation upgrade plan
+  status                   Show installed sane-base, plan/mixed-generation, reboot and world state
+  world [list|add <pkg>|remove <pkg>|report]
+                           Inspect or explicitly edit /var/lib/spm/world; report orphan candidates
   recover                  Roll back interrupted transactions left by a crash
   validate-source <dir>    Read-only shared audit of a package source tree (x/ + .META)
+  snapshot-archives [--sane-base FILE] <dir>
+                           Print the sane-base closure archive paths from a local snapshot
   check-helper             Host-only: verify the host flock, durability helper and
                             dependency resolver helper resolve and run (takes no arguments;
                             --root/--force are ignored)
@@ -50,6 +63,7 @@ Subcommands:
 Options:
   -f, --force              Force removal past base/doas/dependent guards (may leave broken state)
   -r, --root <path>        Target system root directory (default: /)
+  --allow-downgrade        Allow exact-pin downgrades in an explicit install/upgrade target
   -h, --help               Show this help message and exit
   -v, --version            Display spm version
 EOF
@@ -58,6 +72,7 @@ EOF
 TARGET_ROOT=""
 SUBCOMMAND=""
 FORCE=false
+ALLOW_DOWNGRADE=false
 
 # Parse command line arguments preserving positional args for subcommand
 nargs=$#
@@ -68,6 +83,9 @@ while [ $nargs -gt 0 ]; do
     case "$arg" in
         -f|--force)
             FORCE=true
+            ;;
+        --allow-downgrade)
+            ALLOW_DOWNGRADE=true
             ;;
         --root)
             [ $nargs -ge 1 ] || die "Option '--root' requires an argument"
@@ -92,7 +110,7 @@ while [ $nargs -gt 0 ]; do
             printf 'spm 1.3.0 (S.A.N.E Package Manager)\n'
             exit 0
             ;;
-        init|list|info|query|install|remove|recover|validate-source|check-helper)
+        init|list|info|query|install|remove|plan|upgrade|status|world|recover|validate-source|snapshot-archives|check-helper)
             if [ -z "$SUBCOMMAND" ]; then
                 SUBCOMMAND="$arg"
             else
@@ -109,7 +127,7 @@ done
 
 is_locking_subcommand() {
     case "$1" in
-        init|list|info|query|install|remove|recover) return 0 ;;
+        init|list|info|query|install|remove|plan|upgrade|status|world|recover) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -140,7 +158,9 @@ fi
 # validate-source and check-helper subcommands. Other commands retain their
 # existing mkdir -p behavior.
 if [ -n "$TARGET_ROOT" ] && [ "$TARGET_ROOT" != "/" ] && \
-   [ "$SUBCOMMAND" != "validate-source" ] && [ "$SUBCOMMAND" != "check-helper" ]; then
+   [ "$SUBCOMMAND" != "validate-source" ] && \
+   [ "$SUBCOMMAND" != "snapshot-archives" ] && \
+   [ "$SUBCOMMAND" != "check-helper" ]; then
     mkdir -p "$TARGET_ROOT"
     TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd -P)"
     TARGET_ROOT="${TARGET_ROOT%/}"
@@ -153,10 +173,16 @@ INSTALLED_DIR="${SPM_DB_DIR}/installed"
 PROVIDERS_FILE="${SPM_DB_DIR}/providers"
 RDEPS_DIR="${SPM_DB_DIR}/rdeps"
 WORLD_FILE="${SPM_DB_DIR}/world"
+PLAN_DIR="${SPM_DB_DIR}/plan"
+PLAN_STATE="${PLAN_DIR}/state"
+PLAN_ACTIONS="${PLAN_DIR}/actions.tsv"
+REBOOT_REQUIRED_FILE="${SPM_DB_DIR}/reboot-required"
 STAGING_BASE="${SPM_DB_DIR}/staging"
 LOCK_FILE="${SPM_DB_DIR}/spm.lock"
 VALIDATE_SOURCE_TMP=""
 PLAN_TMP=""
+PLAN_WORK_DIR=""
+PLAN_NEW_DIR=""
 SPM_RESOLVE_TX_HELPER=""
 SPM_RESOLVE_AUTO_DIR=""
 SPM_RESOLVE_HELPER_RESOLVED=""
@@ -1251,6 +1277,9 @@ cleanup_all() {
 
     [ -z "$VALIDATE_SOURCE_TMP" ] || { rm -f "$VALIDATE_SOURCE_TMP"; VALIDATE_SOURCE_TMP=""; }
     [ -z "$PLAN_TMP" ] || { rm -rf "$PLAN_TMP"; PLAN_TMP=""; }
+    [ -z "$PLAN_WORK_DIR" ] || { rm -rf "$PLAN_WORK_DIR"; PLAN_WORK_DIR=""; }
+    [ -z "$PLAN_NEW_DIR" ] || { rm -rf "$PLAN_NEW_DIR"; PLAN_NEW_DIR=""; }
+    [ -z "$PLAN_VERIFY_DIR" ] || { rm -rf "$PLAN_VERIFY_DIR"; PLAN_VERIFY_DIR=""; }
     [ -z "${FSYNC_LIST:-}" ] || { rm -f "$FSYNC_LIST"; FSYNC_LIST=""; }
     rm -f "$SPM_DB_DIR"/.sorted_depth.$$ "$SPM_DB_DIR"/.sorted_depth.$$.sorted \
           "$SPM_DB_DIR"/.sorted_rem.$$ "$SPM_DB_DIR"/.dirs_rem.$$ 2>/dev/null || true
@@ -1588,7 +1617,9 @@ recover_interrupted_journals() {
             # retry. Once confirmed, the complete new state is kept. A durable
             # .rollback-done proves this .committed came from retiring a
             # completed rollback, so never turn it back into a kept commit.
+            local commit_kept=true
             if [ -e "$staging_dir/.rollback-done" ]; then
+                commit_kept=false
                 warn "Completed rollback found; finishing cleanup: $staging_dir"
             elif [ -e "$staging_dir/.commit-uncertain" ]; then
                 if fsync_exec_paths "$staging_dir/.committed" "$staging_dir"; then
@@ -1596,6 +1627,24 @@ recover_interrupted_journals() {
                     warn "Resolved uncertain commit decision as committed: $staging_dir"
                 else
                     warn "Commit decision still unresolved; staging retained: $staging_dir"
+                    FAILED_TX=$((FAILED_TX + 1))
+                    continue
+                fi
+            fi
+            if [ "$commit_kept" = true ] && [ -f "$staging_dir/.reboot-intent" ]; then
+                # The transaction committed: replay the reboot intent that was
+                # persisted inside the transaction before the commit sentinel.
+                # If recording fails, retain the staging tree: it holds the only
+                # remaining copy of the intent for a later recovery attempt.
+                local intent_pkg="" intent_full="" intent_failed=0
+                while IFS="$(printf '\t')" read -r intent_pkg intent_full || [ -n "$intent_pkg" ]; do
+                    [ -n "$intent_pkg" ] || continue
+                    if ! reboot_record_entry "$intent_pkg" "$intent_full"; then
+                        warn "could not replay reboot intent for $intent_pkg=$intent_full; staging retained"
+                        intent_failed=1
+                    fi
+                done < "$staging_dir/.reboot-intent"
+                if [ "$intent_failed" -eq 1 ]; then
                     FAILED_TX=$((FAILED_TX + 1))
                     continue
                 fi
@@ -2104,8 +2153,18 @@ verify_manifest_payload_parity() {
 
     [ ! -L "$staging_root/.META" ] || die "Archive metadata directory ./.META must not be a symlink"
     [ ! -L "$files_manifest" ] && [ -f "$files_manifest" ] || die "Archive missing metadata manifest .META/files"
-    [ -s "$files_manifest" ] || die "Metadata manifest .META/files is empty"
     [ ! -L "$staging_payload" ] && [ -d "$staging_payload" ] || die "Archive missing payload root ./x/"
+
+    local parity_type=""
+    parity_type="$(get_val "$staging_root/.META/package" "type")"
+    [ -n "$parity_type" ] || parity_type="package"
+    case "$parity_type" in
+        package) [ -s "$files_manifest" ] || die "Metadata manifest .META/files is empty" ;;
+        meta)
+            [ ! -s "$files_manifest" ] || die "Meta package .META/files must be empty (type=meta)"
+            ;;
+        *) die "Invalid package type '$parity_type' in manifest" ;;
+    esac
 
     while IFS= read -r fline || [ -n "$fline" ]; do
         validate_manifest_entry "$fline"
@@ -2568,6 +2627,7 @@ cmd_init() {
     # and empty index files up to the target-root boundary.
     fsync_db_layout_require "init layout"
     log "Initialized empty SPM database in $SPM_DB_DIR"
+    reboot_warn_if_pending
     release_lock
 }
 
@@ -2634,7 +2694,7 @@ cmd_info() {
     prepare_resolver_helper || \
         die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
 
-    local name version release arch description base deps epoch
+    local name version release arch description base deps epoch pkg_type generation
     name="$(get_val "$pmanifest" "name")"
     version="$(get_val "$pmanifest" "version")"
     release="$(get_val "$pmanifest" "release")"
@@ -2643,8 +2703,11 @@ cmd_info() {
     description="$(get_val "$pmanifest" "description")"
     base="$(get_val "$pmanifest" "base")"
     deps="$(get_val "$pmanifest" "dependencies")"
+    pkg_type="$(get_val "$pmanifest" "type")"
+    generation="$(get_val "$pmanifest" "generation")"
     [ -n "$release" ] || release="1"
     [ -n "$epoch" ] || epoch="0"
+    [ -n "$pkg_type" ] || pkg_type="package"
     case "$version" in
         *:*)
             epoch="${version%%:*}"
@@ -2664,6 +2727,10 @@ cmd_info() {
     printf 'Release: %s\n' "$release"
     printf 'Architecture: %s\n' "$arch"
     printf 'Base: %s\n' "$base"
+    printf 'Type: %s\n' "$pkg_type"
+    if [ -n "$generation" ]; then
+        printf 'Generation: %s\n' "$generation"
+    fi
     printf 'Description: %s\n' "$description"
     printf 'Dependencies: %s\n' "$deps"
 
@@ -2877,6 +2944,13 @@ inspect_archive_metadata() {
     pkg_arch="$(get_val "$workdir/package" "arch")"
     pkg_base="$(get_val "$workdir/package" "base")"
     pkg_desc="$(get_val "$workdir/package" "description")"
+    local pkg_type
+    pkg_type="$(get_val "$workdir/package" "type")"
+    [ -n "$pkg_type" ] || pkg_type="package"
+    case "$pkg_type" in
+        package|meta) ;;
+        *) die "Invalid package type '$pkg_type' (must be 'package' or 'meta')" ;;
+    esac
 
     [ -n "$pkg_name" ] || die "Manifest missing 'name'"
     [ -n "$raw_version" ] || die "Manifest missing 'version'"
@@ -2914,6 +2988,13 @@ inspect_archive_metadata() {
     esac
     [ "${#pkg_sha}" -eq 64 ] || die "Cannot compute SHA-256 of archive: $archive_file"
 
+    # Save the archive file list for closure ownership preflight.
+    if tar -tf "$archive_file" 2>/dev/null | grep -qxF './.META/files'; then
+        tar -xOf "$archive_file" ./.META/files > "$workdir/files" 2>/dev/null || : > "$workdir/files"
+    else
+        : > "$workdir/files"
+    fi
+
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$pkg_name" "$pkg_epoch" "$pkg_version" "$pkg_release" \
         "$pkg_arch" "$pkg_full" "$pkg_sha" > "$workdir/meta" || \
@@ -2939,7 +3020,9 @@ build_install_plan() {
         } < "$workdir/meta"
         printf 'candidate\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tok\n' \
             "$m_name" "$m_epoch" "$m_up" "$m_rel" "$m_arch" "$source" "$m_sha" >> "$input"
-        printf 'request\t%s=%s\n' "$m_name" "$m_full" >> "$input"
+        if [ -f "$PLAN_TMP/roots" ] && grep -qxF "$m_name" "$PLAN_TMP/roots"; then
+            printf 'request\t%s=%s\n' "$m_name" "$m_full" >> "$input"
+        fi
         while IFS= read -r dep || [ -n "$dep" ]; do
             [ -n "$dep" ] || continue
             printf 'cdep\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -2950,6 +3033,1464 @@ build_install_plan() {
     resolve_exec db-input "$INSTALLED_DIR" >> "$input" || exit 1
     resolve_exec resolve < "$input" > "$plan" || exit 1
     [ -s "$plan" ] || die "Dependency resolver produced an empty plan"
+}
+
+# ---------------------------------------------------------------------------
+# WORLD, REBOOT-REQUIRED AND PERSISTED UPGRADE PLAN (#122/#124)
+# ---------------------------------------------------------------------------
+
+ensure_db_layout() {
+    mkdir -p "$INSTALLED_DIR" "$RDEPS_DIR" "$STAGING_BASE"
+    [ -f "$PROVIDERS_FILE" ] || touch "$PROVIDERS_FILE"
+    [ -f "$WORLD_FILE" ] || touch "$WORLD_FILE"
+    fsync_db_layout_require "database layout"
+}
+
+# Return installed "<full>\t<arch>" for a package, or non-zero if absent.
+installed_package_info() {
+    local name="$1"
+    local pkgdir="$INSTALLED_DIR/$name"
+    [ -d "$pkgdir" ] || return 1
+    [ -f "$pkgdir/package" ] || return 1
+    local raw_version release epoch identity full arch
+    raw_version="$(get_val "$pkgdir/package" "version")"
+    release="$(get_val "$pkgdir/package" "release")"
+    epoch="$(get_val "$pkgdir/package" "epoch")"
+    arch="$(get_val "$pkgdir/package" "arch")"
+    [ -n "$release" ] || release="1"
+    identity="$(resolve_exec package-identity "$raw_version" "$release" "$epoch")" || return 1
+    full="$(printf '%s\n' "$identity" | cut -f4)"
+    [ -n "$full" ] || return 1
+    printf '%s\t%s\n' "$full" "${arch:-unknown}"
+}
+
+package_requires_reboot() {
+    case "$1" in
+        kernel|ninit|musl|busybox|spm|limine-static|disk-tools) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+self_upgrade_gated_package() {
+    case "$1" in
+        spm|busybox|musl|ninit) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+target_boot_id() {
+    local p=""
+    if [ -n "$TARGET_ROOT" ]; then
+        p="${TARGET_ROOT}/proc/sys/kernel/random/boot_id"
+        if [ -r "$p" ] && [ ! -L "$p" ]; then
+            tr -d '\r\n' < "$p"
+            return 0
+        fi
+    fi
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        tr -d '\r\n' < /proc/sys/kernel/random/boot_id
+    else
+        printf 'unknown-boot-id\n'
+    fi
+}
+
+# Clear reboot-required entries only after BOTH a boot ID change and a boot
+# success marker under the target root exist. Entries recorded under the
+# current boot ID are always retained.
+reboot_refresh() {
+    [ -f "$REBOOT_REQUIRED_FILE" ] || return 0
+    local boot_id marker tmp pkg full bid dropped=0 retained=0 old_no_marker=false
+    boot_id="$(target_boot_id)"
+    marker="${TARGET_ROOT}/run/sane-boot-success"
+    tmp="${SPM_DB_DIR}/.reboot-required.refresh.$$"
+    rm -f "$tmp"
+    : > "$tmp" || die "Cannot prepare reboot-required refresh"
+    while IFS="$(printf '\t')" read -r pkg full bid || [ -n "${pkg:-}" ]; do
+        [ -n "${pkg:-}" ] || continue
+        if [ "$bid" != "$boot_id" ]; then
+            if [ -e "$marker" ]; then
+                dropped=$((dropped + 1))
+                continue
+            fi
+            old_no_marker=true
+        fi
+        printf '%s\t%s\t%s\n' "$pkg" "$full" "$bid" >> "$tmp" || \
+            die "Cannot write reboot-required refresh"
+        retained=$((retained + 1))
+    done < "$REBOOT_REQUIRED_FILE"
+    if [ "$dropped" -gt 0 ]; then
+        if [ "$retained" -gt 0 ]; then
+            fsync_exec_paths "$tmp" "$SPM_DB_DIR" >/dev/null 2>&1 || \
+                warn "reboot-required refresh durability barrier failed"
+            mv -fT "$tmp" "$REBOOT_REQUIRED_FILE" || die "Cannot update reboot-required state"
+            fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || \
+                warn "reboot-required refresh durability barrier failed"
+        else
+            rm -f "$tmp" "$REBOOT_REQUIRED_FILE" || die "Cannot clear reboot-required state"
+            fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || \
+                warn "reboot-required clear durability barrier failed"
+        fi
+        log "reboot-required cleared for $dropped entry(ies): boot ID changed and boot success marker is present"
+    else
+        rm -f "$tmp"
+    fi
+    if [ "$old_no_marker" = true ]; then
+        warn "reboot-required retained: boot ID changed but target boot success marker '$marker' is missing"
+    fi
+    if [ "$retained" -gt 0 ]; then
+        local pkgs=""
+        while IFS="$(printf '\t')" read -r pkg full bid || [ -n "${pkg:-}" ]; do
+            [ -n "${pkg:-}" ] || continue
+            pkgs="${pkgs}${pkgs:+ }${pkg}=${full}"
+        done < "$REBOOT_REQUIRED_FILE"
+        warn "reboot required (boot ID ${boot_id}) for: ${pkgs}; reboot, then boot success marker is required to clear it"
+    fi
+    return 0
+}
+
+reboot_record_entry() {
+    local pkg="$1" full="$2"
+    [ -n "$pkg" ] && [ -n "$full" ] || return 0
+    local boot_id tmp
+    boot_id="$(target_boot_id)"
+    mkdir -p "$SPM_DB_DIR"
+    tmp="${SPM_DB_DIR}/.reboot-required.tmp.$$"
+    rm -f "$tmp"
+    if [ -f "$REBOOT_REQUIRED_FILE" ]; then
+        cp -p "$REBOOT_REQUIRED_FILE" "$tmp" || return 1
+    else
+        : > "$tmp" || return 1
+    fi
+    printf '%s\t%s\t%s\n' "$pkg" "$full" "$boot_id" >> "$tmp" || return 1
+    LC_ALL=C sort -u "$tmp" -o "${tmp}.sorted" || { rm -f "$tmp" "${tmp}.sorted"; return 1; }
+    rm -f "$tmp"
+    fsync_exec_paths "${tmp}.sorted" "$SPM_DB_DIR" >/dev/null 2>&1 || {
+        rm -f "${tmp}.sorted"
+        return 1
+    }
+    mv -fT "${tmp}.sorted" "$REBOOT_REQUIRED_FILE" || return 1
+    fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || true
+    return 0
+}
+
+reboot_warn_if_pending() {
+    reboot_refresh
+    return 0
+}
+
+# Refuse unrelated mutations while a persisted upgrade plan is unfinished so
+# a crashed plan cannot be silently superseded by an unrelated index/target.
+refuse_when_plan_pending() {
+    [ -d "$PLAN_DIR" ] || return 0
+    [ -f "$PLAN_STATE" ] || return 0
+    local phase
+    phase="$(plan_get phase)"
+    case "$phase" in
+        ""|done) return 0 ;;
+        *)
+            die "Unfinished upgrade plan (phase=$phase, target sane-base $(plan_get target_sane_base)); resume with 'spm upgrade --resume' before another mutation"
+            ;;
+    esac
+}
+
+plan_get() {
+    local key="$1"
+    [ -f "$PLAN_STATE" ] || return 0
+    sed -n "s/^${key}=//p" "$PLAN_STATE" | head -n 1
+}
+
+plan_state_write() {
+    local key="$1" val="$2" tmp="$PLAN_DIR/.state.tmp.$$"
+    if [ -f "$PLAN_STATE" ]; then
+        awk -v k="$key" -v v="$val" '
+            BEGIN { done = 0 }
+            {
+                if (index($0, k "=") == 1) {
+                    if (!done) { print k "=" v; done = 1 }
+                    next
+                }
+                print
+            }
+            END { if (!done) print k "=" v }
+        ' "$PLAN_STATE" > "$tmp" || return 1
+    else
+        printf '%s=%s\n' "$key" "$val" > "$tmp" || return 1
+    fi
+    fsync_exec_paths "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    mv -fT "$tmp" "$PLAN_STATE" || { rm -f "$tmp"; return 1; }
+    fsync_exec_paths "$PLAN_DIR" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+plan_set_or_die() {
+    plan_state_write "$1" "$2" || die "Cannot persist upgrade plan state: $1"
+}
+
+# World file durable rewrite helper. Caller supplies a sorted replacement temp.
+world_publish_tmp() {
+    local tmp="$1"
+    fsync_exec_paths "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; die "Cannot persist world file (durability barrier)"; }
+    mv -fT "$tmp" "$WORLD_FILE" || { rm -f "$tmp"; die "Cannot publish world file"; }
+    fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || die "Cannot persist world directory"
+}
+
+# Print orphan candidates: installed, not in world, not required by any other
+# installed package, not reachable from world roots, not in target closure.
+world_report_orphans() {
+    local tmp map
+    tmp="$(mktemp -d "$(host_pin_temp_base)/spm-world.XXXXXX")" || die "Cannot create world report temp directory"
+    map="$tmp/map"
+    : > "$map"
+    local pdir name deps
+    if [ -d "$INSTALLED_DIR" ]; then
+        for pdir in "$INSTALLED_DIR"/*; do
+            [ -d "$pdir" ] || continue
+            name="$(basename "$pdir")"
+            deps=""
+            if [ -f "$pdir/depends" ]; then
+                deps="$(resolve_exec dependencies-names "$pdir/depends" 2>/dev/null | tr '\n' ' ')" || deps=""
+            fi
+            printf '%s|%s\n' "$name" "$deps" >> "$map"
+        done
+    fi
+    if [ -f "$WORLD_FILE" ]; then
+        awk 'NF { print $1 }' "$WORLD_FILE" | LC_ALL=C sort -u > "$tmp/world"
+    else
+        : > "$tmp/world"
+    fi
+    if [ -f "$PLAN_DIR/target-closure.tsv" ]; then
+        awk -F'\t' 'NF { print $1 }' "$PLAN_DIR/target-closure.tsv" | LC_ALL=C sort -u > "$tmp/closure"
+    else
+        : > "$tmp/closure"
+    fi
+    awk -F'|' -v worldfile="$tmp/world" -v closurefile="$tmp/closure" '
+        BEGIN {
+            while ((getline w < worldfile) > 0) if (w != "") world[w] = 1
+            while ((getline c < closurefile) > 0) if (c != "") closure[c] = 1
+        }
+        {
+            name = $1
+            installed[name] = 1
+            nd = split($2, d, /[[:space:]]+/)
+            for (i = 1; i <= nd; i++) {
+                if (d[i] == "") continue
+                deps[name] = deps[name] " " d[i]
+                needed[d[i]] = 1
+            }
+        }
+        END {
+            # reachable from world roots through installed depends
+            queue[1] = ""; qh = 1; qt = 0
+            for (w in world) {
+                if (w in installed) { reach[w] = 1; queue[++qt] = w }
+            }
+            while (qh <= qt) {
+                cur = queue[qh++]
+                nd = split(deps[cur], d, /[[:space:]]+/)
+                for (i = 1; i <= nd; i++) {
+                    if (d[i] != "" && (d[i] in installed) && !(d[i] in reach)) {
+                        reach[d[i]] = 1
+                        queue[++qt] = d[i]
+                    }
+                }
+            }
+            for (name in installed) {
+                if (name in world) continue
+                if (name in closure) continue
+                if (name in needed) continue
+                if (name in reach) continue
+                printf "%s\n", name
+            }
+        }
+    ' "$map" | LC_ALL=C sort -u
+    rm -rf "$tmp"
+}
+
+world_cmd_list() {
+    if [ -f "$WORLD_FILE" ]; then
+        awk 'NF { print }' "$WORLD_FILE" | LC_ALL=C sort -u
+    fi
+}
+
+# Read index schema 2 header facts for the plan. Prints key=value lines.
+index_metadata_read() {
+    local file="$1"
+    [ -f "$file" ] && [ ! -L "$file" ] || die "Index file not found or is a symlink: $file"
+    local schema epoch generation sane_generation
+    schema="$(sed -n 's/^"schema":\([0-9][0-9]*\),$/\1/p' "$file" | head -n1)"
+    epoch="$(sed -n 's/^"epoch":\([1-9][0-9]*\),$/\1/p' "$file" | head -n1)"
+    generation="$(sed -n 's/^"generation":\([1-9][0-9]*\),$/\1/p' "$file" | head -n1)"
+    sane_generation="$(sed -n 's/^"sane_generation":\([0-9][0-9]*\),$/\1/p' "$file" | head -n1)"
+    [ "$schema" = "2" ] || die "Upgrade plan requires a schema 2 index (got schema '${schema:-unknown}')"
+    [ -n "$epoch" ] && [ -n "$generation" ] && [ -n "$sane_generation" ] || \
+        die "Index missing schema 2 epoch/generation/sane_generation fields: $file"
+    printf 'schema=%s\nepoch=%s\ngeneration=%s\nsane_generation=%s\n' \
+        "$schema" "$epoch" "$generation" "$sane_generation"
+}
+
+# Pin a private resolver helper for a multi-package plan/apply invocation.
+prepare_plan_resolver() {
+    prepare_resolver_helper || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
+    if [ -z "${SPM_RESOLVE_TX_HELPER:-}" ]; then
+        local base pin=""
+        base="$(host_pin_temp_base)" || die "No writable host temp directory outside target root for plan helper"
+        [ -n "${PLAN_TMP:-}" ] || PLAN_TMP="$(mktemp -d "$base/spm-plan.XXXXXX")" || die "Cannot create plan temp directory"
+        pin="$PLAN_TMP/spm-resolve"
+        cp -p "$SPM_RESOLVE_BIN" "$pin" || die "Cannot pin dependency resolver helper"
+        chmod 700 "$pin" 2>/dev/null || die "Cannot secure pinned dependency resolver helper"
+        SPM_RESOLVE_TX_HELPER="$pin"
+    fi
+}
+
+plan_reboot_entry_for_action() {
+    local action="$1" name="$2" full="$3" old_full="$4"
+    [ "$action" != "keep" ] || return 0
+    [ "$old_full" != "$full" ] || return 0
+    package_requires_reboot "$name" || return 0
+    reboot_record_entry "$name" "$full" || \
+        warn "Could not persist reboot-required state for $name=$full"
+}
+
+PLAN_VERIFY_DIR=""
+
+# Extract one target archive to a host temp directory and run the same staged
+# payload audits the install path enforces (types, hardlinks, symlinks,
+# setuid/setgid, manifest parity, checksums, service snippets). Validation
+# happens before the plan is persisted, so a rejected archive can never leave
+# an activated-but-unappliable pending plan behind.
+verify_plan_archive_payload() {
+    local archive="$1" vbase vdir out
+    vbase="$(host_pin_temp_base)" || \
+        die "No writable host temp directory outside target root for payload verification"
+    vdir="$(mktemp -d "$vbase/spm-payload.XXXXXX")" || \
+        die "Cannot create plan payload verification directory"
+    PLAN_VERIFY_DIR="$vdir"
+    mkdir -p "$vdir/stage" || die "Cannot create plan payload verification staging"
+    out="$(
+        {
+            tar -C "$vdir/stage" --no-same-owner -xf "$archive" &&
+                [ ! -L "$vdir/stage/x" ] && [ -d "$vdir/stage/x" ] &&
+                [ ! -L "$vdir/stage/.META" ] && [ -d "$vdir/stage/.META" ] &&
+                verify_staged_payload_types "$vdir/stage" &&
+                verify_staged_no_hardlinks "$vdir/stage" &&
+                verify_staged_symlinks "$vdir/stage" &&
+                ! find -H "$vdir/stage/x" \( -perm -4000 -o -perm -2000 \) 2>/dev/null | grep -q . &&
+                verify_manifest_payload_parity "$vdir/stage" &&
+                verify_payload_checksums "$vdir/stage" &&
+                validate_service_snippets "$vdir/stage"
+        } 2>&1
+    )" || {
+        rm -rf "$vdir"
+        PLAN_VERIFY_DIR=""
+        die "Target archive payload failed verification: $archive${out:+: $out}"
+    }
+    rm -rf "$vdir"
+    PLAN_VERIFY_DIR=""
+    return 0
+}
+
+# Preflight every planned destination against the live target filesystem
+# before the plan is activated: existing directory/symlink types, provider
+# ownership, and strict base=true claims for unowned existing paths. A
+# predictable failure here must be rejected before any plan member commits.
+preflight_plan_live_destinations() {
+    local work="$1"
+    local action name epoch up rel arch full sha old_full src_rel manifest_rel deps_rel
+    local vbase vdir manifest p_type p_base archive fline dir_disk norm_path disk_path
+    local owner staged staged_mode disk_mode clean_path parent_rel parent_disk
+    vbase="$(host_pin_temp_base)" || \
+        die "No writable host temp directory outside target root for live preflight"
+
+    while IFS="$(printf '\t')" read -r action name epoch up rel arch full sha old_full src_rel manifest_rel deps_rel; do
+        [ -n "$action" ] || continue
+        [ "$action" = "keep" ] && continue
+        case "$action" in
+            install|upgrade|downgrade) ;;
+            *) die "Internal plan error: invalid action '$action' for '$name'" ;;
+        esac
+        manifest="$work/$manifest_rel"
+        [ -f "$manifest" ] || die "Internal plan error: missing manifest for '$name'"
+        p_type="$(get_val "$manifest" "type")"; [ -n "$p_type" ] || p_type="package"
+        p_base="$(get_val "$manifest" "base")"; [ -n "$p_base" ] || p_base="false"
+        [ "$p_type" = "meta" ] && continue
+        archive="$work/$src_rel"
+        [ -f "$archive" ] || die "Internal plan error: missing archive for '$name'"
+        vdir="$(mktemp -d "$vbase/spm-plan-preflight.XXXXXX")" || \
+            die "Cannot create plan live-preflight directory"
+        PLAN_VERIFY_DIR="$vdir"
+        if ! tar -C "$vdir" --no-same-owner -xf "$archive"; then
+            rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+            die "Cannot extract target archive for live preflight: $name"
+        fi
+        [ -f "$vdir/.META/files" ] || {
+            rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+            die "Target archive for '$name' is missing .META/files"
+        }
+        # Match the apply path: service snippets are validated and normalized to
+        # 0644 before unowned base-claim mode comparisons.
+        validate_service_snippets "$vdir" || {
+            rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+            die "Service snippet validation failed during live preflight for '$name'"
+        }
+        normalize_service_snippet_modes "$vdir"
+        while IFS= read -r fline || [ -n "$fline" ]; do
+            [ -n "$fline" ] || continue
+            validate_manifest_entry "$fline"
+            verify_destination_path_safety "$fline"
+            # Existing parent components must be directories (symlinks inside
+            # the target root are allowed by verify_destination_path_safety).
+            clean_path="${fline%/}"
+            parent_rel="$(dirname "$clean_path")"
+            while [ "$parent_rel" != "." ] && [ "$parent_rel" != "/" ]; do
+                parent_disk="${TARGET_ROOT}/${parent_rel}"
+                if [ -e "$parent_disk" ] || [ -L "$parent_disk" ]; then
+                    if [ ! -d "$parent_disk" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Target closure destination conflict: parent '$parent_rel/' for '$fline' in '$name' is not a directory on disk: $parent_disk"
+                    fi
+                fi
+                parent_rel="$(dirname "$parent_rel")"
+            done
+            case "$fline" in
+                */)
+                    dir_disk="${TARGET_ROOT}/${fline%/}"
+                    if [ -f "$dir_disk" ] || [ -L "$dir_disk" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Target closure destination conflict: directory '$fline' for '$name' clashes with existing non-directory on disk: $dir_disk"
+                    fi
+                    continue
+                    ;;
+            esac
+            norm_path="/$fline"
+            disk_path="${TARGET_ROOT}/${fline}"
+            if [ -d "$disk_path" ]; then
+                rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                if [ -L "$disk_path" ]; then
+                    die "Target closure destination conflict: non-directory '$fline' for '$name' clashes with existing symlink-to-directory on disk: $disk_path"
+                fi
+                die "Target closure destination conflict: non-directory '$fline' for '$name' clashes with existing directory on disk: $disk_path"
+            fi
+            owner="$(awk -v p="$norm_path" -F'\t' '$1 == p { print $2; exit }' "$PROVIDERS_FILE" 2>/dev/null || true)"
+            if [ -n "$owner" ]; then
+                if [ "$owner" != "$name" ]; then
+                    rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                    die "Target package '$name' file collision: $norm_path is already owned by package '$owner'"
+                fi
+                continue
+            fi
+            if [ -e "$disk_path" ] || [ -L "$disk_path" ]; then
+                if [ "$norm_path" = "/usr/bin/doas" ] && doas_existing_is_trusted "$disk_path"; then
+                    continue
+                fi
+                if [ "$p_base" != "true" ]; then
+                    rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                    die "Target package '$name' cannot claim unowned existing path '$norm_path' (base=false)"
+                fi
+                staged="$vdir/x/$fline"
+                if [ -L "$staged" ]; then
+                    if [ ! -L "$disk_path" ] || \
+                       [ "$(readlink "$staged")" != "$(readlink "$disk_path")" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Base package '$name' cannot claim unowned symlink '$norm_path': type/target mismatch"
+                    fi
+                else
+                    if [ ! -f "$staged" ] || [ -L "$disk_path" ] || [ ! -f "$disk_path" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Base package '$name' cannot claim unowned path '$norm_path': type mismatch"
+                    fi
+                    staged_mode="$(stat -c '%a' "$staged" 2>/dev/null || true)"
+                    disk_mode="$(stat -c '%a' "$disk_path" 2>/dev/null || true)"
+                    if [ -z "$staged_mode" ] || [ "$staged_mode" != "$disk_mode" ]; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Base package '$name' cannot claim unowned path '$norm_path': mode mismatch ($disk_mode != $staged_mode)"
+                    fi
+                    if ! cmp -s "$staged" "$disk_path"; then
+                        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+                        die "Base package '$name' cannot claim unowned path '$norm_path': content/hash mismatch"
+                    fi
+                fi
+            fi
+        done < "$vdir/.META/files"
+        rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+    done < "$work/actions.tsv"
+}
+
+# Build a plan in a host temp directory. Sets BUILD_WORK_DIR. Reads global
+# BUILD_INDEX_FILE, BUILD_ALLOW_DOWNGRADE and the archive arguments "$@".
+# All validation happens before any target root mutation.
+build_upgrade_plan_work() {
+    local index_file="$1"; shift
+    local work base idx=0 archive archive_abs work_pkg meta_file
+    base="$(host_pin_temp_base)" || die "No writable host temp directory outside target root for plan work"
+    work="$(mktemp -d "$base/spm-planwork.XXXXXX")" || die "Cannot create plan work directory"
+    PLAN_WORK_DIR="$work"
+    mkdir -p "$work/archives" "$work/meta" || die "Cannot create plan work layout"
+    : > "$work/candidates.tsv"
+    : > "$work/input-archives"
+
+    for archive in "$@"; do
+        [ -f "$archive" ] || die "Package archive not found: $archive"
+        archive_abs="$(CDPATH='' cd -- "$(dirname -- "$archive")" && pwd -P)/$(basename -- "$archive")"
+        idx=$((idx + 1))
+        work_pkg="$work/pkg-$idx"
+        mkdir -p "$work_pkg"
+        cp -p "$archive_abs" "$work/archives/cand-$idx.spm" || die "Cannot copy archive into plan work: $archive"
+        archive_preflight_check "$work/archives/cand-$idx.spm"
+        inspect_archive_metadata "$work/archives/cand-$idx.spm" "$work_pkg"
+        # Full payload validation before the plan is persisted/activated.
+        verify_plan_archive_payload "$work/archives/cand-$idx.spm"
+        local m_name m_epoch m_up m_rel m_arch m_full m_sha p_type p_base p_gen
+        {
+            IFS="$(printf '\t')" read -r m_name m_epoch m_up m_rel m_arch m_full m_sha
+        } < "$work_pkg/meta"
+        p_type="$(get_val "$work_pkg/package" "type")"; [ -n "$p_type" ] || p_type="package"
+        p_base="$(get_val "$work_pkg/package" "base")"; [ -n "$p_base" ] || p_base="false"
+        p_gen="$(get_val "$work_pkg/package" "generation")"
+        [ -n "$p_gen" ] || p_gen="-"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$idx" "$m_name" "$m_epoch" "$m_up" "$m_rel" "$m_full" "$m_arch" \
+            "$m_sha" "$p_type" "$p_base" "$p_gen" "$work_pkg" >> "$work/candidates.tsv"
+        printf '%s\n' "$archive_abs" >> "$work/input-archives"
+    done
+    [ "$idx" -gt 0 ] || die "No package archives given"
+
+    # Locate sane-base and reject duplicate package names in the snapshot.
+    local sane_count sane_idx="" dup_names
+    sane_count="$(awk -F'\t' '$2=="sane-base" {n++} END {print n+0}' "$work/candidates.tsv")"
+    [ "$sane_count" -eq 1 ] || die "Upgrade snapshot must contain exactly one sane-base archive (found $sane_count)"
+    dup_names="$(awk -F'\t' '{c[$2]++} END {for (n in c) if (c[n]>1) print n}' "$work/candidates.tsv")"
+    [ -z "$dup_names" ] || die "Duplicate package archive names in snapshot: $dup_names"
+    sane_idx="$(awk -F'\t' '$2=="sane-base" {print $1}' "$work/candidates.tsv")"
+
+    local sane_work="$work/pkg-$sane_idx"
+    local s_epoch s_rel s_full s_arch s_type s_base s_gen
+    awk -F'\t' -v i="$sane_idx" '$1==i' "$work/candidates.tsv" > "$work/sane-row"
+    {
+        IFS="$(printf '\t')" read -r _ _ s_epoch _ s_rel s_full s_arch _ s_type s_base s_gen _
+    } < "$work/sane-row"
+    [ "$s_type" = "meta" ] || die "sane-base must be type=meta (true meta-package with empty payload)"
+    [ "$s_base" = "true" ] || die "sane-base must be base=true"
+    [ "$s_arch" = "x86_64" ] || die "sane-base must be arch=x86_64"
+    case "$s_gen" in ""|0|*[!0-9]*) die "sane-base manifest missing positive generation=" ;; esac
+    [ "$s_full" = "${s_gen}-1" ] && [ "$s_epoch" = "0" ] && [ "$s_rel" = "1" ] || \
+        die "sane-base version identity must be generation=$s_gen release 1 epoch 0 (got $s_full)"
+    # Verify meta payload/files/checksum metadata are genuinely empty.
+    [ -z "$(tar -xOf "$work/archives/cand-$sane_idx.spm" ./.META/files 2>/dev/null)" ] || \
+        die "sane-base .META/files must be empty (type=meta)"
+    [ -z "$(tar -xOf "$work/archives/cand-$sane_idx.spm" ./.META/sha256 2>/dev/null)" ] || \
+        die "sane-base .META/sha256 must be empty (type=meta)"
+
+    # Canonical exact-pin closure from sane-base .META/depends.
+    cp "$sane_work/effective-deps" "$work/target.pins" || die "Cannot stage sane-base closure"
+    [ -s "$work/target.pins" ] || die "sane-base depends is empty; target closure is required"
+    : > "$work/pin-map.tsv"
+    : > "$work/target-names"
+    printf 'sane-base\n' >> "$work/target-names"
+    while IFS= read -r pin || [ -n "$pin" ]; do
+        [ -n "$pin" ] || continue
+        case "$pin" in
+            *"<"*|*">"*|*"="*"= "*|*","*) die "sane-base depends must be flattened exact pins (name=version-release): $pin" ;;
+        esac
+        case "$pin" in
+            name=*) die "invalid sane-base pin: $pin" ;;
+            *=*=*) die "invalid sane-base pin: $pin" ;;
+            *=*) ;;
+            *) die "sane-base depends must use exact pins (name=version-release): $pin" ;;
+        esac
+        local pin_name pin_ver canon
+        pin_name="${pin%%=*}"
+        pin_ver="${pin#*=}"
+        validate_pkg_name "$pin_name" 2>/dev/null || die "Invalid package name in sane-base pin: $pin"
+        canon="$(resolve_exec validate-version "$pin_ver" 2>/dev/null)" || \
+            die "sane-base exact pin '$pin' is not a complete canonical version-release"
+        [ "$canon" = "$pin_ver" ] || die "sane-base exact pin '$pin' is not canonical (expected '$canon')"
+        if grep -q "^${pin_name}	" "$work/pin-map.tsv"; then
+            die "Duplicate sane-base closure pin for '$pin_name'"
+        fi
+        printf '%s\t%s\n' "$pin_name" "$pin_ver" >> "$work/pin-map.tsv"
+        printf '%s\n' "$pin_name" >> "$work/target-names"
+    done < "$work/target.pins"
+
+    # Every target pin must match exactly one candidate archive; no extra
+    # archives outside the closure are accepted in a sane-base snapshot.
+    while IFS="$(printf '\t')" read -r pin_name pin_ver; do
+        local matches
+        matches="$(awk -F'\t' -v n="$pin_name" -v v="$pin_ver" '$2==n && $6==v {print $1}' "$work/candidates.tsv")"
+        [ -n "$matches" ] || die "Target closure exact pin $pin_name=$pin_ver has no matching archive in snapshot"
+        [ "$(printf '%s\n' "$matches" | wc -l | tr -d ' ')" -eq 1 ] || \
+            die "Multiple candidate archives match $pin_name=$pin_ver"
+        local carch
+        carch="$(awk -F'\t' -v i="$matches" '$1==i {print $7}' "$work/candidates.tsv")"
+        [ "$carch" = "x86_64" ] || [ "$carch" = "all" ] || \
+            die "Target closure member $pin_name=$pin_ver has incompatible arch '$carch'"
+    done < "$work/pin-map.tsv"
+    while IFS="$(printf '\t')" read -r c_idx c_name c_epoch c_up c_rel c_full c_arch c_sha c_type _ _ c_work; do
+        if [ "$c_name" = "sane-base" ]; then
+            continue
+        fi
+        grep -qxF "$c_name" "$work/target-names" || \
+            die "Archive '$c_name=$c_full' is outside the target sane-base closure"
+        grep -qxF "$(printf '%s\t%s' "$c_name" "$c_full")" "$work/pin-map.tsv" || \
+            die "Archive '$c_name=$c_full' does not match the exact pin in sane-base closure"
+    done < "$work/candidates.tsv"
+
+    # The flattened exact closure must be complete: every dependency of every
+    # target member must itself be a pinned target member. Otherwise the
+    # resolver could keep an unpinned installed package and the recorded
+    # generation would depend on unrelated installed state.
+    while IFS="$(printf '\t')" read -r c_idx c_name _c_epoch _c_up _c_rel _c_full _c_arch _c_sha _c_type _ _ c_work; do
+        while IFS= read -r dep || [ -n "$dep" ]; do
+            [ -n "$dep" ] || continue
+            dep_name="${dep%%[<>=]*}"
+            [ -n "$dep_name" ] || continue
+            awk -F'\t' -v d="$dep_name" '$1==d {found=1} END{exit !found}' "$work/pin-map.tsv" || \
+                die "Target closure is incomplete: '$c_name' requires '$dep_name' but it is not pinned in the sane-base closure"
+        done < "$c_work/effective-deps"
+    done < "$work/candidates.tsv"
+
+    # Payload ownership preflight: reject file/file and file/directory
+    # conflicts between closure members before the plan is persisted, so a
+    # closure that can never be installed cannot leave an active plan behind.
+    # Directories are shared by design and exempt, except where one member
+    # claims a parent path as a regular file.
+    : > "$work/owned.paths"
+    : > "$work/owned.dirs"
+    while IFS="$(printf '\t')" read -r c_idx c_name _c_epoch _c_up _c_rel _c_full _c_arch _c_sha c_type _ _ c_work; do
+        [ "$c_name" = "sane-base" ] && continue
+        if [ ! -f "$c_work/files" ]; then
+            continue
+        fi
+        awk '$1 !~ /\/$/ { print $1 }' "$c_work/files" >> "$work/owned.paths"
+        awk '$1 ~  /\/$/ { print $1 }' "$c_work/files" >> "$work/owned.dirs"
+    done < "$work/candidates.tsv"
+    # A non-directory claim also implies all of its parent directories; add
+    # those prefixes so file-vs-directory conflicts are caught before the plan
+    # is activated even when .META/files omits explicit directory entries.
+    awk '{
+        n = split($1, parts, "/")
+        p = ""
+        for (i = 1; i < n; i++) {
+            p = (i == 1 ? parts[i] : p "/" parts[i])
+            print p "/"
+        }
+    }' "$work/owned.paths" >> "$work/owned.dirs"
+    if [ -s "$work/owned.paths" ]; then
+        owned_dup="$(LC_ALL=C sort "$work/owned.paths" | uniq -d)"
+        [ -z "$owned_dup" ] || \
+            die "Target closure file ownership conflict: $owned_dup"
+    fi
+    if [ -s "$work/owned.paths" ] && [ -s "$work/owned.dirs" ]; then
+        LC_ALL=C sort -u "$work/owned.paths" > "$work/owned.paths.sorted"
+        LC_ALL=C sort -u "$work/owned.dirs"  > "$work/owned.dirs.sorted"
+        fd_conflict="$(awk '
+            NR==FNR { files[$1]=1; next }
+            {
+                d = $1
+                sub(/\/$/, "", d)
+                if (d in files) { print d; next }
+                n = split(d, parts, "/")
+                p = ""
+                for (i = 1; i <= n; i++) {
+                    p = (i == 1 ? parts[i] : p "/" parts[i])
+                    if (p in files) { print p; break }
+                }
+            }
+        ' "$work/owned.paths.sorted" "$work/owned.dirs.sorted")"
+        rm -f "$work/owned.paths.sorted" "$work/owned.dirs.sorted"
+        [ -z "$fd_conflict" ] || \
+            die "Target closure file/directory conflict: $fd_conflict"
+    fi
+
+    # Index epoch/generation pairing metadata.
+    local idx_epoch=0 idx_generation=0 idx_sane_gen="$s_gen"
+    if [ -n "$index_file" ]; then
+        local idxmeta
+        idxmeta="$(index_metadata_read "$index_file")"
+        idx_epoch="$(printf '%s\n' "$idxmeta" | sed -n 's/^epoch=//p')"
+        idx_generation="$(printf '%s\n' "$idxmeta" | sed -n 's/^generation=//p')"
+        idx_sane_gen="$(printf '%s\n' "$idxmeta" | sed -n 's/^sane_generation=//p')"
+        [ "$idx_sane_gen" = "$s_gen" ] || \
+            die "Index sane_generation=$idx_sane_gen does not match target sane-base generation=$s_gen"
+    fi
+
+    # Existing explicit world intent is never pruned silently during adoption
+    # or upgrade. Report closure members that are already explicit world roots;
+    # remove them only via the explicit 'spm world remove <pkg>' mechanism.
+    if [ -f "$WORLD_FILE" ]; then
+        local wname
+        while IFS= read -r wname || [ -n "$wname" ]; do
+            [ -n "$wname" ] || continue
+            if [ "$wname" != "sane-base" ] && grep -qxF "$wname" "$work/target-names"; then
+                warn "Existing explicit world entry '$wname' is a sane-base closure member; preserving it (remove explicitly with 'spm world remove $wname')"
+            fi
+        done < "$WORLD_FILE"
+    fi
+
+    # Old installed generation and its closure names.
+    local old_full="none" old_gen=0
+    : > "$work/old-closure-names"
+    if installed_package_info sane-base > "$work/old-info" 2>/dev/null; then
+        IFS="$(printf '\t')" read -r old_full _ < "$work/old-info"
+        old_gen="$(get_val "$INSTALLED_DIR/sane-base/package" "generation")"
+        case "$old_gen" in ""|*[!0-9]*) old_gen="0" ;; esac
+        if [ -f "$INSTALLED_DIR/sane-base/depends" ]; then
+            resolve_exec dependencies-names "$INSTALLED_DIR/sane-base/depends" > "$work/old-closure-names" || \
+                die "Cannot parse installed sane-base depends"
+        fi
+    fi
+
+    # Resolver input: keep all installed packages EXCEPT the old sane-base
+    # record/constraints. The old sane-base exact pins are superseded ONLY by
+    # the target sane-base included as a candidate/request in this plan.
+    {
+        printf 'arch\tx86_64\n'
+        printf 'policy\tinstall\n'
+    } > "$work/resolver.in"
+    if [ -d "$INSTALLED_DIR" ]; then
+        resolve_exec db-input "$INSTALLED_DIR" > "$work/installed.db" || die "Cannot read installed database"
+        awk -F'\t' '$1=="installed" && $2=="sane-base" {next} $1=="idep" && $2=="sane-base" {next} {print}' \
+            "$work/installed.db" >> "$work/resolver.in"
+    fi
+    while IFS="$(printf '\t')" read -r c_idx c_name c_epoch c_up c_rel c_full c_arch c_sha c_type _ _ c_work; do
+        printf 'candidate\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tok\n' \
+            "$c_name" "$c_epoch" "$c_up" "$c_rel" "$c_arch" "$work/archives/cand-$c_idx.spm" "$c_sha" >> "$work/resolver.in"
+        while IFS= read -r dep || [ -n "$dep" ]; do
+            [ -n "$dep" ] || continue
+            printf 'cdep\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$c_name" "$c_epoch" "$c_up" "$c_rel" "$c_arch" "$dep" >> "$work/resolver.in"
+        done < "$c_work/effective-deps"
+    done < "$work/candidates.tsv"
+    while IFS="$(printf '\t')" read -r pin_name pin_ver; do
+        printf 'request\t%s=%s\n' "$pin_name" "$pin_ver" >> "$work/resolver.in"
+    done < "$work/pin-map.tsv"
+    printf 'request\tsane-base=%s\n' "$s_full" >> "$work/resolver.in"
+    if ! resolve_exec resolve < "$work/resolver.in" > "$work/resolve.tsv" 2> "$work/resolve.err"; then
+        cat "$work/resolve.err" >&2 || true
+        die "Target sane-base closure does not resolve against the installed system"
+    fi
+
+    # Ensure resolver selected every target closure member at its exact pin.
+    while IFS="$(printf '\t')" read -r pin_name pin_ver; do
+        local line
+        line="$(awk -F'\t' -v n="$pin_name" '$2==n {print; exit}' "$work/resolve.tsv")"
+        [ -n "$line" ] || die "Resolver omitted target closure member '$pin_name'"
+        local r_action r_epoch r_up r_rel r_arch r_full
+        r_action="$(printf '%s\n' "$line" | cut -f1)"
+        r_arch="$(printf '%s\n' "$line" | cut -f6)"
+        r_epoch="$(printf '%s\n' "$line" | cut -f3)"
+        r_up="$(printf '%s\n' "$line" | cut -f4)"
+        r_rel="$(printf '%s\n' "$line" | cut -f5)"
+        if [ "$r_epoch" = "0" ]; then r_full="${r_up}-${r_rel}"; else r_full="${r_epoch}:${r_up}-${r_rel}"; fi
+        [ "$r_action" != "remove" ] || die "Resolver selected removal of target closure member '$pin_name'"
+        [ "$r_full" = "$pin_ver" ] || die "Resolver selected $pin_name=$r_full instead of exact pin $pin_ver"
+        [ "$r_arch" = "x86_64" ] || [ "$r_arch" = "all" ] || die "Resolver selected incompatible arch '$r_arch' for $pin_name"
+    done < "$work/pin-map.tsv"
+    local sane_line
+    sane_line="$(awk -F'\t' '$2=="sane-base" {print; exit}' "$work/resolve.tsv")"
+    [ -n "$sane_line" ] || die "Resolver omitted target sane-base"
+    local sane_r_action sane_r_epoch sane_r_up sane_r_rel sane_r_arch sane_r_full
+    sane_r_action="$(printf '%s\n' "$sane_line" | cut -f1)"
+    sane_r_epoch="$(printf '%s\n' "$sane_line" | cut -f3)"
+    sane_r_up="$(printf '%s\n' "$sane_line" | cut -f4)"
+    sane_r_rel="$(printf '%s\n' "$sane_line" | cut -f5)"
+    sane_r_arch="$(printf '%s\n' "$sane_line" | cut -f6)"
+    if [ "$sane_r_epoch" = "0" ]; then sane_r_full="${sane_r_up}-${sane_r_rel}"; else sane_r_full="${sane_r_epoch}:${sane_r_up}-${sane_r_rel}"; fi
+    [ "$sane_r_full" = "$s_full" ] || die "Resolver selected sane-base=$sane_r_full instead of target $s_full"
+    [ "$sane_r_arch" = "x86_64" ] || [ "$sane_r_arch" = "all" ] || die "Resolver selected incompatible arch '$sane_r_arch' for sane-base"
+    [ "$sane_r_action" != "remove" ] || die "Resolver selected removal of sane-base"
+
+    # Compute dependency-first apply order: resolver order for closure members,
+    # forcing sane-base last as the generation commit marker.
+    : > "$work/actions.tsv"
+    local downgrade_list="" reboot_flag=false
+    # Copy resolver order for target closure members only (exclude sane-base,
+    # and ignore unrelated installed packages the resolver kept).
+    awk -F'\t' '
+        NR==FNR { if (NF) want[$1]=1; next }
+        ($2 in want) && $2 != "sane-base" { print $2 }
+    ' "$work/target-names" "$work/resolve.tsv" > "$work/order.tsv"
+    # Append target closure members if the resolver somehow kept them later
+    # (order.tsv includes keeps too, so this should already be complete).
+    while IFS="$(printf '\t')" read -r pin_name _; do
+        grep -qxF "$pin_name" "$work/order.tsv" || printf '%s\n' "$pin_name" >> "$work/order.tsv"
+    done < "$work/pin-map.tsv"
+    printf 'sane-base\n' >> "$work/order.tsv"
+
+    # Avoid duplicates in order (sane-base excluded above; pin names unique).
+    awk 'NF && !seen[$0]++' "$work/order.tsv" > "$work/order.uniq"
+    mv -f "$work/order.uniq" "$work/order.tsv"
+
+    # We need candidate metadata per name via awk helper function.
+    local ord_name c_row c_idx c_name c_epoch c_up c_rel c_full c_arch c_sha c_type c_work
+    local inst_full="" inst_arch="" p_action p_old_full="-" p_cmp
+    while IFS= read -r ord_name; do
+        [ -n "$ord_name" ] || continue
+        c_row="$(awk -F'\t' -v n="$ord_name" '$2==n {print}' "$work/candidates.tsv")"
+        [ -n "$c_row" ] || die "Internal plan error: no candidate row for $ord_name"
+        {
+            IFS="$(printf '\t')" read -r c_idx c_name c_epoch c_up c_rel c_full c_arch c_sha c_type _ _ c_work
+        } <<EOF
+$c_row
+EOF
+        inst_full=""; inst_arch=""
+        if installed_package_info "$c_name" > "$work/inst-info" 2>/dev/null; then
+            IFS="$(printf '\t')" read -r inst_full inst_arch < "$work/inst-info"
+        fi
+        if [ -n "$inst_full" ]; then
+            p_old_full="$inst_full"
+            if [ "$inst_full" = "$c_full" ] && [ "$inst_arch" = "$c_arch" ]; then
+                p_action="keep"
+            else
+                p_cmp="$(resolve_exec compare "$c_full" "$inst_full")"
+                case "$p_cmp" in
+                    -1) p_action="downgrade" ;;
+                    1) p_action="upgrade" ;;
+                    *) p_action="upgrade" ;;
+                esac
+            fi
+        else
+            p_action="install"
+            p_old_full="-"
+        fi
+        if [ "$c_name" = "sane-base" ] && [ -n "$old_full" ] && [ "$old_full" != "none" ]; then
+            if [ "$old_full" != "$c_full" ]; then
+                p_cmp="$(resolve_exec compare "$c_full" "$old_full")"
+                if [ "$p_cmp" = "-1" ]; then
+                    p_action="downgrade"
+                else
+                    p_action="upgrade"
+                fi
+            fi
+        fi
+        if [ "$p_action" != "keep" ] && [ -n "$inst_full" ] && self_upgrade_gated_package "$c_name"; then
+            die "Unsupported self-upgrade of '$c_name' ($inst_full -> $c_full) blocked by #108 until a safe self-upgrade mechanism exists"
+        fi
+        if [ "$p_action" = "downgrade" ]; then
+            downgrade_list="${downgrade_list}${downgrade_list:+ }${c_name}:${inst_full:-$old_full}->${c_full}"
+        fi
+        if [ "$p_action" != "keep" ] && package_requires_reboot "$c_name" && [ "$p_old_full" != "$c_full" ]; then
+            reboot_flag=true
+        fi
+        cp -p "$c_work/package" "$work/meta/${c_name}.package" || die "Cannot stage plan manifest for $c_name"
+        cp -p "$c_work/effective-deps" "$work/meta/${c_name}.effective-deps" || die "Cannot stage plan depends for $c_name"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$p_action" "$c_name" "$c_epoch" "$c_up" "$c_rel" "$c_arch" "$c_full" "$c_sha" \
+            "$p_old_full" "archives/cand-${c_idx}.spm" "meta/${c_name}.package" \
+            "meta/${c_name}.effective-deps" >> "$work/actions.tsv"
+    done < "$work/order.tsv"
+
+    if [ -n "$downgrade_list" ] && [ "$ALLOW_DOWNGRADE" != true ]; then
+        die "Target requires downgrade ($downgrade_list); explicit target downgrade requires --allow-downgrade"
+    fi
+
+    # Target closure table for status/resume verification and orphan exclusion.
+    : > "$work/target-closure.tsv"
+    awk -F'\t' '{print $2 "\t" $7 "\t" $6 "\t" $8 "\t" $1}' "$work/actions.tsv" | \
+        LC_ALL=C sort -t "$(printf '\t')" -k1,1 > "$work/target-closure.tsv"
+
+    # Removed old closure members: v1 does not auto-remove; classify only.
+    : > "$work/removed.tsv"
+    if [ -s "$work/old-closure-names" ]; then
+        while IFS= read -r old_name || [ -n "$old_name" ]; do
+            [ -n "$old_name" ] || continue
+            [ "$old_name" = "sane-base" ] && continue
+            grep -qxF "$old_name" "$work/target-names" && continue
+            local ofull="-"
+            if installed_package_info "$old_name" > "$work/rem-old-info" 2>/dev/null; then
+                IFS="$(printf '\t')" read -r ofull _ < "$work/rem-old-info"
+            fi
+            local cls="orphan-candidate" reason="not in world, no installed dependents, absent from target closure"
+            if [ -f "$WORLD_FILE" ] && awk -v p="$old_name" 'NF && $1==p {found=1} END {exit !found}' "$WORLD_FILE"; then
+                cls="retained"
+                reason="explicitly listed in world"
+            else
+                local deps_other
+                deps_other="$(resolve_exec dependents "$INSTALLED_DIR" "$old_name" 2>/dev/null | \
+                    awk -F'\t' -v self="$old_name" '$1 != "sane-base" && $1 != self {print $1}')"
+                if [ -n "$deps_other" ]; then
+                    cls="retained"
+                    reason="required by installed package(s): $(printf '%s\n' "$deps_other" | tr '\n' ' ' | sed 's/ $//')"
+                fi
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$old_name" "$ofull" "$cls" "$reason" >> "$work/removed.tsv"
+        done < "$work/old-closure-names"
+    fi
+
+    # File-ownership collision preflight for the target closure. This checks
+    # providers metadata (not virtual package providers): two target members
+    # or an installed/other owner claiming the same path fail before mutation.
+    : > "$work/claim-map.tsv"
+    while IFS="$(printf '\t')" read -r c_idx c_name _ _ _ _ _ _ c_type _ _ _; do
+        local flist
+        flist="$(tar -xOf "$work/archives/cand-$c_idx.spm" ./.META/files 2>/dev/null)" || \
+            die "Cannot read .META/files from $c_name archive"
+        if [ "$c_type" = "meta" ]; then
+            [ -z "$flist" ] || die "Meta package $c_name .META/files must be empty"
+            continue
+        fi
+        [ -n "$flist" ] || die "Package $c_name .META/files must not be empty"
+        while IFS= read -r f || [ -n "$f" ]; do
+            [ -n "$f" ] || continue
+            case "$f" in
+                */) continue ;;
+            esac
+            local norm="/$f" prev_owner
+            prev_owner="$(awk -F'\t' -v p="$norm" '$1==p {print $2; exit}' "$work/claim-map.tsv")"
+            if [ -n "$prev_owner" ] && [ "$prev_owner" != "$c_name" ]; then
+                die "Target closure file collision: $norm claimed by both '$prev_owner' and '$c_name'"
+            fi
+            printf '%s\t%s\n' "$norm" "$c_name" >> "$work/claim-map.tsv"
+            if [ -f "$PROVIDERS_FILE" ]; then
+                local existing_owner
+                existing_owner="$(awk -F'\t' -v p="$norm" '$1==p {print $2; exit}' "$PROVIDERS_FILE" 2>/dev/null || true)"
+                if [ -n "$existing_owner" ] && [ "$existing_owner" != "$c_name" ]; then
+                    die "Target package '$c_name' file collision: $norm is already owned by package '$existing_owner'"
+                fi
+            fi
+        done <<EOF
+$flist
+EOF
+    done < "$work/candidates.tsv"
+
+    preflight_plan_live_destinations "$work"
+
+    # Initial persisted state (relative paths in actions are resolved under
+    # PLAN_DIR when the plan is committed/applied).
+    {
+        printf 'phase=planned\n'
+        printf 'source=%s\n' "$([ -n "$index_file" ] && printf index || printf local-snapshot)"
+        printf 'old_sane_base=%s\n' "$old_full"
+        printf 'target_sane_base=%s\n' "$s_full"
+        printf 'old_sane_generation=%s\n' "$old_gen"
+        printf 'target_sane_generation=%s\n' "$s_gen"
+        printf 'index_epoch=%s\n' "$idx_epoch"
+        printf 'index_generation=%s\n' "$idx_generation"
+        printf 'index_sane_generation=%s\n' "$idx_sane_gen"
+        printf 'target_arch=x86_64\n'
+        printf 'reboot_required=%s\n' "$reboot_flag"
+        printf 'created=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$work/state" || die "Cannot write plan state"
+
+    BUILD_WORK_DIR="$work"
+    return 0
+}
+
+print_plan_summary() {
+    local work="$1"
+    local old_full target_full old_gen target_gen idx_epoch idx_gen idx_sgen
+    old_full="$(sed -n 's/^old_sane_base=//p' "$work/state" | head -n1)"
+    target_full="$(sed -n 's/^target_sane_base=//p' "$work/state" | head -n1)"
+    old_gen="$(sed -n 's/^old_sane_generation=//p' "$work/state" | head -n1)"
+    target_gen="$(sed -n 's/^target_sane_generation=//p' "$work/state" | head -n1)"
+    idx_epoch="$(sed -n 's/^index_epoch=//p' "$work/state" | head -n1)"
+    idx_gen="$(sed -n 's/^index_generation=//p' "$work/state" | head -n1)"
+    idx_sgen="$(sed -n 's/^index_sane_generation=//p' "$work/state" | head -n1)"
+    printf 'Sane-base upgrade plan:\n'
+    printf '  old: %s (generation %s)\n' "$old_full" "$old_gen"
+    printf '  target: %s (generation %s)\n' "$target_full" "$target_gen"
+    printf '  index: epoch=%s generation=%s sane_generation=%s\n' "$idx_epoch" "$idx_gen" "$idx_sgen"
+    printf '  closure actions (dependency-first):\n'
+    awk -F'\t' '{ printf "    %-9s %s %s", $1, $2, $7; if ($9 != "-") printf " (old %s)", $9; printf "\n" }' "$work/actions.tsv"
+    if [ -s "$work/removed.tsv" ]; then
+        printf '  removed from generation (not auto-removed):\n'
+        while IFS="$(printf '\t')" read -r rname rfull rcls rreason; do
+            printf '    %s %s -> %s' "$rname" "$rfull" "$rcls"
+            case "$rcls" in orphan-candidate) printf ' (orphan candidate)' ;; esac
+            printf ': %s\n' "$rreason"
+        done < "$work/removed.tsv"
+    fi
+    local orphans
+    orphans="$(awk -F'\t' '$3=="orphan-candidate" {print $1 "=" $2}' "$work/removed.tsv" | tr '\n' ' ')"
+    orphans="${orphans% }"
+    printf '  orphan candidates: %s\n' "${orphans:-none}"
+    printf '  reboot required: %s\n' "$(sed -n 's/^reboot_required=//p' "$work/state" | head -n1)"
+}
+
+# Commit a built work dir to the durable plan directory atomically.
+commit_plan_dir() {
+    local work="$1"
+    local stage="$SPM_DB_DIR/.plan.new.$$"
+    PLAN_NEW_DIR="$stage"
+    rm -rf "$stage"
+    mkdir -p "$stage/archives" "$stage/meta" || die "Cannot create plan staging directory"
+    cp -p "$work/archives/"* "$stage/archives/" || die "Cannot commit plan archives"
+    cp -p "$work/meta/"* "$stage/meta/" || die "Cannot commit plan metadata"
+    cp -p "$work/actions.tsv" "$stage/actions.tsv" || die "Cannot commit plan actions"
+    cp -p "$work/target-closure.tsv" "$stage/target-closure.tsv" || die "Cannot commit plan closure"
+    cp -p "$work/removed.tsv" "$stage/removed.tsv" || die "Cannot commit plan removals"
+    cp -p "$work/state" "$stage/state" || die "Cannot commit plan state"
+    fsync_list_init || die "Cannot initialize plan durability barrier"
+    fsync_tree_add "$stage" || die "Cannot record plan durability paths"
+    fsync_list_add "$SPM_DB_DIR" || die "Cannot record plan durability paths"
+    fsync_list_flush_require "plan commit"
+    rm -rf "$PLAN_DIR" 2>/dev/null || true
+    mv -fT "$stage" "$PLAN_DIR" || die "Cannot activate persisted upgrade plan"
+    fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || die "Cannot persist upgrade plan activation"
+    PLAN_NEW_DIR=""
+}
+
+# Verify one plan action archive against the recorded hash/manifest identity.
+verify_plan_action_archive() {
+    local name="$1" epoch="$2" up="$3" rel="$4" arch="$5" full="$6" sha="$7" src_rel="$8" manifest_rel="$9" deps_rel="${10:-}"
+    local archive="$PLAN_DIR/$src_rel" manifest="$PLAN_DIR/$manifest_rel"
+    [ -f "$archive" ] && [ ! -L "$archive" ] || die "Plan archive missing or symlink: $src_rel"
+    [ -f "$manifest" ] && [ ! -L "$manifest" ] || die "Plan manifest missing or symlink: $manifest_rel"
+    [ -f "$PLAN_DIR/$deps_rel" ] && [ ! -L "$PLAN_DIR/$deps_rel" ] || die "Plan dependency metadata missing or symlink: $deps_rel"
+    local actual_sha
+    actual_sha="$(sha256sum "$archive" | cut -d' ' -f1)"
+    [ "$actual_sha" = "$sha" ] || die "Plan archive hash mismatch for '$name': expected $sha, got $actual_sha"
+
+    local vtmp
+    vtmp="$(mktemp -d "${TMPDIR:-/tmp}/spm-verify.XXXXXX")" || \
+        die "Cannot create plan verification directory"
+    if ! tar -xOf "$archive" ./.META/package > "$vtmp/package" 2>/dev/null; then
+        rm -rf "$vtmp"
+        die "Planned archive is missing .META/package: $src_rel"
+    fi
+    resolve_exec validate-manifest "$vtmp/package" >/dev/null 2>&1 || {
+        rm -rf "$vtmp"
+        die "Planned archive manifest is invalid: $src_rel"
+    }
+    if ! cmp -s "$vtmp/package" "$manifest"; then
+        rm -rf "$vtmp"
+        die "Plan manifest does not match archive bytes for '$name'"
+    fi
+    if tar -xOf "$archive" ./.META/depends > "$vtmp/depends" 2>/dev/null; then
+        :
+    else
+        : > "$vtmp/depends"
+    fi
+    if ! resolve_exec normalize-dependencies "$vtmp/depends" > "$vtmp/depends.norm" 2>/dev/null || \
+       ! resolve_exec manifest-dependencies "$vtmp/package" > "$vtmp/depends.manifest" 2>/dev/null; then
+        rm -rf "$vtmp"
+        die "Planned archive dependency metadata is invalid: $src_rel"
+    fi
+    if [ -s "$vtmp/depends.norm" ] && [ -s "$vtmp/depends.manifest" ]; then
+        if ! cmp -s "$vtmp/depends.norm" "$vtmp/depends.manifest"; then
+            rm -rf "$vtmp"
+            die "Planned archive .META/package and .META/depends disagree for '$name'"
+        fi
+        cp "$vtmp/depends.norm" "$vtmp/depends.effective" || { rm -rf "$vtmp"; die "Cannot stage plan verification"; }
+    elif [ -s "$vtmp/depends.norm" ]; then
+        cp "$vtmp/depends.norm" "$vtmp/depends.effective" || { rm -rf "$vtmp"; die "Cannot stage plan verification"; }
+    elif [ -s "$vtmp/depends.manifest" ]; then
+        cp "$vtmp/depends.manifest" "$vtmp/depends.effective" || { rm -rf "$vtmp"; die "Cannot stage plan verification"; }
+    else
+        : > "$vtmp/depends.effective" || { rm -rf "$vtmp"; die "Cannot stage plan verification"; }
+    fi
+    if ! cmp -s "$vtmp/depends.effective" "$PLAN_DIR/$deps_rel"; then
+        rm -rf "$vtmp"
+        die "Plan dependency metadata does not match archive bytes for '$name'"
+    fi
+    rm -rf "$vtmp"
+
+    local mv mr me mu mf
+    mv="$(get_val "$manifest" "name")"
+    mr="$(get_val "$manifest" "release")"; [ -n "$mr" ] || mr="1"
+    me="$(get_val "$manifest" "epoch")"
+    mu="$(get_val "$manifest" "version")"
+    mf="$(get_val "$manifest" "arch")"
+    local ident full_check
+    ident="$(resolve_exec package-identity "$mu" "$mr" "$me")" || die "Invalid planned manifest identity for $name"
+    IFS="$(printf '\t')" read -r _ _ _ full_check <<EOF
+$ident
+EOF
+    [ "$mv" = "$name" ] && [ "$mf" = "$arch" ] && [ "$full_check" = "$full" ] || \
+        die "Plan manifest identity changed for '$name': expected $name=$full/$arch, got $mv=$full_check/$mf"
+    return 0
+}
+
+plan_apply() {
+    [ -d "$PLAN_DIR" ] && [ -f "$PLAN_STATE" ] && [ -f "$PLAN_ACTIONS" ] || \
+        die "No persisted upgrade plan found at $PLAN_DIR"
+    ensure_db_layout
+    prepare_plan_resolver
+    local phase
+    phase="$(plan_get phase)"
+    if [ "$phase" = "done" ]; then
+        rm -rf "$PLAN_DIR" 2>/dev/null || true
+        fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || true
+        log "Upgrade plan already finalized"
+        reboot_warn_if_pending
+        return 0
+    fi
+    if [ "$phase" = "planned" ]; then
+        plan_set_or_die phase applying
+        phase="applying"
+    fi
+    [ "$phase" = "applying" ] || [ "$phase" = "sane-base-recorded" ] || \
+        die "Invalid plan phase '$phase' in $PLAN_STATE"
+
+    local old_target
+    old_target="$(plan_get target_sane_base)"
+    local action name epoch up rel arch full sha old_full src_rel manifest_rel deps_rel
+    local tmp_tab; tmp_tab="$(printf '\t')"
+
+    while IFS="$tmp_tab" read -r action name epoch up rel arch full sha old_full src_rel manifest_rel deps_rel; do
+        [ -n "$action" ] || continue
+        if [ "$name" = "sane-base" ]; then
+            continue
+        fi
+        if [ "$action" = "keep" ]; then
+            local keep_info keep_full keep_arch keep_rc=0
+            keep_info="$(installed_package_info "$name" 2>/dev/null)" || keep_rc=$?
+            [ "$keep_rc" -eq 0 ] || \
+                die "Plan state changed: '$name' expected keep at $full/$arch but is not installed"
+            IFS="$(printf '\t')" read -r keep_full keep_arch <<EOF
+$keep_info
+EOF
+            [ "$keep_full" = "$full" ] && [ "$keep_arch" = "$arch" ] || \
+                die "Plan state changed: '$name' is $keep_full/$keep_arch but plan expected keep at $full/$arch"
+            log "Plan action '$name' $full: keep"
+            continue
+        fi
+        case "$action" in
+            install|upgrade|downgrade) ;;
+            *) die "Invalid package action '$action' for '$name' in persisted plan" ;;
+        esac
+        local cur_info cur_full cur_arch inst_rc=0
+        cur_info="$(installed_package_info "$name" 2>/dev/null)" || inst_rc=$?
+        if [ "$inst_rc" -eq 0 ]; then
+            IFS="$(printf '\t')" read -r cur_full cur_arch <<EOF
+$cur_info
+EOF
+        else
+            cur_full="none"; cur_arch="none"
+        fi
+        if [ "$cur_full" = "$full" ] && [ "$cur_arch" = "$arch" ]; then
+            log "Plan action '$name' already at target $full; skipping reinstall"
+        else
+            verify_plan_action_archive "$name" "$epoch" "$up" "$rel" "$arch" "$full" "$sha" "$src_rel" "$manifest_rel" "$deps_rel"
+            if [ "$old_full" = "-" ]; then
+                [ "$cur_full" = "none" ] || die "Plan state changed: '$name' is installed ($cur_full) but plan expected fresh install"
+            else
+                [ "$cur_full" = "$old_full" ] || die "Plan state changed: '$name' is $cur_full but plan expected $old_full"
+            fi
+            apply_package_archive "$PLAN_DIR/$src_rel" "$PLAN_DIR/$manifest_rel" "$PLAN_DIR/$deps_rel" false
+            plan_reboot_entry_for_action "$action" "$name" "$full" "$old_full"
+            spm_test_crash "upgrade-after-$name"
+        fi
+    done < "$PLAN_ACTIONS"
+
+    # sane-base is always applied last and is the generation commit record.
+    spm_test_crash upgrade-before-sane-base
+    local sb_action="" sb_name="" sb_epoch="" sb_up="" sb_rel="" sb_arch="" sb_full="" sb_sha="" sb_old="" sb_src="" sb_manifest="" sb_deps=""
+    while IFS="$tmp_tab" read -r action name epoch up rel arch full sha old_full src_rel manifest_rel deps_rel; do
+        if [ "$name" = "sane-base" ]; then
+            sb_action="$action"; sb_name="$name"; sb_epoch="$epoch"; sb_up="$up"; sb_rel="$rel"
+            sb_arch="$arch"; sb_full="$full"; sb_sha="$sha"; sb_old="$old_full"
+            sb_src="$src_rel"; sb_manifest="$manifest_rel"; sb_deps="$deps_rel"
+            break
+        fi
+    done < "$PLAN_ACTIONS"
+    [ -n "$sb_name" ] || die "Persisted plan is missing its sane-base record action"
+    [ "$sb_full" = "$old_target" ] || die "Persisted plan sane-base target mismatch"
+
+    local sb_info sb_cur_full="" sb_cur_arch="" sb_rc=0
+    sb_info="$(installed_package_info sane-base 2>/dev/null)" || sb_rc=$?
+    if [ "$sb_rc" -eq 0 ]; then
+        IFS="$(printf '\t')" read -r sb_cur_full sb_cur_arch <<EOF
+$sb_info
+EOF
+    fi
+    if [ "$sb_cur_full" != "$sb_full" ] || [ "$sb_cur_arch" != "$sb_arch" ]; then
+        verify_plan_action_archive "$sb_name" "$sb_epoch" "$sb_up" "$sb_rel" "$sb_arch" "$sb_full" "$sb_sha" "$sb_src" "$sb_manifest" "$sb_deps"
+        if [ "$sb_old" = "-" ]; then
+            [ "$sb_cur_full" = "" ] || die "Plan state changed: sane-base is installed ($sb_cur_full) but plan expected fresh install"
+        else
+            [ "$sb_cur_full" = "$sb_old" ] || die "Plan state changed: sane-base is ${sb_cur_full:-none} but plan expected $sb_old"
+        fi
+        apply_package_archive "$PLAN_DIR/$sb_src" "$PLAN_DIR/$sb_manifest" "$PLAN_DIR/$sb_deps" true
+        plan_reboot_entry_for_action "$sb_action" "$sb_name" "$sb_full" "$sb_old"
+        spm_test_crash upgrade-after-sane-base
+    else
+        log "Plan action 'sane-base' already at target $sb_full; skipping reinstall"
+    fi
+
+    plan_set_or_die phase sane-base-recorded
+
+    # Finalize only when every target closure member is durable at its exact
+    # pin and the target sane-base meta record is installed. Idempotent after
+    # a crash between the sane-base record and plan cleanup.
+    local tc_name tc_full tc_arch tc_info tc_rc
+    while IFS="$tmp_tab" read -r tc_name tc_full tc_arch _ _; do
+        [ -n "$tc_name" ] || continue
+        tc_rc=0
+        tc_info="$(installed_package_info "$tc_name" 2>/dev/null)" || tc_rc=$?
+        [ "$tc_rc" -eq 0 ] || die "Plan incomplete: target member '$tc_name' is not installed"
+        local have_full have_arch
+        IFS="$tmp_tab" read -r have_full have_arch <<EOF
+$tc_info
+EOF
+        [ "$have_full" = "$tc_full" ] && [ "$have_arch" = "$tc_arch" ] || \
+            die "Plan incomplete: '$tc_name' is $have_full/$have_arch, expected $tc_full/$tc_arch"
+    done < "$PLAN_DIR/target-closure.tsv"
+
+    # Do not replay reboot notices during finalization: each package records
+    # its notice at commit (and committed staging retains .reboot-intent for
+    # recovery when recording failed). Replaying here would recreate a notice
+    # that a successful reboot already cleared before this resume.
+    plan_set_or_die phase "done"
+    rm -rf "$PLAN_DIR" 2>/dev/null || die "Cannot remove finalized upgrade plan directory"
+    fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || warn "finalized plan cleanup durability barrier failed"
+    log "Upgrade plan finalized: sane-base $sb_old -> $sb_full (target generation complete)"
+    reboot_warn_if_pending
+    return 0
+}
+
+cmd_plan() {
+    local index_file="" arg
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --index)
+                [ $# -ge 2 ] || die "--index requires a file argument"
+                index_file="$2"; shift 2 ;;
+            --index=*) index_file="${1#*=}"; shift ;;
+            --allow-downgrade) ALLOW_DOWNGRADE=true; shift ;;
+            --) shift; break ;;
+            -*) die "Unknown option for plan: $1" ;;
+            *) break ;;
+        esac
+    done
+    [ $# -ge 1 ] || die "Missing package archive path(s) for 'plan' subcommand"
+    # A preview must never mutate the target: acquire the exclusive lock
+    # without the automatic journal recovery and refuse pending transactions
+    # instead, so interrupted installs stay untouched until 'spm recover'.
+    lock_acquire exclusive "exclusive"
+    refuse_pending_transactions
+    prepare_plan_resolver
+    build_upgrade_plan_work "$index_file" "$@"
+    print_plan_summary "$BUILD_WORK_DIR"
+    release_lock
+}
+
+cmd_upgrade() {
+    local index_file="" resume=false abort=false arg
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --resume) resume=true; shift ;;
+            --abort) abort=true; shift ;;
+            --index)
+                [ $# -ge 2 ] || die "--index requires a file argument"
+                index_file="$2"; shift 2 ;;
+            --index=*) index_file="${1#*=}"; shift ;;
+            --allow-downgrade) ALLOW_DOWNGRADE=true; shift ;;
+            --) shift; break ;;
+            -*) die "Unknown option for upgrade: $1" ;;
+            *) break ;;
+        esac
+    done
+    acquire_lock
+    if [ "$abort" = true ]; then
+        [ "$resume" != true ] || die "--abort cannot be combined with --resume"
+        [ $# -eq 0 ] || die "'upgrade --abort' takes no archive arguments"
+        if [ ! -d "$PLAN_DIR" ] || [ ! -f "$PLAN_STATE" ]; then
+            log "No pending upgrade plan to abort"
+            reboot_warn_if_pending
+            release_lock
+            return 0
+        fi
+        local abort_phase
+        abort_phase="$(plan_get phase)"
+        [ "$abort_phase" = "planned" ] || \
+            die "Cannot abort an upgrade plan in phase '$abort_phase': actions may already be committed; use 'spm upgrade --resume'"
+        rm -rf "$PLAN_DIR" 2>/dev/null || die "Cannot remove the planned upgrade plan directory"
+        fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || \
+            warn "upgrade plan abort durability barrier failed"
+        log "Upgrade plan aborted before any action was committed"
+        reboot_warn_if_pending
+        release_lock
+        return 0
+    fi
+    if [ "$resume" = true ]; then
+        [ $# -eq 0 ] || die "'upgrade --resume' uses the persisted plan and takes no archives"
+        if [ ! -d "$PLAN_DIR" ] || [ ! -f "$PLAN_STATE" ]; then
+            log "No pending upgrade plan to resume"
+            release_lock
+            return 0
+        fi
+        ensure_db_layout
+        plan_apply
+        release_lock
+        return 0
+    fi
+    if [ -d "$PLAN_DIR" ] && [ -f "$PLAN_STATE" ]; then
+        local phase
+        phase="$(plan_get phase)"
+        if [ "$phase" != "done" ]; then
+            warn "Unfinished upgrade plan detected (phase=$phase, target sane-base $(plan_get target_sane_base)); resuming the saved target without re-resolving"
+            ensure_db_layout
+            plan_apply
+            release_lock
+            return 0
+        fi
+    fi
+    [ $# -ge 1 ] || die "Missing package archive path(s) for 'upgrade' subcommand (or use --resume)"
+    ensure_db_layout
+    prepare_plan_resolver
+    build_upgrade_plan_work "$index_file" "$@"
+    print_plan_summary "$BUILD_WORK_DIR"
+    commit_plan_dir "$BUILD_WORK_DIR"
+    # Crash hook between persisting the plan (phase=planned) and the first
+    # apply step: --abort is still valid here.
+    spm_test_crash upgrade-planned
+    plan_apply
+    release_lock
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "status takes no arguments"
+    # status reconciles resolved reboot-required state (which needs an
+    # exclusive lock to clear it safely), then reports plan/mixed-generation,
+    # world and orphan-candidate state.
+    acquire_lock
+    refuse_pending_transactions
+    prepare_resolver_helper || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
+    reboot_refresh
+    local sb_full="" sb_gen="0" sb_info="" sb_rc=0
+    sb_info="$(installed_package_info sane-base 2>/dev/null)" || sb_rc=$?
+    if [ "$sb_rc" -eq 0 ]; then
+        IFS="$(printf '\t')" read -r sb_full _ <<EOF
+$sb_info
+EOF
+        sb_gen="$(get_val "$INSTALLED_DIR/sane-base/package" "generation")"
+        [ -n "$sb_gen" ] || sb_gen="0"
+    fi
+    printf 'Sane-base: %s (generation %s)\n' "${sb_full:-not installed}" "$sb_gen"
+    if [ -d "$PLAN_DIR" ] && [ -f "$PLAN_STATE" ]; then
+        local phase old_sb target_sb idx_e idx_g idx_sg mixed="no" missing=0
+        phase="$(plan_get phase)"
+        old_sb="$(plan_get old_sane_base)"
+        target_sb="$(plan_get target_sane_base)"
+        idx_e="$(plan_get index_epoch)"; idx_g="$(plan_get index_generation)"
+        idx_sg="$(plan_get index_sane_generation)"
+        printf 'Upgrade plan: phase=%s old=%s target=%s index_epoch=%s index_generation=%s index_sane_generation=%s\n' \
+            "$phase" "$old_sb" "$target_sb" "$idx_e" "$idx_g" "$idx_sg"
+        if [ -f "$PLAN_DIR/target-closure.tsv" ]; then
+            local tc_name tc_full tc_arch tc_info tc_rc
+            while IFS="$(printf '\t')" read -r tc_name tc_full tc_arch _ _; do
+                [ -n "$tc_name" ] || continue
+                tc_rc=0
+                tc_info="$(installed_package_info "$tc_name" 2>/dev/null)" || tc_rc=$?
+                if [ "$tc_rc" -ne 0 ]; then
+                    missing=$((missing + 1)); continue
+                fi
+                local hf ha
+                IFS="$(printf '\t')" read -r hf ha <<EOF
+$tc_info
+EOF
+                if [ "$hf" != "$tc_full" ] || [ "$ha" != "$tc_arch" ]; then
+                    missing=$((missing + 1))
+                fi
+            done < "$PLAN_DIR/target-closure.tsv"
+            if [ "$missing" -gt 0 ]; then
+                mixed="yes"
+            fi
+        fi
+        if [ "$phase" = "applying" ] && [ "$mixed" = "yes" ]; then
+            printf 'State: MIXED GENERATION (%d target closure member(s) not yet at target; resume with spm upgrade --resume)\n' "$missing"
+        elif [ "$phase" = "applying" ] || [ "$phase" = "sane-base-recorded" ]; then
+            printf 'State: applying target generation (plan not finalized)\n'
+        fi
+    else
+        printf 'Upgrade plan: none\n'
+    fi
+    if [ -f "$REBOOT_REQUIRED_FILE" ] && [ -s "$REBOOT_REQUIRED_FILE" ]; then
+        printf 'Reboot required:\n'
+        while IFS="$(printf '\t')" read -r p f b; do
+            [ -n "${p:-}" ] || continue
+            printf '  %s %s (boot_id %s)\n' "$p" "$f" "${b:-unknown}"
+        done < "$REBOOT_REQUIRED_FILE"
+    else
+        printf 'Reboot required: no\n'
+    fi
+    printf 'World:\n'
+    if [ -f "$WORLD_FILE" ]; then
+        awk 'NF { print "  " $1 }' "$WORLD_FILE"
+    fi
+    printf 'Orphan candidates:\n'
+    local orphans
+    orphans="$(world_report_orphans)"
+    if [ -n "$orphans" ]; then
+        printf '%s\n' "$orphans" | sed 's/^/  /'
+    else
+        printf '  none\n'
+    fi
+    release_lock
+}
+
+cmd_world() {
+    local op="list" pkg=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            list|report|add|remove)
+                [ "$op" = "list" ] || die "Multiple world operations given"
+                op="$1"; shift ;;
+            --) shift; break ;;
+            -*) die "Unknown option for world: $1" ;;
+            *)
+                [ -n "$pkg" ] && die "Unexpected argument for world: $1"
+                pkg="$1"; shift ;;
+        esac
+    done
+    case "$op" in
+        add|remove)
+            [ -n "$pkg" ] || die "world $op requires a package name"
+            validate_pkg_name "$pkg" ;;
+        list|report)
+            [ -z "$pkg" ] || die "world $op takes no package name" ;;
+        *) die "Unknown world operation: $op" ;;
+    esac
+    case "$op" in
+        report|list)
+            acquire_shared_lock
+            refuse_pending_transactions
+            prepare_resolver_helper || \
+                die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
+            if [ "$op" = "list" ]; then
+                world_cmd_list
+            else
+                printf 'World entries:\n'
+                world_cmd_list | sed 's/^/  /'
+                printf 'Orphan candidates:\n'
+                local orphans; orphans="$(world_report_orphans)"
+                if [ -n "$orphans" ]; then printf '%s\n' "$orphans" | sed 's/^/  /'; else printf '  none\n'; fi
+            fi
+            release_lock
+            ;;
+        add)
+            acquire_lock
+            refuse_when_plan_pending
+            ensure_db_layout
+            [ -d "$INSTALLED_DIR/$pkg" ] || die "Cannot add '$pkg' to world: package is not installed"
+            local tmp="${SPM_DB_DIR}/.world.tmp.$$"
+            { if [ -f "$WORLD_FILE" ]; then cat "$WORLD_FILE"; fi; printf '%s\n' "$pkg"; } | \
+                awk 'NF && !seen[$0]++' | LC_ALL=C sort -u > "$tmp" || die "Cannot prepare world update"
+            world_publish_tmp "$tmp"
+            log "Added explicit world entry: $pkg"
+            reboot_warn_if_pending
+            release_lock
+            ;;
+        remove)
+            acquire_lock
+            refuse_when_plan_pending
+            ensure_db_layout
+            if [ ! -f "$WORLD_FILE" ] || ! awk -v p="$pkg" 'NF && $1==p {found=1} END {exit !found}' "$WORLD_FILE"; then
+                die "Package '$pkg' is not listed in world"
+            fi
+            local tmp="${SPM_DB_DIR}/.world.tmp.$$"
+            awk -v p="$pkg" '$1 != p' "$WORLD_FILE" | awk 'NF && !seen[$0]++' | LC_ALL=C sort -u > "$tmp" || die "Cannot prepare world update"
+            world_publish_tmp "$tmp"
+            log "Removed explicit world entry: $pkg"
+            if [ -d "$INSTALLED_DIR/$pkg" ]; then
+                warn "Package '$pkg' remains installed; it may now be reported as an orphan candidate"
+            fi
+            reboot_warn_if_pending
+            release_lock
+            ;;
+    esac
 }
 
 # Re-verify candidate identity and archive hash immediately before applying an
@@ -3029,6 +4570,7 @@ cmd_install() {
     done
 
     acquire_lock
+    refuse_when_plan_pending
 
     # Ensure DB directories exist and persist the bootstrap layout before any
     # validation or transaction work.
@@ -3071,6 +4613,70 @@ cmd_install() {
         inspect_archive_metadata "$private_archive" "$workdir"
     done
 
+    # Origin-aware roots: a sane-base plan treats closure members supplied as
+    # candidate archives as dependency-only; only sane-base itself (plus any
+    # extra archives outside its closure) are explicit root requests that may
+    # enter /var/lib/spm/world.
+    : > "$PLAN_TMP/roots"
+    local sane_idx=0 ci=1 cname=""
+    while [ "$ci" -le "$idx" ]; do
+        cname="$(cut -f1 "$PLAN_TMP/pkg-$ci/meta")"
+        if [ "$cname" = "sane-base" ]; then
+            sane_idx="$ci"
+        fi
+        ci=$((ci + 1))
+    done
+    if [ "$sane_idx" -gt 0 ]; then
+        # Transitive closure reachable from sane-base using candidate metadata.
+        : > "$PLAN_TMP/cand-graph"
+        ci=1
+        while [ "$ci" -le "$idx" ]; do
+            cname="$(cut -f1 "$PLAN_TMP/pkg-$ci/meta")"
+            cdeps="$(resolve_exec dependencies-names "$PLAN_TMP/pkg-$ci/effective-deps" | tr '\n' ' ')"
+            printf '%s|%s\n' "$cname" "$cdeps" >> "$PLAN_TMP/cand-graph"
+            ci=$((ci + 1))
+        done
+        awk -F'|' -v start="sane-base" '
+            BEGIN { n=0 }
+            { name[++n]=$1; deps[$1]=$2 }
+            END {
+                queue[1]=start; head=1; tail=1; seen[start]=1
+                while (head <= tail) {
+                    cur=queue[head++]
+                    m=split(deps[cur], a, /[[:space:]]+/)
+                    for (i=1;i<=m;i++) if (a[i] != "" && !(a[i] in seen)) { seen[a[i]]=1; queue[++tail]=a[i] }
+                }
+                for (i=1;i<=tail;i++) print queue[i]
+            }
+        ' "$PLAN_TMP/cand-graph" > "$PLAN_TMP/closure-names"
+        printf 'sane-base\n' >> "$PLAN_TMP/roots"
+        ci=1
+        while [ "$ci" -le "$idx" ]; do
+            cname="$(cut -f1 "$PLAN_TMP/pkg-$ci/meta")"
+            if ! grep -qxF "$cname" "$PLAN_TMP/closure-names"; then
+                printf '%s\n' "$cname" >> "$PLAN_TMP/roots"
+            fi
+            ci=$((ci + 1))
+        done
+        # Report (never silently prune) dependency-only members that an existing
+        # world already lists explicitly.
+        if [ -f "$WORLD_FILE" ]; then
+            while IFS= read -r wname; do
+                [ -n "$wname" ] || continue
+                if [ "$wname" != "sane-base" ] && grep -qxF "$wname" "$PLAN_TMP/closure-names"; then
+                    warn "Existing explicit world entry '$wname' is a sane-base closure member; preserving it (remove explicitly with 'spm world remove $wname')"
+                fi
+            done < "$WORLD_FILE"
+        fi
+    else
+        ci=1
+        while [ "$ci" -le "$idx" ]; do
+            cut -f1 "$PLAN_TMP/pkg-$ci/meta" >> "$PLAN_TMP/roots"
+            ci=$((ci + 1))
+        done
+        LC_ALL=C sort -u "$PLAN_TMP/roots" -o "$PLAN_TMP/roots"
+    fi
+
     # Resolution happens only after the exclusive lock and journal recovery.
     build_install_plan "$idx"
 
@@ -3089,6 +4695,17 @@ cmd_install() {
                     display_version="$p_epoch:$p_up-$p_rel"
                 fi
                 log "Package '$p_name' ($display_version) is already installed; keeping it"
+                if grep -qxF "$p_name" "$PLAN_TMP/roots"; then
+                    if [ ! -f "$WORLD_FILE" ] || \
+                       ! awk -v p="$p_name" 'NF && $1==p {found=1} END {exit !found}' "$WORLD_FILE"; then
+                        local keep_world_tmp="${SPM_DB_DIR}/.world.tmp.$$"
+                        { if [ -f "$WORLD_FILE" ]; then cat "$WORLD_FILE"; fi; printf '%s\n' "$p_name"; } | \
+                            awk 'NF && !seen[$0]++' | LC_ALL=C sort -u > "$keep_world_tmp" || \
+                            die "Cannot prepare world update for kept package '$p_name'"
+                        world_publish_tmp "$keep_world_tmp"
+                        log "Added explicit world entry: $p_name"
+                    fi
+                fi
                 ;;
             install|upgrade|downgrade)
                 verify_candidate_before_apply "$action" "$p_name" "$p_epoch" "$p_up" \
@@ -3108,7 +4725,30 @@ cmd_install() {
                     j=$((j + 1))
                 done
                 [ "$found" -eq 1 ] || die "Resolver returned unknown candidate source: $p_src"
-                apply_package_archive "$p_src" "$meta_file" "$eff_file"
+                local add_world=false
+                if grep -qxF "$p_name" "$PLAN_TMP/roots"; then
+                    add_world=true
+                fi
+                apply_package_archive "$p_src" "$meta_file" "$eff_file" "$add_world"
+                local applied_full old_full_disp
+                if [ "$p_epoch" = "0" ]; then
+                    applied_full="${p_up}-${p_rel}"
+                else
+                    applied_full="${p_epoch}:${p_up}-${p_rel}"
+                fi
+                if [ "$old_epoch" = "-" ]; then
+                    old_full_disp="-"
+                elif [ "$old_epoch" = "0" ]; then
+                    old_full_disp="${old_up}-${old_rel}"
+                else
+                    old_full_disp="${old_epoch}:${old_up}-${old_rel}"
+                fi
+                if package_requires_reboot "$p_name" && [ "$old_full_disp" != "$applied_full" ]; then
+                    # reboot_record_entry is journaled inside apply_package_archive;
+                    # this post-apply call is a safety net for normal completion.
+                    reboot_record_entry "$p_name" "$applied_full" || \
+                        warn "Could not persist reboot-required state for $p_name=$applied_full"
+                fi
                 ;;
             *)
                 die "Dependency resolver returned unsupported install action: $action"
@@ -3116,6 +4756,7 @@ cmd_install() {
         esac
     done < "$plan_file"
 
+    reboot_warn_if_pending
     release_lock
 }
 
@@ -3125,11 +4766,12 @@ apply_package_archive() {
     local archive_file="$1"
     local pkg_manifest_file="$2"
     local tmp_effdeps="$3"
+    local add_to_world="${4:-true}"
 
     local manifest_content=""
     manifest_content="$(cat "$pkg_manifest_file")" || die "Cannot read planned manifest"
 
-    local pkg_name pkg_version pkg_release pkg_arch pkg_base pkg_desc pkg_epoch pkg_full
+    local pkg_name pkg_version pkg_release pkg_arch pkg_base pkg_desc pkg_epoch pkg_full pkg_type
     pkg_name="$(get_val_from_str "$manifest_content" "name")"
     pkg_version="$(get_val_from_str "$manifest_content" "version")"
     pkg_release="$(get_val_from_str "$manifest_content" "release")"
@@ -3137,6 +4779,7 @@ apply_package_archive() {
     pkg_arch="$(get_val_from_str "$manifest_content" "arch")"
     pkg_base="$(get_val_from_str "$manifest_content" "base")"
     pkg_desc="$(get_val_from_str "$manifest_content" "description")"
+    pkg_type="$(get_val_from_str "$manifest_content" "type")"
 
     [ -n "$pkg_name" ] || die "Manifest missing 'name'"
     [ -n "$pkg_version" ] || die "Manifest missing 'version'"
@@ -3148,6 +4791,11 @@ apply_package_archive() {
     validate_pkg_name "$pkg_name"
     [ "$pkg_arch" = "x86_64" ] || [ "$pkg_arch" = "all" ] || die "Architecture '$pkg_arch' is not supported (must be 'x86_64' or 'all')"
     [ "$pkg_base" = "true" ] || [ "$pkg_base" = "false" ] || die "Invalid base flag '$pkg_base' (must be 'true' or 'false')"
+    [ -n "$pkg_type" ] || pkg_type="package"
+    case "$pkg_type" in
+        package|meta) ;;
+        *) die "Invalid package type '$pkg_type' (must be 'package' or 'meta')" ;;
+    esac
 
     local identity=""
     identity="$(resolve_exec package-identity "$pkg_version" "$pkg_release" "$pkg_epoch")" || exit 1
@@ -3157,14 +4805,28 @@ apply_package_archive() {
 $identity
 EOF
 
+    # Pre-transaction installed identity, captured before any DB mutation: the
+    # reboot intent written into the staging tree before the commit sentinel
+    # needs the *old* version to decide whether the boot/runtime set changes.
+    local pre_commit_old_full=""
+    pre_commit_old_full="$(installed_package_info "$pkg_name" 2>/dev/null | cut -f1)" || pre_commit_old_full=""
+
     log "Step 3/6: Checking for file collisions against providers index..."
     local files_content
-    files_content="$(tar -xOf "$archive_file" ./.META/files 2>/dev/null || { die "Archive is missing mandatory .META/files"; })"
-    [ -n "$files_content" ] || { die "Archive metadata .META/files is empty"; }
+    files_content="$(tar -xOf "$archive_file" ./.META/files 2>/dev/null)" || { die "Archive is missing mandatory .META/files"; }
+    if [ "$pkg_type" = "meta" ]; then
+        [ -z "$files_content" ] || die "Meta package .META/files must be empty (type=meta)"
+    else
+        [ -n "$files_content" ] || die "Archive metadata .META/files is empty"
+    fi
 
     local tmp_files
     tmp_files="$(mktemp "${TMPDIR:-/tmp}/spm-files.XXXXXX")"
-    printf '%s\n' "$files_content" > "$tmp_files"
+    if [ -n "$files_content" ]; then
+        printf '%s\n' "$files_content" > "$tmp_files"
+    else
+        : > "$tmp_files"
+    fi
 
     # Pre-extraction inspection: reject duplicate entries in .META/files
     if LC_ALL=C sort "$tmp_files" | uniq -d | grep -q .; then
@@ -3274,6 +4936,49 @@ EOF
     # rejection here leaves executable files and records untouched.
     doas_preflight "$STAGING_DIR" "$pkg_name"
 
+    # Strict base=true unowned-file claim verification. A base package may only
+    # claim an unowned pre-existing path when type, mode, symlink target and
+    # content/hash match the validated payload exactly; it never overwrites an
+    # owned path (already rejected above) or silently replaces a differing file.
+    if [ "$pkg_base" = "true" ]; then
+        while IFS= read -r fline || [ -n "$fline" ]; do
+            [ -n "$fline" ] || continue
+            case "$fline" in
+                */) continue ;;
+            esac
+            local claim_norm="/$fline"
+            local claim_owner
+            claim_owner="$(awk -v p="$claim_norm" -F'\t' '$1 == p { print $2; exit }' "$PROVIDERS_FILE" 2>/dev/null || true)"
+            [ -z "$claim_owner" ] || continue
+            local claim_disk="${TARGET_ROOT}/${fline}"
+            local claim_staged="$STAGING_DIR/x/$fline"
+            if [ ! -e "$claim_disk" ] && [ ! -L "$claim_disk" ]; then
+                continue
+            fi
+            if [ "$fline" = "usr/bin/doas" ] && [ -f "$claim_disk" ] && [ ! -L "$claim_disk" ] && doas_existing_is_trusted "$claim_disk"; then
+                continue
+            fi
+            if [ -L "$claim_staged" ]; then
+                if [ ! -L "$claim_disk" ] || [ "$(readlink "$claim_staged")" != "$(readlink "$claim_disk")" ]; then
+                    discard_staging_and_abort "Base package '$pkg_name' cannot claim unowned symlink '$claim_norm': type/target mismatch"
+                fi
+            else
+                if [ ! -f "$claim_staged" ] || [ -L "$claim_disk" ] || [ ! -f "$claim_disk" ]; then
+                    discard_staging_and_abort "Base package '$pkg_name' cannot claim unowned path '$claim_norm': type mismatch"
+                fi
+                local staged_mode disk_mode
+                staged_mode="$(stat -c '%a' "$claim_staged" 2>/dev/null || true)"
+                disk_mode="$(stat -c '%a' "$claim_disk" 2>/dev/null || true)"
+                if [ -z "$staged_mode" ] || [ "$staged_mode" != "$disk_mode" ]; then
+                    discard_staging_and_abort "Base package '$pkg_name' cannot claim unowned path '$claim_norm': mode mismatch ($disk_mode != $staged_mode)"
+                fi
+                if ! cmp -s "$claim_staged" "$claim_disk"; then
+                    discard_staging_and_abort "Base package '$pkg_name' cannot claim unowned path '$claim_norm': content/hash mismatch"
+                fi
+            fi
+        done < "$STAGING_DIR/.META/files"
+    fi
+
     log "Step 5/6: Committing files atomically via rename(2) avoiding ETXTBSY..."
     # Build complete journal snapshot in .journal.prep BEFORE activating .journal
     local ROLLBACK_PREP="$STAGING_DIR/.journal.prep"
@@ -3300,6 +5005,15 @@ EOF
         cp -a "$WORLD_FILE" "$ROLLBACK_PREP/world"
     else
         touch "$ROLLBACK_PREP/no_world"
+    fi
+    # Encode the intended origin-aware world action in the durable journal.
+    # Recovery rollback restores the world snapshot; committed recovery keeps
+    # the already-published world. This marker records whether the transaction
+    # was allowed to add the package as an explicit root or was dependency-only.
+    if [ "$add_to_world" = true ]; then
+        printf 'add\t%s\n' "$pkg_name" > "$ROLLBACK_PREP/world_action" || rollback_transaction
+    else
+        printf 'none\t%s\n' "$pkg_name" > "$ROLLBACK_PREP/world_action" || rollback_transaction
     fi
     if [ -d "$RDEPS_DIR" ]; then
         cp -a "$RDEPS_DIR" "$ROLLBACK_PREP/rdeps"
@@ -3669,18 +5383,21 @@ EOF
         done < "$dep_names_file"
     fi
 
-    # Prepare world manifest temp
+    # Prepare world manifest temp only for explicit root requests. Dependency
+    # and planned member installs must not gain world entries.
     local tmp_world="${STAGING_DIR}/.world.tmp"
     rm -f "$tmp_world" "${tmp_world}.sorted"
-    if [ -f "$WORLD_FILE" ]; then
-        cp -p "$WORLD_FILE" "$tmp_world" || rollback_transaction
-    else
-        touch "$tmp_world" || rollback_transaction
+    if [ "$add_to_world" = true ]; then
+        if [ -f "$WORLD_FILE" ]; then
+            cp -p "$WORLD_FILE" "$tmp_world" || rollback_transaction
+        else
+            touch "$tmp_world" || rollback_transaction
+        fi
+        printf '%s\n' "$pkg_name" >> "$tmp_world" || rollback_transaction
+        LC_ALL=C sort -u "$tmp_world" -o "${tmp_world}.sorted" || rollback_transaction
+        fsync_add_file_node "${tmp_world}.sorted" || durability_abort "database preparation"
+        rm -f "$tmp_world"
     fi
-    printf '%s\n' "$pkg_name" >> "$tmp_world" || rollback_transaction
-    LC_ALL=C sort -u "$tmp_world" -o "${tmp_world}.sorted" || rollback_transaction
-    fsync_add_file_node "${tmp_world}.sorted" || durability_abort "database preparation"
-    rm -f "$tmp_world"
 
     # Barrier: every DB temp file is durable before any rename touches the DB.
     fsync_list_flush_require "database preparation"
@@ -3724,11 +5441,23 @@ EOF
         done < "$dep_names_file"
     fi
 
-    mv -fT "${tmp_world}.sorted" "$WORLD_FILE" || rollback_transaction
-    fsync_list_add "$SPM_DB_DIR" || durability_abort "database switch"
+    if [ "$add_to_world" = true ]; then
+        mv -fT "${tmp_world}.sorted" "$WORLD_FILE" || rollback_transaction
+        fsync_list_add "$SPM_DB_DIR" || durability_abort "database switch"
+    fi
 
     # Barrier: all DB files and their directories durable before the sentinel.
     fsync_list_flush_require "database switch"
+
+    # Persist the reboot intent inside the transaction tree: a crash after the
+    # commit sentinel but before the post-commit bookkeeping must still record
+    # reboot-required during recovery. A rolled-back transaction discards the
+    # file together with its staging tree.
+    if package_requires_reboot "$pkg_name" && [ "$pre_commit_old_full" != "$pkg_full" ]; then
+        printf '%s\t%s\n' "$pkg_name" "$pkg_full" > "$STAGING_DIR/.reboot-intent" || rollback_transaction
+        fsync_exec_paths "$STAGING_DIR/.reboot-intent" "$STAGING_DIR" >/dev/null 2>&1 || \
+            durability_abort "reboot intent preparation"
+    fi
 
     # Two-phase commit sentinel: atomically rename .journal -> .committed BEFORE cleanup
     # so SIGKILL during cleanup never causes recovery to roll back a committed package.
@@ -3778,6 +5507,14 @@ EOF
     # keeps the same complete new state.
     rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
 
+    # Record reboot-required BEFORE cleanup removes the staging tree: a crash
+    # between the sentinel and the post-commit bookkeeping otherwise loses the
+    # notice (recovery keeps the committed change but had no intent to replay).
+    if package_requires_reboot "$pkg_name" && [ "$pre_commit_old_full" != "$pkg_full" ]; then
+        reboot_record_entry "$pkg_name" "$pkg_full" || \
+            leave_for_recovery "cannot persist reboot-required after commit"
+    fi
+
     CURRENT_STAGING_DIR=""
     CURRENT_PKG_NAME=""
     finish_committed_cleanup "$STAGING_DIR" "install $pkg_name"
@@ -3818,12 +5555,37 @@ cmd_remove() {
     validate_pkg_name "$pkg_name"
 
     acquire_lock
+    refuse_when_plan_pending
 
     local pkg_installed_dir="$INSTALLED_DIR/$pkg_name"
     [ -d "$pkg_installed_dir" ] || {
         release_lock
         die "Package '$pkg_name' is not installed"
     }
+
+    local removed_full=""
+    removed_full="$(installed_package_info "$pkg_name" 2>/dev/null | cut -f1)" || removed_full=""
+
+    # Check reverse dependencies using the authoritative installed depends
+    # constraints (same grammar parser as install/resolver). rdeps is only a
+    # lookup index and may be stale. This runs before the base flag check so
+    # the error names the dependent (for example sane-base's exact pins).
+    prepare_resolver_helper || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
+    local dependent_lines=""
+    dependent_lines="$(resolve_exec dependents "$INSTALLED_DIR" "$pkg_name")" || {
+        release_lock
+        die "Failed to determine dependents of '$pkg_name'"
+    }
+    if [ -n "$dependent_lines" ]; then
+        local dependents
+        dependents="$(printf '%s\n' "$dependent_lines" | awk -F '\t' '{ if (!seen[$1]++) names = (names ? names " " $1 : $1) } END { print names }')"
+        if [ "$force" != true ]; then
+            release_lock
+            die "Cannot remove '$pkg_name': required by dependent package(s): $dependents"
+        fi
+        warn "Removing '$pkg_name' with --force leaves dependent package(s) broken: $dependents"
+    fi
 
     # Check base package protection
     local pmanifest="$pkg_installed_dir/package"
@@ -3842,26 +5604,6 @@ cmd_remove() {
        doas_existing_is_trusted "${TARGET_ROOT}/usr/bin/doas"; then
         release_lock
         die "Cannot remove package '$pkg_name' providing trusted privileged /usr/bin/doas without --force"
-    fi
-
-    # Check reverse dependencies using the authoritative installed depends
-    # constraints (same grammar parser as install/resolver). rdeps is only a
-    # lookup index and may be stale.
-    prepare_resolver_helper || \
-        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
-    local dependent_lines=""
-    dependent_lines="$(resolve_exec dependents "$INSTALLED_DIR" "$pkg_name")" || {
-        release_lock
-        die "Failed to determine dependents of '$pkg_name'"
-    }
-    if [ -n "$dependent_lines" ]; then
-        local dependents
-        dependents="$(printf '%s\n' "$dependent_lines" | awk -F '\t' '{ if (!seen[$1]++) names = (names ? names " " $1 : $1) } END { print names }')"
-        if [ "$force" != true ]; then
-            release_lock
-            die "Cannot remove '$pkg_name': required by dependent package(s): $dependents"
-        fi
-        warn "Removing '$pkg_name' with --force leaves dependent package(s) broken: $dependents"
     fi
 
     # Journaled removal: DB snapshot first, then detach the DB, then move the
@@ -4085,6 +5827,16 @@ cmd_remove() {
 
     spm_test_crash remove-post-trash
 
+    # Persist the reboot intent for the removed version inside the transaction
+    # tree (see the install path): recovery replays it for a committed removal
+    # and discards it together with the staging tree on rollback.
+    if package_requires_reboot "$pkg_name" && [ -n "$removed_full" ]; then
+        printf '%s\t%s\n' "$pkg_name" "$removed_full" > "$STAGING_DIR/.reboot-intent" || \
+            rollback_transaction
+        fsync_exec_paths "$STAGING_DIR/.reboot-intent" "$STAGING_DIR" >/dev/null 2>&1 || \
+            durability_abort "removal reboot intent preparation"
+    fi
+
     log "Step 3/3: Committing removal..."
     # Two-phase commit sentinel: all detached DB state and source directory
     # removals are durable before .committed can be published. The lock must
@@ -4119,6 +5871,14 @@ cmd_remove() {
     fi
     rm -f "$STAGING_DIR/.commit-uncertain" 2>/dev/null || true
     spm_test_crash remove-post-commit
+
+    # Record reboot-required BEFORE cleanup removes the staging tree (see the
+    # install path): a crash between the commit and the post-commit cleanup
+    # must still keep the notice.
+    if package_requires_reboot "$pkg_name" && [ -n "$removed_full" ]; then
+        reboot_record_entry "$pkg_name" "$removed_full" || \
+            leave_for_recovery "cannot persist reboot-required after removal commit"
+    fi
 
     # Directory list for the post-commit prune (the staging tree goes away).
     local tmp_dirs_rem=""
@@ -4161,6 +5921,7 @@ cmd_remove() {
     fi
 
     log "SUCCESS: Package '$pkg_name' successfully removed"
+    reboot_warn_if_pending
     release_lock
 }
 
@@ -4195,6 +5956,7 @@ cmd_validate_source() {
     sv_arch="$(get_val "$source_dir/.META/package" "arch")"
     sv_base="$(get_val "$source_dir/.META/package" "base")"
     sv_desc="$(get_val "$source_dir/.META/package" "description")"
+    sv_type="$(get_val "$source_dir/.META/package" "type")"
     [ -n "$sv_name" ] || die "Manifest missing 'name'"
     [ -n "$sv_version" ] || die "Manifest missing 'version'"
     [ -n "$sv_arch" ] || die "Manifest missing 'arch'"
@@ -4204,6 +5966,18 @@ cmd_validate_source() {
     validate_pkg_name "$sv_name"
     [ "$sv_arch" = "x86_64" ] || [ "$sv_arch" = "all" ] || die "Architecture '$sv_arch' is not supported (must be 'x86_64' or 'all')"
     [ "$sv_base" = "true" ] || [ "$sv_base" = "false" ] || die "Invalid base flag '$sv_base' (must be 'true' or 'false')"
+    [ -n "$sv_type" ] || sv_type="package"
+    case "$sv_type" in
+        package)
+            [ -n "$(find -H "$source_dir/x" -mindepth 1 -print -quit 2>/dev/null)" ] || \
+                die "Package '$sv_name' payload ./x/ is empty; only type=meta packages may have an empty payload"
+            ;;
+        meta)
+            [ -z "$(find -H "$source_dir/x" -mindepth 1 -print -quit 2>/dev/null)" ] || \
+                die "Meta package '$sv_name' must have an empty ./x/ payload (type=meta)"
+            ;;
+        *) die "Invalid package type '$sv_type' (must be 'package' or 'meta')" ;;
+    esac
     resolve_exec package-identity "$sv_version" "$sv_release" "$sv_epoch" >/dev/null || exit 1
     if [ -f "$source_dir/.META/depends" ]; then
         # Source .META/depends may be noncanonical (for example unsorted
@@ -4272,6 +6046,164 @@ cmd_validate_source() {
     log "Source tree validated by spm (read-only): $source_dir"
 }
 
+# Subcommand: snapshot-archives -- read-only selection of the sane-base
+# closure from a local snapshot directory. Prints one archive path per line
+# (closure members followed by sane-base itself). Never mutates the snapshot or
+# a target database.
+cmd_snapshot_archives() {
+    local dir="" sane_archive=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --sane-base)
+                [ $# -ge 2 ] || die "--sane-base requires an archive path"
+                sane_archive="$2"; shift 2 ;;
+            --sane-base=*)
+                sane_archive="${1#*=}"; shift ;;
+            --) shift; break ;;
+            -h|--help)
+                printf 'Usage: spm snapshot-archives [--sane-base FILE] <packages-dir>\n'
+                return 0 ;;
+            -*) die "Unknown option for snapshot-archives: $1" ;;
+            *)
+                [ -z "$dir" ] || die "snapshot-archives accepts exactly one packages directory"
+                dir="$1"; shift ;;
+        esac
+    done
+    [ -n "$dir" ] || die "Usage: spm snapshot-archives [--sane-base FILE] <packages-dir>"
+    [ -d "$dir" ] || die "Snapshot directory not found: $dir"
+    dir="$(CDPATH='' cd -- "$dir" && pwd -P)" || die "Cannot resolve snapshot directory: $dir"
+
+    prepare_resolver_helper || \
+        die "dependency resolver helper 'spm-resolve' not found or not executable (expected $SPM_RESOLVE_DEFAULT or SPM_RESOLVE_HELPER)"
+    local tmp_base
+    tmp_base="$(host_pin_temp_base)" || die "No writable host temp directory outside target root"
+    PLAN_TMP="$(mktemp -d "$tmp_base/spm-snapshot.XXXXXX")" || die "Cannot create snapshot selection temp directory"
+    mkdir -p "$PLAN_TMP/scan" || die "Cannot create snapshot scan directory"
+    : > "$PLAN_TMP/candidates.tsv" || die "Cannot create snapshot candidate list"
+    : > "$PLAN_TMP/seen-shas" || die "Cannot create snapshot hash list"
+
+    local idx=0 f work arc_sha p_type p_base p_generation
+    for f in "$dir"/*.spm.tar.xz "$dir"/*.spm.tar.gz; do
+        [ -f "$f" ] || continue
+        [ ! -L "$f" ] || die "Snapshot archive must not be a symlink: $f"
+        arc_sha="$(sha256sum "$f" | cut -d' ' -f1)"
+        if grep -q "^${arc_sha}	" "$PLAN_TMP/seen-shas"; then
+            continue
+        fi
+        idx=$((idx + 1))
+        work="$PLAN_TMP/scan/pkg-$idx"
+        archive_preflight_check "$f"
+        inspect_archive_metadata "$f" "$work"
+        local m_name m_epoch m_up m_rel m_arch m_full m_sha
+        {
+            IFS="$(printf '\t')" read -r m_name m_epoch m_up m_rel m_arch m_full m_sha
+        } < "$work/meta"
+        p_type="$(get_val "$work/package" "type")"; [ -n "$p_type" ] || p_type="package"
+        p_base="$(get_val "$work/package" "base")"; [ -n "$p_base" ] || p_base="false"
+        p_generation="$(get_val "$work/package" "generation")"; [ -n "$p_generation" ] || p_generation="-"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$idx" "$m_name" "$m_epoch" "$m_up" "$m_rel" "$m_full" "$m_arch" \
+            "$m_sha" "$p_type" "$p_base" "$p_generation" "$f" >> "$PLAN_TMP/candidates.tsv" || \
+            die "Cannot record snapshot candidate: $f"
+        printf '%s\t%s\n' "$arc_sha" "$f" >> "$PLAN_TMP/seen-shas" || \
+            die "Cannot record snapshot archive hash: $f"
+    done
+    [ "$idx" -gt 0 ] || die "No .spm archive found in snapshot directory: $dir"
+
+    local sane_idx=""
+    if [ -n "$sane_archive" ]; then
+        [ -f "$sane_archive" ] || die "Selected sane-base archive not found: $sane_archive"
+        local sane_abs
+        sane_abs="$(CDPATH='' cd -- "$(dirname -- "$sane_archive")" && pwd -P)/$(basename -- "$sane_archive")"
+        sane_idx="$(awk -F'\t' -v p="$sane_abs" '$12==p {print $1; exit}' "$PLAN_TMP/candidates.tsv")"
+        [ -n "$sane_idx" ] || die "Selected sane-base archive is not inside snapshot directory: $sane_abs"
+    else
+        # Default to the highest sane-base generation in the local snapshot;
+        # a tie at the same generation is ambiguous and requires --sane-base.
+        local sane_pick
+        sane_pick="$(awk -F'\t' '
+            $2=="sane-base" {
+                g = $11 + 0
+                if (g > max) { max = g; idx = $1; count = 1 }
+                else if (g == max) { count++ }
+            }
+            END {
+                if (count == 0) print "NONE"
+                else if (count > 1) print "AMBIGUOUS"
+                else print idx
+            }
+        ' "$PLAN_TMP/candidates.tsv")"
+        [ "$sane_pick" != "NONE" ] || \
+            die "Snapshot directory contains no sane-base archive: $dir"
+        [ "$sane_pick" != "AMBIGUOUS" ] || \
+            die "Snapshot directory contains multiple sane-base archives for the same highest generation; select one with --sane-base"
+        sane_idx="$sane_pick"
+    fi
+
+    local s_name s_epoch s_rel s_full s_arch s_type s_base s_gen s_path
+    local sane_row
+    sane_row="$(awk -F'\t' -v i="$sane_idx" '$1==i {print; exit}' "$PLAN_TMP/candidates.tsv")"
+    {
+        IFS="$(printf '\t')" read -r _ s_name s_epoch _ s_rel s_full s_arch _ s_type s_base s_gen s_path
+    } <<EOF
+$sane_row
+EOF
+    [ "$s_name" = "sane-base" ] || die "Selected archive is not sane-base: $s_name"
+    [ "$s_type" = "meta" ] || die "sane-base must be type=meta (true meta-package with empty payload)"
+    [ "$s_base" = "true" ] || die "sane-base must be base=true"
+    [ "$s_arch" = "x86_64" ] || die "sane-base must be arch=x86_64"
+    case "$s_gen" in ""|0|"-"|*[!0-9]*) die "sane-base manifest missing positive generation=" ;; esac
+    [ "$s_full" = "${s_gen}-1" ] && [ "$s_epoch" = "0" ] && [ "$s_rel" = "1" ] || \
+        die "sane-base version identity must be generation=$s_gen release 1 epoch 0 (got $s_full)"
+    [ -z "$(tar -xOf "$s_path" ./.META/files 2>/dev/null)" ] || \
+        die "sane-base .META/files must be empty (type=meta)"
+    [ -z "$(tar -xOf "$s_path" ./.META/sha256 2>/dev/null)" ] || \
+        die "sane-base .META/sha256 must be empty (type=meta)"
+
+    local raw_dep="$PLAN_TMP/sane.depends.raw" pins="$PLAN_TMP/sane.depends"
+    if tar -xOf "$s_path" ./.META/depends > "$raw_dep" 2>/dev/null; then
+        :
+    else
+        : > "$raw_dep" || die "Cannot stage sane-base depends"
+    fi
+    resolve_exec normalize-dependencies "$raw_dep" > "$pins" || \
+        die "sane-base .META/depends is invalid"
+    [ -s "$pins" ] || die "sane-base depends is empty; target closure is required"
+
+    local selected="$PLAN_TMP/selected"
+    : > "$selected" || die "Cannot create selected archive list"
+    while IFS= read -r pin || [ -n "$pin" ]; do
+        [ -n "$pin" ] || continue
+        case "$pin" in
+            name=*) die "invalid sane-base pin: $pin" ;;
+            *=*=*) die "invalid sane-base pin: $pin" ;;
+            *=*) ;;
+            *) die "sane-base depends must use exact pins (name=version-release): $pin" ;;
+        esac
+        local pin_name="${pin%%=*}" pin_ver="${pin#*=}" pin_canon
+        validate_pkg_name "$pin_name" 2>/dev/null || die "Invalid package name in sane-base pin: $pin"
+        pin_canon="$(resolve_exec validate-version "$pin_ver" 2>/dev/null)" || \
+            die "sane-base exact pin '$pin' is not a complete canonical version-release"
+        [ "$pin_canon" = "$pin_ver" ] || \
+            die "sane-base exact pin '$pin' is not canonical (expected '$pin_canon')"
+        local matches match_count
+        matches="$(awk -F'\t' -v n="$pin_name" -v v="$pin_ver" '$2==n && $6==v {print $12}' "$PLAN_TMP/candidates.tsv")"
+        match_count="$(printf '%s\n' "$matches" | awk 'NF {n++} END {print n+0}')"
+        [ "$match_count" -ge 1 ] || \
+            die "Target closure exact pin $pin_name=$pin_ver has no matching archive in snapshot $dir"
+        [ "$match_count" -eq 1 ] || \
+            die "Multiple candidate archives match $pin_name=$pin_ver in snapshot $dir"
+        local match_arch
+        match_arch="$(awk -F'\t' -v n="$pin_name" -v v="$pin_ver" '$2==n && $6==v {print $7; exit}' "$PLAN_TMP/candidates.tsv")"
+        [ "$match_arch" = "x86_64" ] || [ "$match_arch" = "all" ] || \
+            die "Target closure member $pin_name=$pin_ver has incompatible arch '$match_arch'"
+        printf '%s\n' "$matches" >> "$selected" || die "Cannot record selected archive: $pin_name"
+    done < "$pins"
+    printf '%s\n' "$s_path" >> "$selected" || die "Cannot record sane-base archive"
+    cat "$selected"
+    return 0
+}
+
 # Subcommand: check-helper
 # Verify the host flock prerequisite (also run before dispatch) and resolve the
 # host durability helper using the exact selection and privilege policy a
@@ -4321,6 +6253,9 @@ cmd_recover() {
     # present, a concurrent removal's active files never are.
     rm -f "$SPM_DB_DIR"/.sorted_depth.* "$SPM_DB_DIR"/.sorted_depth.*.sorted \
           "$SPM_DB_DIR"/.sorted_rem.* "$SPM_DB_DIR"/.dirs_rem.* 2>/dev/null || true
+    # Reconcile reboot-required while the exclusive lock is still held so the
+    # read/publish cannot race with a concurrent package operation.
+    reboot_warn_if_pending
     release_lock
     [ "$RECOVERED_TX" -gt 0 ] && log "SPM recovery: $RECOVERED_TX interrupted transaction(s) recovered"
     [ "$CLEANED_TX" -gt 0 ] && log "SPM recovery: $CLEANED_TX incomplete staging dir(s) cleaned"
@@ -4351,11 +6286,26 @@ case "$SUBCOMMAND" in
     remove)
         cmd_remove "$@"
         ;;
+    plan)
+        cmd_plan "$@"
+        ;;
+    upgrade)
+        cmd_upgrade "$@"
+        ;;
+    status)
+        cmd_status "$@"
+        ;;
+    world)
+        cmd_world "$@"
+        ;;
     recover)
         cmd_recover "$@"
         ;;
     validate-source)
         cmd_validate_source "$@"
+        ;;
+    snapshot-archives)
+        cmd_snapshot_archives "$@"
         ;;
     check-helper)
         cmd_check_helper "$@"

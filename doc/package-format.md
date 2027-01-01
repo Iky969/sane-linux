@@ -46,13 +46,21 @@ Every `.spm` package consists of two top-level directories:
 │   └── etc/
 │       └── sane-hello.conf
 └── ./.META/                      # Package metadata directory
-    ├── package                   # Package manifest (key=value)
-    ├── files                     # Normalized file manifest (relative to payload root)
-    ├── sha256                    # Cryptographic SHA-256 manifest
+    ├── package                   # Package manifest (key=value, including type/generation)
+    ├── files                     # Normalized file manifest (empty only for type=meta)
+    ├── sha256                    # Cryptographic SHA-256 manifest (empty only for type=meta)
     ├── depends                   # Canonical sorted dependency constraints (or empty)
+    ├── manifest                  # (sane-base) verbatim direct-member source manifest
+    ├── manifest.sha256          # (sane-base) SHA-256 of .META/manifest
+    ├── closure                   # (sane-base) generated direct/transitive provenance
     ├── service                   # (Optional) Service configuration descriptor
     └── signature                 # (Reserved for future cryptographic signing)
 ```
+
+`scripts/sane-base-gen.sh` generates `package`, `depends`, `files`, `sha256`,
+`manifest`, `manifest.sha256` and `closure` from
+`packages/sane-base/sane-base.manifest`; `--check` rejects stale output in CI
+and in `packages/sane-base/build.sh`.
 
 ### Invariant Rules for Top-Level Entries
 1. **Mandatory Prefix**: Every entry in the archive must begin strictly with `./x/` or `./.META/`.
@@ -80,7 +88,9 @@ The `package` manifest is formatted as POSIX-compliant key-value pairs (`<key>=<
 | `arch` | Yes | `x86_64`, `all` | Target machine architecture. |
 | `description` | Yes | Single-line UTF-8 string | Human-readable synopsis of package functionality. |
 | `dependencies` | No | Comma-separated canonical dependency constraints | Declared package dependencies (mirrors `./.META/depends`). |
-| `base` | Yes | `true` or `false` | Distinguishes core base packages from user packages. |
+| `base` | Yes | `true` or `false` | Remove-protection flag plus bootstrap-only permission to claim matching unowned files (see §3.1.1). |
+| `type` | No | `package` (default) or `meta` | `meta` is the explicit true meta-package marker: zero payload files are allowed only for this type. |
+| `generation` | No | Positive canonical integer | Sane-base generation (monotonic package version); required for `sane-base` and validated by the generator/planner/publisher. |
 
 The manifest is bounded (at most 64 lines, 1024 bytes per line, 64 KiB total),
 rejects control characters, duplicate keys and invalid key names, and is parsed
@@ -103,8 +113,20 @@ base=false
 ```
 
 #### Base Package Semantics (`base=true` vs `base=false`)
-- **`base=true`**: Reserved strictly for foundational distro components (`busybox`, `ninit`, `kernel`, `limine-static`). During initial bootstrap or system provisioning, `spm` allows base packages to claim pre-existing rootfs files that are not yet recorded in `/var/lib/spm/providers`.
-- **`base=false`**: Standard user-space applications, utilities, and optional daemons. A package with `base=false` is forbidden from overwriting any file already claimed by another package or pre-existing unmanaged system files without explicit operator override.
+`base=true` has exactly two effects, documented separately from membership in `sane-base`:
+1. **Remove protection**: `spm remove <pkg>` refuses to remove a `base=true` package without `--force`.
+2. **Bootstrap-only unowned claim**: during initial bootstrap/system provisioning, a `base=true` package may claim a pre-existing path that is **unowned** in `/var/lib/spm/providers` only when its type, mode, symlink target and content/SHA-256 match the validated package payload exactly. A mismatch aborts before mutation and leaves the existing file untouched. `base=true` never authorizes overwriting a path already owned by another package — provider collisions are always rejected. The claim is recorded in `providers` and the rollback journal like any other install.
+
+`base=false` packages receive neither privilege: they cannot overwrite owned files or claim unowned pre-existing files. Being a member of the sane-base generation is a separate concept: a member is a package selected into the supported `sane-base` set, whether or not that package itself is marked `base=true`. Critical members should still carry `base=true` so they remain protected if `sane-base` is force-removed; `sane-base` itself is `type=meta`, `base=true` and claims no files.
+
+---
+
+#### 3.1.1 True Meta-Package (`type=meta`)
+
+v1 chooses a true meta-package for `sane-base` instead of a dummy marker file:
+- `.META/package` carries `type=meta`; `./x/`, `.META/files` and `.META/sha256` exist but are empty.
+- This empty payload is permitted **only** when `type=meta`. A regular package (`type=package` or omitted) with an empty `./x/`/`.META/files` is rejected by source validation, `build-package.sh`, archive inspection and install parity checks. A `type=meta` archive with any payload file is likewise rejected.
+- Install, remove, providers, `rdeps` (from its dependency constraints), journal and crash recovery all handle zero files. A meta-package owns no provider paths; its installed record is the authority. Force-removing `sane-base` removes only its meta record (and its own `rdeps` entries), never its closure members.
 
 ---
 
@@ -118,6 +140,7 @@ The `files` manifest records all filesystem entities provided by the package pay
 - Regular files and symlinks do not have a trailing slash.
 - Entries must be sorted lexicographically in byte order (`LC_ALL=C sort`).
 - Entries must not contain `..` path segments, double slashes (`//`), or leading slashes.
+- The file may be empty only for a true meta-package (`type=meta`); regular packages require a non-empty file list matching `./x/` 1:1.
 
 #### Example (`./.META/files`):
 ```
@@ -144,6 +167,7 @@ Standard Coreutils / BSD `sha256sum` format: `<64-character-hex-hash>  <relative
 #### Invariants:
 - The path corresponds to the normalized path listed in `./.META/files`.
 - Directories and symlinks are excluded from `sha256` (symlink targets are verified via the tar archive header, and directories are filesystem structures).
+- The file is empty only for `type=meta`; every regular file in a regular package's payload must have exactly one checksum.
 - Verification is **fail-closed**: every regular file unpacked must match its recorded SHA-256 digest exactly before installation is committed. Any mismatch halts installation immediately with zero writes committed to persistent state.
 
 #### Example (`./.META/sha256`):
@@ -198,6 +222,19 @@ constraints of the installed package; old installed DB entries without
 constraints are treated as any-version. An older `spm` fails closed on the new
 constraint syntax because its dependency-name validator rejects the operator
 characters.
+
+#### Sane-base flattened exact closure
+
+`sane-base` uses the **flattened exact closure** mechanism for v1: its single
+source manifest marks only direct roots
+(`member|<name>|<version-release>|<category>|<reason>`), and
+`scripts/sane-base-gen.sh` computes the full transitive closure through the
+resolver and writes every member as an exact pin (`name=version-release`, with
+epoch when non-zero) into `.META/depends` and into `dependencies=`. Direct and
+transitive provenance is generated into `.META/closure` (`direct` rows keep
+category/reason; `transitive` rows record `via=<parents>`). The manifest is the
+source of truth for direct selections; the generated output is not hand-edited.
+A closure change with an unchanged `generation=` is rejected.
 
 ---
 

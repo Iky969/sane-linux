@@ -1,0 +1,38 @@
+linux: Loading kernel `boot():/bzImage`...
+linux: Loading module `boot():/initramfs.cpio.gz`...
+switch_root: pivoting to /dev/vda2
+[2027-01-01 17:05:15] ninit: proc: /proc already mounted
+[2027-01-01 17:05:15] ninit: sysfs: /sys already mounted
+[2027-01-01 17:05:15] ninit: devtmpfs: /dev already mounted
+[2027-01-01 17:05:15] ninit: tmpfs: /run already mounted
+[2027-01-01 17:05:15] ninit: cgroup2: /sys/fs/cgroup mounted
+[2027-01-01 17:05:15] ninit: === ninit start (PID 1) v1.2.0 ===
+[2027-01-01 17:05:15] ninit: hostname = S.A.N.E
+[2027-01-01 17:05:15] ninit: reliability: state STOPPED -> STARTING
+[2027-01-01 17:05:15] ninit: reliability: state STARTING -> RUNNING
+[2027-01-01 17:05:15] ninit: started reliability (pid 511)
+[2027-01-01 17:05:15] ninit: cgroup: 'reliability' (pid 511) -> /sys/fs/cgroup/ninit/reliability
+[2027-01-01 17:05:15] ninit: main loop ready
+[2027-01-01 17:05:15] ninit: reliability (pid 511) exit status=0x0
+[2027-01-01 17:05:15] ninit: reliability: state RUNNING -> DONE
+[2027-01-01 17:05:15] ninit: cgroup: cleaned up 'reliability'
+[2027-01-01 17:05:15] ninit: spm-recover: state STOPPED -> STARTING
+[2027-01-01 17:05:15] ninit: spm-recover: state STARTING -> RUNNING
+[2027-01-01 17:05:15] ninit: started spm-recover (pid 594)
+[2027-01-01 17:05:15] ninit: cgroup: 'spm-recover' (pid 594) -> /sys/fs/cgroup/ninit/spm-recover
+[2027-01-01 17:05:15] [service] WARNING: reboot-required retained: boot ID changed but target boot success marker '/run/sane-boot-success' is missing
+[2027-01-01 17:05:15] [service] WARNING: reboot required (boot ID e799c796-b1ab-4b2f-b3b3-f382056edad6) for: busybox=1.36.1-1 disk-tools=1.0.0-1 kernel=6.6.134-1 limine-static=12.9.6-1 musl=1.2.5-1 ninit=1.2.0-2 spm=1.3.0-2; reboot, then boot success marker is required to clear it
+[2027-01-01 17:05:15] [service] ==> SPM recovery: nothing to recover
+[2027-01-01 17:05:15] ninit: spm-recover (pid 594) exit status=0x0
+[2027-01-01 17:05:15] ninit: spm-recover: state RUNNING -> DONE
+[2027-01-01 17:05:15] ninit: cgroup: cleaned up 'spm-recover'
+[2027-01-01 17:05:15] ninit: recovery: state STOPPED -> STARTING
+[2027-01-01 17:05:15] ninit: recovery: state STARTING -> RUNNING
+[2027-01-01 17:05:15] ninit: started recovery (pid 631)
+[2027-01-01 17:05:15] ninit: cgroup: 'recovery' (pid 631) -> /sys/fs/cgroup/ninit/recovery
+[2027-01-01 17:05:15] ninit: recovery (pid 631) exit status=0x0
+[2027-01-01 17:05:15] ninit: recovery: state RUNNING -> DONE
+[2027-01-01 17:05:15] ninit: cgroup: cleaned up 'recovery'
+[2027-01-01 17:05:15] ninit: firstboot: state STOPPED -> STARTING
+[2027-01-01 17:05:15] ninit: firstboot: state STARTING -> RUNNING
+[2027-01-01 17:05:15] ninit: started firstboot (pid 689)

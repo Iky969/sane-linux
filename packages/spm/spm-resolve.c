@@ -3233,6 +3233,8 @@ static int read_manifest_dependencies(const char *path, int *has_deps,
     size_t nkeys = 0;
     int found = 0;
     char *val = NULL;
+    char *type_val = NULL;
+    char *generation_val = NULL;
     size_t nonempty = 0;
 
     *has_deps = 0;
@@ -3308,6 +3310,12 @@ static int read_manifest_dependencies(const char *path, int *has_deps,
             found = 1;
             free(val);
             val = xstrndup(start + eqpos + 1, llen - eqpos - 1);
+        } else if (strcmp(key, "type") == 0) {
+            free(type_val);
+            type_val = xstrndup(start + eqpos + 1, llen - eqpos - 1);
+        } else if (strcmp(key, "generation") == 0) {
+            free(generation_val);
+            generation_val = xstrndup(start + eqpos + 1, llen - eqpos - 1);
         }
         pos += llen + (nl ? 1 : 0);
     }
@@ -3315,6 +3323,18 @@ static int read_manifest_dependencies(const char *path, int *has_deps,
         set_error("Invalid package manifest: empty file");
         goto fail;
     }
+    if (type_val && strcmp(type_val, "package") != 0 && strcmp(type_val, "meta") != 0) {
+        set_error("Invalid package manifest: invalid package type '%s'", type_val);
+        goto fail;
+    }
+    if (generation_val) {
+        if (!canonical_uint(generation_val) || strcmp(generation_val, "0") == 0) {
+            set_error("Invalid package manifest: generation must be a positive integer");
+            goto fail;
+        }
+    }
+    free(type_val);
+    free(generation_val);
     for (i = 0; i < nkeys; i++)
         free(keys[i]);
     free(buf);
@@ -3322,6 +3342,8 @@ static int read_manifest_dependencies(const char *path, int *has_deps,
     *deps_value = val;
     return 0;
 fail:
+    free(type_val);
+    free(generation_val);
     for (i = 0; i < nkeys; i++)
         free(keys[i]);
     free(val);
@@ -3368,6 +3390,27 @@ static int cmd_manifest_dependencies(const char *path)
     cl_free(&l);
     free(val);
     return 0;
+}
+
+static int cmd_satisfies(const char *constraint_s, const char *epoch,
+                         const char *upstream, const char *release)
+{
+    Constraint c;
+    Version v;
+    int ok;
+    if (parse_constraint(constraint_s, &c) != 0) {
+        fprintf(stderr, "ERROR: %s\n", g_err);
+        return 2;
+    }
+    if (version_from_fields(epoch, upstream, release, &v) != 0) {
+        constraint_free(&c);
+        fprintf(stderr, "ERROR: %s\n", g_err);
+        return 2;
+    }
+    ok = constraint_matches(&c, &v);
+    version_free(&v);
+    constraint_free(&c);
+    return ok ? 0 : 1;
 }
 
 static int cmd_parse_version(const char *s, int canonical_only)
@@ -4040,6 +4083,7 @@ static void usage(void)
         "  validate-upstream <version> [epoch]\n"
         "  package-identity <version> <release> [epoch]\n"
         "  validate-constraint <constraint>\n"
+        "  satisfies <constraint> <epoch> <upstream> <release>\n"
         "  normalize-dep-string <dependencies-value>\n"
         "  validate-depends <file>\n"
         "  validate-install-depends <file>\n"
@@ -4074,6 +4118,8 @@ int main(int argc, char **argv)
         return cmd_package_identity(argv[2], argv[3], argc == 5 ? argv[4] : "");
     if (strcmp(cmd, "validate-constraint") == 0 && argc == 3)
         return cmd_validate_constraint(argv[2]);
+    if (strcmp(cmd, "satisfies") == 0 && argc == 6)
+        return cmd_satisfies(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(cmd, "normalize-dep-string") == 0 && argc == 3)
         return cmd_normalize_dep_string(argv[2]);
     if (strcmp(cmd, "validate-depends") == 0 && argc == 3)

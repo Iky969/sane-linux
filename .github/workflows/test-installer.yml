@@ -31,6 +31,14 @@ jobs:
       - name: Build base SPM packages
         run: make packages
 
+      - name: Verify sane-base manifest matches the built archive set
+        run: |
+          bash scripts/sane-base-gen.sh --packages distro/packages --out packages/sane-base/.META --check
+          # make packages regenerates the tracked metadata; a non-empty diff
+          # means the committed generated metadata was stale, so fail here
+          # instead of silently shipping it.
+          git diff --exit-code -- packages/sane-base/.META packages/busybox/.META/package
+
       - name: Run offline installer test harness
         run: sudo bash scripts/test-installer.sh --timeout 30
 

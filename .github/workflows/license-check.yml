@@ -19,7 +19,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential busybox-static python3 tar xz-utils curl
+          sudo apt-get install -y build-essential busybox-static python3 tar xz-utils curl bzip2
 
       - name: Record build toolchain versions
         run: |
@@ -30,6 +30,14 @@ jobs:
 
       - name: Build base packages
         run: make packages
+
+      - name: Verify sane-base manifest matches the built archive set
+        run: |
+          bash scripts/sane-base-gen.sh --packages distro/packages --out packages/sane-base/.META --check
+          # make packages regenerates the tracked metadata; a non-empty diff
+          # means the committed generated metadata was stale, so fail here
+          # instead of silently shipping it.
+          git diff --exit-code -- packages/sane-base/.META packages/busybox/.META/package
 
       - name: Check ELF artifacts against the license allowlist
         run: |

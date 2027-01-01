@@ -37,6 +37,7 @@ PARTUUID=""
 INITRAMFS_ARG=""
 KERNEL_ARG=""
 POST_ACTION="none"
+SNAPSHOT_LIST_TMP=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -335,13 +336,70 @@ if [ "$tgt_bytes" -le 0 ] || [ "$tgt_bytes" -lt "$MIN_DISK_BYTES" ]; then
     die "Target disk $TARGET size is invalid or too small ($((tgt_bytes / 1024 / 1024))MB). Minimum required: 256MB ($MIN_DISK_BYTES bytes)"
 fi
 
-# Preflight Check 2: Required base packages existence and archive integrity
-REQUIRED_PKGS="busybox ninit kernel limine-static disk-tools"
-for req in $REQUIRED_PKGS; do
-    pkg_file=$(ls "$PACKAGES_DIR"/$req-*.spm.tar.xz 2>/dev/null | head -n1 || true)
-    [ -n "$pkg_file" ] && [ -f "$pkg_file" ] || die "Preflight: Required package '$req' not found in $PACKAGES_DIR"
-    tar -tJf "$pkg_file" >/dev/null 2>&1 || die "Preflight: Package '$pkg_file' archive is corrupt"
-done
+# Track staging directories and temp files for clean exit / failure cleanup.
+# The trap is registered before the first preflight temp file is created so a
+# preflight failure cannot leak /tmp files.
+CLEANUP_MOUNTS=""
+CLEANUP_DIRS=""
+CLEANUP_FILES=""
+FLOCK_PROBE_DIR=""
+cleanup() {
+    set +e
+    if [ -n "$FLOCK_PROBE_DIR" ] && [ -d "$FLOCK_PROBE_DIR" ]; then
+        rm -rf "$FLOCK_PROBE_DIR" 2>/dev/null || true
+        FLOCK_PROBE_DIR=""
+    fi
+    if [ -n "$CLEANUP_MOUNTS" ]; then
+        for mnt in $CLEANUP_MOUNTS; do
+            if is_mounted "$mnt"; then
+                umount -f "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+            fi
+            if ! is_mounted "$mnt" && [ -d "$mnt" ]; then
+                rmdir "$mnt" 2>/dev/null || true
+            fi
+        done
+    fi
+    if [ -n "$CLEANUP_DIRS" ]; then
+        for d in $CLEANUP_DIRS; do
+            [ -d "$d" ] && rm -rf "$d" 2>/dev/null || true
+        done
+    fi
+    if [ -n "$CLEANUP_FILES" ]; then
+        for f in $CLEANUP_FILES; do
+            [ -e "$f" ] && rm -f "$f" 2>/dev/null || true
+        done
+    fi
+    if [ -n "$SNAPSHOT_LIST_TMP" ] && [ -e "$SNAPSHOT_LIST_TMP" ]; then
+        rm -f "$SNAPSHOT_LIST_TMP" 2>/dev/null || true
+        SNAPSHOT_LIST_TMP=""
+    fi
+}
+# POSIX shells may run a signal trap after a foreground command returns.  Exit
+# explicitly from cancellation handlers so cleanup cannot resume installation.
+cancelled() {
+    cleanup
+    exit 130
+}
+trap cleanup EXIT
+# HUP matters too: a dropped SSH/telnet session must not leave the target
+# filesystems mounted.
+trap cancelled INT TERM HUP
+
+# Preflight Check 2: resolve the sane-base closure from the local snapshot and
+# verify every selected archive is intact before touching the target disk.
+SNAPSHOT_LIST_TMP=$(mktemp /tmp/sane-snapshot.XXXXXX) || die "Preflight: cannot create snapshot list temp file"
+if ! "$SPM_BIN" snapshot-archives "$PACKAGES_DIR" > "$SNAPSHOT_LIST_TMP"; then
+    die "Preflight: cannot resolve sane-base closure from local snapshot in $PACKAGES_DIR"
+fi
+[ -s "$SNAPSHOT_LIST_TMP" ] || die "Preflight: sane-base closure snapshot in $PACKAGES_DIR is empty"
+while IFS= read -r pkg_file; do
+    [ -n "$pkg_file" ] || continue
+    [ -f "$pkg_file" ] || die "Preflight: selected package archive missing: $pkg_file"
+    case "$pkg_file" in
+        *.gz) tar -tzf "$pkg_file" >/dev/null 2>&1 || die "Preflight: Package '$pkg_file' archive is corrupt" ;;
+        *) tar -tJf "$pkg_file" >/dev/null 2>&1 || die "Preflight: Package '$pkg_file' archive is corrupt" ;;
+    esac
+done < "$SNAPSHOT_LIST_TMP"
 
 # Preflight Check 3: Kernel payload availability
 PREFLIGHT_KERNEL=""
@@ -437,49 +495,6 @@ is_mounted() {
     fi
     awk -v m="$_mnt" '$2 == m { found = 1; exit } END { exit !found }' /proc/mounts 2>/dev/null
 }
-
-# Track staging directories and temp files for clean exit / failure cleanup
-CLEANUP_MOUNTS=""
-CLEANUP_DIRS=""
-CLEANUP_FILES=""
-FLOCK_PROBE_DIR=""
-cleanup() {
-    set +e
-    if [ -n "$FLOCK_PROBE_DIR" ] && [ -d "$FLOCK_PROBE_DIR" ]; then
-        rm -rf "$FLOCK_PROBE_DIR" 2>/dev/null || true
-        FLOCK_PROBE_DIR=""
-    fi
-    if [ -n "$CLEANUP_MOUNTS" ]; then
-        for mnt in $CLEANUP_MOUNTS; do
-            if is_mounted "$mnt"; then
-                umount -f "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
-            fi
-            if ! is_mounted "$mnt" && [ -d "$mnt" ]; then
-                rmdir "$mnt" 2>/dev/null || true
-            fi
-        done
-    fi
-    if [ -n "$CLEANUP_DIRS" ]; then
-        for d in $CLEANUP_DIRS; do
-            [ -d "$d" ] && rm -rf "$d" 2>/dev/null || true
-        done
-    fi
-    if [ -n "$CLEANUP_FILES" ]; then
-        for f in $CLEANUP_FILES; do
-            [ -e "$f" ] && rm -f "$f" 2>/dev/null || true
-        done
-    fi
-}
-# POSIX shells may run a signal trap after a foreground command returns.  Exit
-# explicitly from cancellation handlers so cleanup cannot resume installation.
-cancelled() {
-    cleanup
-    exit 130
-}
-trap cleanup EXIT
-# HUP matters too: a dropped SSH/telnet session must not leave the target
-# filesystems mounted.
-trap cancelled INT TERM HUP
 
 log "S.A.N.E Linux Offline Installer"
 info "Target Device : $TARGET"
@@ -585,119 +600,17 @@ CLEANUP_MOUNTS="$TARGET_ROOT $CLEANUP_MOUNTS"
 mount "$PART2" "$TARGET_ROOT"
 "$SPM_BIN" --root "$TARGET_ROOT" init >/dev/null
 
-# Topologically sort .spm.tar.xz packages via .META/depends (fallback: dependencies=).
-PKG_META_TMP=$(mktemp /tmp/sane-pkg-meta.XXXXXX)
-PKG_ORDER_TMP=$(mktemp /tmp/sane-pkg-order.XXXXXX)
-CLEANUP_FILES="$PKG_META_TMP $PKG_ORDER_TMP $CLEANUP_FILES"
-INSTALLED_PKGS=""
-is_pkg_seen() {
-    _pname="$1"
-    for _inst in $INSTALLED_PKGS; do
-        if [ "$_inst" = "$_pname" ]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
-for pkg in "$PACKAGES_DIR"/*.spm.tar.xz; do
-    [ -f "$pkg" ] || continue
-    fname=$(basename "$pkg")
-    pkg_manifest=$(tar -xJOf "$pkg" ./.META/package 2>/dev/null || tar -xJOf "$pkg" .META/package 2>/dev/null || true)
-    pkg_name=$(printf '%s\n' "$pkg_manifest" | grep -E '^[[:space:]]*name=' | head -n1 | cut -d= -f2- | tr -d '\r\n' || true)
-    if [ -z "$pkg_name" ]; then
-        pkg_name=$(printf '%s' "$fname" | sed -E 's/-[0-9]+(\.[0-9]+)*.*//')
-    fi
-    if is_pkg_seen "$pkg_name"; then
-        continue
-    fi
-    INSTALLED_PKGS="$INSTALLED_PKGS $pkg_name"
-    pkg_deps=$(tar -xJOf "$pkg" ./.META/depends 2>/dev/null || tar -xJOf "$pkg" .META/depends 2>/dev/null || true)
-    pkg_deps=$(printf '%s\n' "$pkg_deps" | tr ',\r\n' '   ' | sed -E 's/[=<>][^[:space:]]*//g; s/[[:space:]]+/ /g; s/^ //; s/ $//')
-    if [ -z "$pkg_deps" ]; then
-        pkg_deps=$(printf '%s\n' "$pkg_manifest" | grep -E '^[[:space:]]*dependencies=' | head -n1 | cut -d= -f2- | tr ',\r\n' '   ' | sed -E 's/[=<>][^[:space:]]*//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' || true)
-    fi
-    printf '%s|%s|%s\n' "$pkg_name" "$pkg" "$pkg_deps" >> "$PKG_META_TMP"
-done
-
-_sort_rc=0
-LC_ALL=C sort "$PKG_META_TMP" | awk -F'|' '
-    BEGIN { n = 0 }
-    {
-        name = $1; path = $2; deps_str = $3
-        n++
-        pkgs[n] = name
-        paths[name] = path
-        present[name] = 1
-        dc = split(deps_str, darr, /[[:space:]]+/)
-        dep_cnt[name] = 0
-        for (i = 1; i <= dc; i++) {
-            if (darr[i] != "") {
-                dep_cnt[name]++
-                dep[name, dep_cnt[name]] = darr[i]
-            }
-        }
-    }
-    END {
-        for (i = 1; i <= n; i++) {
-            p = pkgs[i]
-            for (j = 1; j <= dep_cnt[p]; j++) {
-                d = dep[p, j]
-                if (!(d in present)) {
-                    printf "ERR|missing dependency %s required by %s\n", d, p
-                    exit 2
-                }
-            }
-        }
-        emitted = 0
-        while (emitted < n) {
-            progressed = 0
-            for (i = 1; i <= n; i++) {
-                p = pkgs[i]
-                if (done[p]) continue
-                ready = 1
-                for (j = 1; j <= dep_cnt[p]; j++) {
-                    d = dep[p, j]
-                    if (!done[d]) { ready = 0; break }
-                }
-                if (ready) {
-                    done[p] = 1
-                    emitted++
-                    order[emitted] = paths[p]
-                    progressed = 1
-                    break
-                }
-            }
-            if (!progressed) {
-                cyc = ""
-                for (i = 1; i <= n; i++) {
-                    if (!done[pkgs[i]]) {
-                        cyc = (cyc == "" ? pkgs[i] : cyc ", " pkgs[i])
-                    }
-                }
-                printf "ERR|dependency cycle among: %s\n", cyc
-                exit 3
-            }
-        }
-        for (i = 1; i <= emitted; i++) {
-            print order[i]
-        }
-    }
-' > "$PKG_ORDER_TMP" || _sort_rc=$?
-rm -f "$PKG_META_TMP"
-if [ "$_sort_rc" -ne 0 ]; then
-    _err=$(grep '^ERR|' "$PKG_ORDER_TMP" | head -n1 | cut -d'|' -f2- || true)
-    rm -f "$PKG_ORDER_TMP"
-    die "Package dependency resolution failed: ${_err:-exit $_sort_rc}"
-fi
-
+# Install exactly the sane-base generation closure resolved from the local
+# snapshot. The planner applies members dependency-first and records sane-base
+# last as the generation commit marker; world receives only sane-base.
+set --
 while IFS= read -r pkg; do
     [ -n "$pkg" ] || continue
-    fname=$(basename "$pkg")
-    info "Installing: $fname"
-    "$SPM_BIN" --root "$TARGET_ROOT" install "$pkg" >/dev/null
-done < "$PKG_ORDER_TMP"
-rm -f "$PKG_ORDER_TMP"
+    set -- "$@" "$pkg"
+done < "$SNAPSHOT_LIST_TMP"
+[ $# -gt 0 ] || die "Preflight: sane-base closure snapshot in $PACKAGES_DIR is empty"
+"$SPM_BIN" --root "$TARGET_ROOT" upgrade "$@" >/dev/null || \
+    die "Failed to install sane-base generation from local snapshot"
 
 # Ensure standard system directories and permissions exist
 mkdir -p "$TARGET_ROOT/boot" "$TARGET_ROOT/proc" "$TARGET_ROOT/sys" "$TARGET_ROOT/dev" \
@@ -788,6 +701,7 @@ reliability:once:/bin/sh -c '/usr/bin/sane-reliability --root / recover || { ech
 spm-recover:once:/usr/bin/spm recover:requires=reliability:on_fail=rescue:timeout=0
 recovery:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-account-recovery':requires=spm-recover:on_fail=rescue:timeout=0
 firstboot:once:/bin/sh -c 'exec </dev/console >/dev/console 2>&1; /usr/bin/sane-firstboot':requires=recovery:on_fail=rescue:timeout=0
+boot-success:once:/bin/sh -c 'mkdir -p /run; printf boot-success > /run/sane-boot-success; /usr/bin/spm status >/dev/null 2>&1 || true':requires=firstboot:on_fail=none:timeout=10
 network:respawn:/bin/sh -c 'modprobe af_packet 2>/dev/null; modprobe e1000 2>/dev/null; modprobe virtio_net 2>/dev/null; ip link set lo up 2>/dev/null; trap "kill \$! 2>/dev/null; exit 0" TERM INT; while [ ! -d /sys/class/net/eth0 ]; do sleep 5 & wait $!; done; exec sane-net dhcp -f eth0':requires=firstboot
 tty1:respawn:/sbin/getty 38400 tty1 linux:requires=firstboot
 console:respawn:cttyhack /sbin/getty -L 115200 - vt100:requires=firstboot
