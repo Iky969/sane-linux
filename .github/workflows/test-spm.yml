@@ -19,7 +19,17 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential busybox-static python3 tar xz-utils curl
+          sudo apt-get install -y build-essential busybox-static python3 tar xz-utils curl \
+            bzip2 musl-tools musl-dev byacc bison shellcheck openssl cppcheck minisign
+
+      - name: Fetch prebuilt package payloads (explicit setup)
+        run: make prebuilt
+
+      - name: Build local distro package snapshot (explicit setup)
+        run: make packages
+
+      - name: Verify production spm has no test-only crash hooks
+        run: python3 ./scripts/test-sane-base-instrument.py --check-clean --src scripts/spm
 
       - name: Run package builder tests (test-pkg)
         run: make test-pkg
@@ -27,5 +37,11 @@ jobs:
       - name: Run SPM package manager suite (test-spm)
         run: make test-spm
 
-      - name: Run sane-base generation/world/planner suite
-        run: bash ./scripts/test-sane-base.sh
+      - name: Run sane-base generation/world/planner suite (snapshot required)
+        run: make test-sane-base
+
+      - name: Run sane-base adversarial harness (host userland)
+        run: bash ./scripts/test-sane-base-harness.sh
+
+      - name: Run sane-base adversarial harness (Sane BusyBox userland)
+        run: bash ./scripts/test-sane-base-sane-userland.sh

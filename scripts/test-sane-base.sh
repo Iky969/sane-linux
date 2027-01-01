@@ -24,6 +24,13 @@ export SPM_FSYNC_HELPER="$TEST_TMP/spm-fsync"
 
 run_spm() { sh "$SPM_BIN" "$@"; }
 
+# Crash hooks exist only in a generated test copy, never in production
+# scripts/spm (the hook environment variables must be inert there).
+SPM_CRASH_BIN="$TEST_TMP/spm-instrumented"
+python3 "$REPO_ROOT/scripts/test-sane-base-instrument.py" --src "$SPM_BIN" \
+    --out "$SPM_CRASH_BIN" >/dev/null || exit 1
+run_spm_crash() { sh "$SPM_CRASH_BIN" "$@"; }
+
 cat > "$TEST_TMP/mkpkg.py" <<'PYEOF'
 import sys, os, io, tarfile, lzma, hashlib, json
 
@@ -278,7 +285,7 @@ set --
 for f in "$GEN2"/*.spm.tar.xz; do set -- "$@" "$f"; done
 rc=0
 SPM_TEST_CRASH_AT=upgrade-after-libx SPM_TEST_CRASH_MODE=exit \
-    run_spm --root "$root1" upgrade --index "$TEST_TMP/index-gen2.json" "$@" > "$TEST_TMP/crash.out" 2> "$TEST_TMP/crash.err" || rc=$?
+    run_spm_crash --root "$root1" upgrade --index "$TEST_TMP/index-gen2.json" "$@" > "$TEST_TMP/crash.out" 2> "$TEST_TMP/crash.err" || rc=$?
 if [ "$rc" -eq 137 ] && [ -f "$root1/var/lib/spm/plan/state" ] && \
    grep -q '^phase=applying$' "$root1/var/lib/spm/plan/state" && \
    [ "$(cat "$root1/var/lib/spm/installed/libx/version")" = "2.0-1" ] && \
@@ -719,7 +726,7 @@ for f in "$GEN2"/*.spm.tar.xz; do set -- "$@" "$f"; done
 touch "$rootF/.spm-test-root"
 rc=0
 SPM_TEST_CRASH_AT=upgrade-after-sane-base SPM_TEST_CRASH_MODE=exit \
-    run_spm --root "$rootF" upgrade "$@" >/dev/null 2>&1 || rc=$?
+    run_spm_crash --root "$rootF" upgrade "$@" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -eq 137 ] && [ "$(cat "$rootF/var/lib/spm/installed/sane-base/version")" = "2-1" ] && \
    [ -f "$rootF/var/lib/spm/plan/state" ] && \
    run_spm --root "$rootF" status 2>&1 | grep -q 'applying target generation'; then
@@ -751,7 +758,7 @@ for f in "$GEN2"/*.spm.tar.xz; do set -- "$@" "$f"; done
 touch "$rootRF/.spm-test-root"
 rc=0
 SPM_TEST_CRASH_AT=upgrade-after-sane-base SPM_TEST_CRASH_MODE=exit \
-    run_spm --root "$rootRF" upgrade "$@" >/dev/null 2>&1 || rc=$?
+    run_spm_crash --root "$rootRF" upgrade "$@" >/dev/null 2>&1 || rc=$?
 printf 'new-boot-id\n' > "$rootRF/proc/sys/kernel/random/boot_id"
 printf 'ok\n' > "$rootRF/run/sane-boot-success"
 run_spm --root "$rootRF" status > "$TEST_TMP/rootRF-status.out" 2>&1 || true
@@ -799,7 +806,7 @@ mkdir -p "$rootM"
 touch "$rootM/.spm-test-root"
 rc=0
 SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=exit \
-    run_spm --root "$rootM" install "$TEST_TMP/metatest-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
+    run_spm_crash --root "$rootM" install "$TEST_TMP/metatest-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
 rc2=0
 run_spm --root "$rootM" recover > "$TEST_TMP/recoverM.out" 2>&1 || rc2=$?
 if [ "$rc" -eq 137 ] && [ "$rc2" -eq 0 ] && \
@@ -840,7 +847,7 @@ mkdir -p "$rootP"
 touch "$rootP/.spm-test-root"
 rc=0
 SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
-    run_spm --root "$rootP" install "$TEST_TMP/interrupted-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
+    run_spm_crash --root "$rootP" install "$TEST_TMP/interrupted-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
 pending_count=0
 for d in "$rootP/var/lib/spm/staging"/tx-*; do
     [ -d "$d" ] && pending_count=$((pending_count + 1))
@@ -887,7 +894,7 @@ run_spm --root "$rootP" plan "$@" >/dev/null 2>&1 || bad "plan rootP gen2" "fail
 # Crash between persisting the plan (phase=planned) and the first apply step.
 rc=0
 SPM_TEST_CRASH_AT=upgrade-planned SPM_TEST_CRASH_MODE=exit \
-    run_spm --root "$rootP" upgrade "$@" >/dev/null 2>&1 || rc=$?
+    run_spm_crash --root "$rootP" upgrade "$@" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -eq 137 ] && [ -f "$rootP/var/lib/spm/plan/state" ] && \
    grep -q '^phase=planned$' "$rootP/var/lib/spm/plan/state"; then
     :
@@ -904,7 +911,7 @@ else
 fi
 rc=0
 SPM_TEST_CRASH_AT=upgrade-after-libx SPM_TEST_CRASH_MODE=exit \
-    run_spm --root "$rootP" upgrade "$@" >/dev/null 2>&1 || rc=$?
+    run_spm_crash --root "$rootP" upgrade "$@" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 137 ] || bad "crash mid-upgrade rootP" "rc=$rc"
 rc=0
 abort_err="$(run_spm --root "$rootP" upgrade --abort 2>&1)" || rc=$?
@@ -985,7 +992,7 @@ run_spm --root "$rootR" init >/dev/null 2>&1 || bad "init rootR" "failed"
 touch "$rootR/.spm-test-root"
 rc=0
 SPM_TEST_CRASH_AT=commit-sentinel SPM_TEST_CRASH_MODE=kill \
-    run_spm --root "$rootR" install "$GEN1/kernel-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
+    run_spm_crash --root "$rootR" install "$GEN1/kernel-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
 rc2=0
 run_spm --root "$rootR" recover > "$TEST_TMP/recoverR.out" 2>&1 || rc2=$?
 if [ "$rc" -eq 137 ] && [ "$rc2" -eq 0 ] && \
@@ -1004,7 +1011,7 @@ run_spm --root "$rootR2" init >/dev/null 2>&1 || bad "init rootR2" "failed"
 touch "$rootR2/.spm-test-root"
 rc=0
 SPM_TEST_CRASH_AT=commit-sentinel SPM_TEST_CRASH_MODE=kill \
-    run_spm --root "$rootR2" install "$GEN1/kernel-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
+    run_spm_crash --root "$rootR2" install "$GEN1/kernel-1.0-1-x86_64.spm.tar.xz" >/dev/null 2>&1 || rc=$?
 mkdir -p "$rootR2/var/lib/spm/reboot-required"
 rc2=0
 run_spm --root "$rootR2" recover > "$TEST_TMP/recoverR2a.out" 2>&1 || rc2=$?
@@ -1162,7 +1169,8 @@ if [ -d "$REPO_ROOT/distro/packages" ] && ls "$REPO_ROOT/distro/packages"/*.spm.
         bad "local snapshot BusyBox includes the flock applet required by SPM" "archive=$bb_archive"
     fi
 else
-    printf '[SKIP] repository snapshot check (no built distro/packages)\n'
+    bad "repository snapshot check requires built distro/packages" \
+        "run: bash scripts/test-sane-base-setup.sh (or make sane-base-test-setup)"
 fi
 
 printf '\nSane-base test summary: %d passed, %d failed\n' "$PASS" "$FAIL"

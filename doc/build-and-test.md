@@ -108,6 +108,37 @@ BusyBox inputs (never run it in the shared checkout).
 
 CI runs the full 13-suite `make test` battery (running `test-accounts.sh` under `sudo -E` so root ownership checks execute).
 
+### Sane-base adversarial harness (issue #124)
+
+A clean checkout has no prebuilt payloads and no built `distro/packages`
+snapshot, so the SPM/sane-base suites need explicit setup (CI runs these same
+steps, not oral setup):
+
+```bash
+make prebuilt                   # fetch/verify prebuilt package payloads
+make packages                   # build the local distro/packages snapshot
+make test-pkg                   # test-build-package.sh requires prebuilt payloads
+make test-sane-base              # test-sane-base.sh requires distro/packages
+bash scripts/test-sane-base-harness.sh       # all 7 adversarial suites (host userland)
+bash scripts/test-sane-base-sane-userland.sh # all 7 suites with spm in Sane BusyBox userland
+```
+
+`make sane-base-test-setup` (or `bash scripts/test-sane-base-setup.sh`) runs the
+prebuilt fetch, the `distro/packages` build and the instrumented-hook clean check.
+`scripts/test-sane-base-qemu-gate.sh` additionally needs a bootable image
+(`make image`) and QEMU/KVM (`SANE_BASE_IMAGE=/path/to/sane.img`).
+
+Crash hooks (`SPM_TEST_CRASH_AT` / `SPM_TEST_CRASH_MODE`) are **not** present in
+production `scripts/spm`. The suite generates a test-only instrumented copy in
+its temporary directory with `scripts/test-sane-base-instrument.py`; the
+production file is checked clean (`--check-clean`) and the environment variables
+are verified inert on it.
+
+The `test-sane-base-sane-userland.sh` runner executes `spm` with Sane's own
+BusyBox ash and BusyBox applets (stat, cp, mv, find, tar, xz, sha256sum, flock,
+mktemp, ...), not the host Debian shell/coreutils. The Python oracle and fixture
+builder still run on the host.
+
 ### 1. PID 1 Smoke Test (`scripts/smoke-test.sh`)
 
 Test execution workflow:

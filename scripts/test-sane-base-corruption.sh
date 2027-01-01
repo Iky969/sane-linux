@@ -318,13 +318,22 @@ head -c 100 "$SB_TMP/pkgs/valid.spm.tar.xz" > "$SB_TMP/pkgs/truncated.spm.tar.xz
 section "1. Malicious archives rejected before mutation"
 
 expect_install_rejected() {
-    local id="$1" case_name="$2" pattern="$3"
+    local id="$1" case_name="$2" pattern="$3" alt="${4:-}"
     local root="$SB_TMP/rej-$id"
     fresh_g1 "$root"
     local out="$SB_TMP/rej-$id.out"
     local rc=0
     sb_spm --root "$root" install "$SB_TMP/pkgs/$case_name.spm.tar.xz" > "$out" 2>&1 || rc=$?
-    if [ "$rc" -ne 0 ] && grep -qF -- "$pattern" "$out" && \
+    local pattern_matched=0
+    if grep -qF -- "$pattern" "$out"; then
+        pattern_matched=1
+    elif [ -n "$alt" ] && grep -qF -- "$alt" "$out"; then
+        # BusyBox tar strips leading '../' and '/' from member names when it
+        # lists an archive, so the rejection is reported as a forbidden entry
+        # instead of traversal/leading-slash. Both fail closed before mutation.
+        pattern_matched=1
+    fi
+    if [ "$rc" -ne 0 ] && [ "$pattern_matched" -eq 1 ] && \
        [ ! -d "$root/var/lib/spm/installed/evil" ] && \
        [ ! -d "$root/var/lib/spm/installed/claimer" ] && \
        [ ! -d "$root/var/lib/spm/plan" ] && \
@@ -340,9 +349,9 @@ expect_install_rejected() {
 
 expect_install_rejected "truncated-archive" truncated "Failed to inspect archive"
 expect_install_rejected "wrong-hash" wrong_hash "Checksum mismatch for 'usr/bin/evil'"
-expect_install_rejected "traversal-tar" traversal_tar "Path traversal detected in archive entry"
+expect_install_rejected "traversal-tar" traversal_tar "Path traversal detected in archive entry" "Forbidden archive entry outside ./.META/ and ./x/"
 expect_install_rejected "traversal-meta" traversal_meta "Path traversal detected in .META/files"
-expect_install_rejected "absolute-tar" absolute_tar "Archive entry has forbidden leading slash"
+expect_install_rejected "absolute-tar" absolute_tar "Archive entry has forbidden leading slash" "Forbidden archive entry outside ./.META/ and ./x/"
 expect_install_rejected "absolute-meta" absolute_meta "Invalid entry in .META/files: leading slash forbidden"
 expect_install_rejected "symlink-escape" symlink_escape "Relative symlink escapes target payload root"
 expect_install_rejected "symlink-abs" symlink_abs "Symlink escape attack: forbidden system target"
@@ -780,7 +789,7 @@ fresh_g1 "$plan_tpl"
 touch "$plan_tpl/.spm-test-root"
 rc=0
 SPM_TEST_CRASH_AT=upgrade-after-libx SPM_TEST_CRASH_MODE=kill \
-    sb_spm --root "$plan_tpl" upgrade "${g2_archives[@]}" \
+    sh "$SPM_CRASH_BIN" --root "$plan_tpl" upgrade "${g2_archives[@]}" \
     > "$SB_TMP/plan-tpl.out" 2>&1 || rc=$?
 if [ "$rc" -eq 137 ] && \
    [ "$(sed -n 's/^phase=//p' "$plan_tpl/var/lib/spm/plan/state")" = "applying" ] && \

@@ -60,6 +60,31 @@ mapfile -t g2_archives < <(sb_gen_archives 2)
 sb_oracle_check "oracle passes on base G1 root before crashes" \
     "$base" --expect-generation 1 --expect-world sane-base --expect-plan none
 
+# Production scripts/spm must not contain crash hooks: the instrumented copy
+# lives only in the suite temp dir. Also prove the environment variables are
+# inert when the production script is used.
+if python3 "$SANE_BASE_INSTRUMENT" --check-clean --src "$SANE_BASE_REAL_SPM" > "$SB_TMP/clean-check.out" 2>&1; then
+    sb_ok "production scripts/spm contains no SPM_TEST_CRASH hooks"
+else
+    sb_bad "production scripts/spm contains no SPM_TEST_CRASH hooks" "$(cat "$SB_TMP/clean-check.out")"
+fi
+prod_inert="$SB_TMP/prod-inert"
+rm -rf "$prod_inert"
+cp -a "$base" "$prod_inert"
+inert_rc=0
+env SPM_TEST_CRASH_AT=apply-file-libx-1 SPM_TEST_CRASH_MODE=kill \
+    sh "$SANE_BASE_REAL_SPM" --root "$prod_inert" upgrade "${g2_archives[@]}" \
+    > "$SB_TMP/prod-inert.out" 2>&1 || inert_rc=$?
+inert_orc=0
+inert_oracle="$(sb_oracle "$prod_inert" --expect-generation 2 --expect-world sane-base --expect-plan none 2>&1)" || inert_orc=$?
+if [ "$inert_rc" -eq 0 ] && [ "$inert_orc" -eq 0 ] && \
+   [ -z "$(find "$SB_HOST_TMP" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+    sb_ok "SPM_TEST_CRASH_* environment variables are inert on production scripts/spm"
+else
+    sb_bad "SPM_TEST_CRASH_* environment variables are inert on production scripts/spm" \
+        "rc=$inert_rc orc=$inert_orc out=$(tail -3 "$SB_TMP/prod-inert.out" | tr '\n' ' ') oracle=$(printf '%s\n' "$inert_oracle" | tail -2 | tr '\n' ' ')"
+fi
+
 # id|hook|expected installed sane-base version after the crash
 crash_points=(
     "plan-persisted|upgrade-planned|1-1"
@@ -103,7 +128,7 @@ for entry in "${crash_points[@]}"; do
 
         rc=0
         env SPM_TEST_CRASH_AT="$hook" SPM_TEST_CRASH_MODE="$mode" \
-            sh "$SPM_BIN" --root "$root" upgrade "${g2_archives[@]}" \
+            sh "$SPM_CRASH_BIN" --root "$root" upgrade "${g2_archives[@]}" \
             > "$outbase.stdout" 2> "$outbase.stderr" || rc=$?
 
         detail=""
@@ -194,12 +219,12 @@ rm -rf "$compound"
 cp -a "$base" "$compound"
 rc1=0
 env SPM_TEST_CRASH_AT="apply-file-libx-1" SPM_TEST_CRASH_MODE=kill \
-    sh "$SPM_BIN" --root "$compound" upgrade "${g2_archives[@]}" > "$SB_TMP/compound1.out" 2>&1 || rc1=$?
+    sh "$SPM_CRASH_BIN" --root "$compound" upgrade "${g2_archives[@]}" > "$SB_TMP/compound1.out" 2>&1 || rc1=$?
 rc2=0
 sb_spm --root "$compound" recover > "$SB_TMP/compound1.rec" 2>&1 || rc2=$?
 rc3=0
 env SPM_TEST_CRASH_AT="upgrade-after-core-a" SPM_TEST_CRASH_MODE=kill \
-    sh "$SPM_BIN" --root "$compound" upgrade --resume > "$SB_TMP/compound2.out" 2>&1 || rc3=$?
+    sh "$SPM_CRASH_BIN" --root "$compound" upgrade --resume > "$SB_TMP/compound2.out" 2>&1 || rc3=$?
 rc4=0
 sb_spm --root "$compound" recover > "$SB_TMP/compound2.rec" 2>&1 || rc4=$?
 rc5=0
@@ -585,7 +610,7 @@ EOF
 chmod +x "$slowbin/tar"
 slow_marker="$SB_TMP/slow-tar.marker"
 rm -f "$slow_marker"
-env PATH="$slowbin:$PATH" SPM_TEST_SLOW_TAR=1 \
+env SANE_BASE_SPM_PATH_PREFIX="$slowbin" PATH="$slowbin:$PATH" SPM_TEST_SLOW_TAR=1 \
     SPM_TEST_SLOW_TAR_MATCH="archive.spm" \
     SPM_TEST_SLOW_TAR_MARKER="$slow_marker" \
     sh "$SPM_BIN" --root "$midext" install "$bigpkg" \
@@ -636,7 +661,7 @@ sym_root="$SB_TMP/symlink-rollback-created"
 rm -rf "$sym_root"; mkdir -p "$sym_root"; touch "$sym_root/.spm-test-root"
 rc=0
 env SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
-    sh "$SPM_BIN" --root "$sym_root" install "$SB_FIXTURE/gen1/libx-1-1-x86_64.spm.tar.xz" \
+    sh "$SPM_CRASH_BIN" --root "$sym_root" install "$SB_FIXTURE/gen1/libx-1-1-x86_64.spm.tar.xz" \
     > "$SB_TMP/sym1.out" 2>&1 || rc=$?
 rc2=0
 sh "$SPM_BIN" --root "$sym_root" recover > "$SB_TMP/sym1.rec" 2>&1 || rc2=$?
@@ -666,7 +691,7 @@ sh "$SPM_BIN" --root "$sym2_root" install "$sym_pkg1" > "$SB_TMP/sym2a.out" 2>&1
 target1="$(readlink "$sym2_root/usr/bin/alias" 2>/dev/null || true)"
 rc=0
 env SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
-    sh "$SPM_BIN" --root "$sym2_root" install "$sym_pkg2" > "$SB_TMP/sym2b.out" 2>&1 || rc=$?
+    sh "$SPM_CRASH_BIN" --root "$sym2_root" install "$sym_pkg2" > "$SB_TMP/sym2b.out" 2>&1 || rc=$?
 rc2=0
 sh "$SPM_BIN" --root "$sym2_root" recover > "$SB_TMP/sym2.rec" 2>&1 || rc2=$?
 target_after="$(readlink "$sym2_root/usr/bin/alias" 2>/dev/null || true)"

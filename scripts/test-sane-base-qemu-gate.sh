@@ -73,6 +73,15 @@ if [ ! -x "$SANE_BASE_REPO_ROOT/packages/spm/x/usr/libexec/spm-fsync" ] || \
     }
 fi
 
+# The guest uses a test-only instrumented copy (production scripts/spm has no
+# crash hooks) so boot 1 can pause deterministically mid-upgrade.
+GUEST_SPM="$SB_TMP/spm-guest-instrumented"
+python3 "$SANE_BASE_INSTRUMENT" --src "$SANE_BASE_REAL_SPM" --out "$GUEST_SPM" \
+    > "$SB_TMP/instrument.log" 2>&1 || {
+    echo "cannot generate instrumented guest spm: $(tail -5 "$SB_TMP/instrument.log")" >&2
+    exit 1
+}
+
 part_line="$($SUDO fdisk -l "$IMG" 2>/dev/null | awk '$1 ~ /2$/ { print $2, $4; exit }')"
 part_start="$(printf '%s\n' "$part_line" | awk '{ print $1 }')"
 part_sectors="$(printf '%s\n' "$part_line" | awk '{ print $2 }')"
@@ -117,7 +126,7 @@ else
     sb_bad "host installs fixture G1 into the bootable image" \
         "rc=$rc out=$(tail -5 "$SB_TMP/gate-host-install.out")"
 fi
-$SUDO install -m 0755 "$SANE_BASE_REPO_ROOT/packages/spm/x/usr/bin/spm" "$MNT/usr/bin/spm" || \
+$SUDO install -m 0755 "$GUEST_SPM" "$MNT/usr/bin/spm" || \
     sb_bad "install spm into image" "failed"
 $SUDO install -m 0755 "$SANE_BASE_REPO_ROOT/packages/spm/x/usr/libexec/spm-fsync" "$MNT/usr/libexec/spm-fsync" || \
     sb_bad "install spm-fsync into image" "failed"

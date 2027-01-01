@@ -107,7 +107,7 @@ for f in /usr/bin/* /bin/*; do
     [ -e "$nofock/$bn" ] || ln -s "$f" "$nofock/$bn" 2>/dev/null || true
 done
 rc=0
-nofock_out="$(env PATH="$nofock" sh "$SPM_BIN" --root "$lock_root" status 2>&1)" || rc=$?
+nofock_out="$(env SANE_BASE_SPM_PATH_ONLY="$nofock" PATH="$nofock" sh "$SPM_BIN" --root "$lock_root" status 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ] && \
    printf '%s\n' "$nofock_out" | grep -q 'flock(1) is required'; then
     sb_ok "missing flock(1) fails closed without touching the database"
@@ -214,7 +214,7 @@ python3 "$SANE_BASE_HARNESS" build-payload-package --out "$lockpkg" \
     sb_bad "build lockpkg" "failed"
 slow_marker="$SB_TMP/lock-slow.marker"
 rm -f "$slow_marker"
-env PATH="$slowbin:$PATH" SPM_TEST_SLOW_TAR=1 \
+env SANE_BASE_SPM_PATH_PREFIX="$slowbin" PATH="$slowbin:$PATH" SPM_TEST_SLOW_TAR=1 \
     SPM_TEST_SLOW_TAR_MATCH="archive.spm" \
     SPM_TEST_SLOW_TAR_MARKER="$slow_marker" \
     sh "$SPM_BIN" --root "$kill_root" install "$lockpkg" \

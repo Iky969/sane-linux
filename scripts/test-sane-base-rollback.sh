@@ -81,7 +81,7 @@ fresh_g1 "$root"
 touch "$root/.spm-test-root"
 rc=0
 SPM_TEST_CRASH_AT=upgrade-after-libx SPM_TEST_CRASH_MODE=kill \
-    sb_spm --root "$root" upgrade "${g2_archives[@]}" > "$SB_TMP/rb-crash.out" 2>&1 || rc=$?
+    sh "$SPM_CRASH_BIN" --root "$root" upgrade "${g2_archives[@]}" > "$SB_TMP/rb-crash.out" 2>&1 || rc=$?
 # A SIGKILLed process cannot clean its host temp files; discard them so later
 # host-temp assertions only cover the commands they run.
 find "$SB_HOST_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
@@ -482,5 +482,199 @@ fi
 sb_oracle_check "oracle passes after accepting the newer index identity" \
     "$rb_root" --expect-generation 2 --expect-world sane-base --expect-plan none \
     --check-host-tmp "$SB_HOST_TMP"
+
+# -----------------------------------------------------------------------------
+# 8. Rollback state stays inside the target root, is symlink/permission safe,
+#    survives a simulated reboot (host temp wiped) and backups are independent
+#    inodes that in-place edits of live files cannot modify.
+# -----------------------------------------------------------------------------
+section "8. Rollback state safety and backup immutability"
+
+# 8a. Backups are independent copies: modifying the live file in place must not
+#     alter the backup; recovery still restores the original generation.
+root="$SB_TMP/rb-backup-inode"
+fresh_g1 "$root"
+touch "$root/.spm-test-root"
+rc=0
+env SPM_TEST_CRASH_AT=apply-file-libx-1 SPM_TEST_CRASH_MODE=kill \
+    sh "$SPM_CRASH_BIN" --root "$root" upgrade "${g2_archives[@]}" \
+    > "$SB_TMP/rb-bak-crash.out" 2>&1 || rc=$?
+backup_file="$(find "$root/var/lib/spm/staging" -path '*/.journal/backup/*' -type f 2>/dev/null | head -n1 || true)"
+backup_detail=""
+backup_ok=0
+if [ "$rc" -eq 137 ] && [ -n "$backup_file" ]; then
+    brel="${backup_file#*/.journal/backup/}"
+    live_file="$root/$brel"
+    if [ -f "$live_file" ] && [ ! -L "$live_file" ]; then
+        cp -p "$live_file" "$SB_TMP/rb-live-before"
+        bak_inode="$(stat -c '%i' "$backup_file")"
+        live_inode="$(stat -c '%i' "$live_file")"
+        bak_hash_before="$(sha256sum "$backup_file" | cut -d' ' -f1)"
+        live_hash_before="$(sha256sum "$live_file" | cut -d' ' -f1)"
+        printf 'IN-PLACE-TAMPER' >> "$live_file"
+        live_inode_after="$(stat -c '%i' "$live_file")"
+        bak_hash_after="$(sha256sum "$backup_file" | cut -d' ' -f1)"
+        live_hash_after="$(sha256sum "$live_file" | cut -d' ' -f1)"
+        if [ "$bak_inode" != "$live_inode" ] && \
+           [ "$live_inode_after" = "$live_inode" ] && \
+           [ "$bak_hash_after" = "$bak_hash_before" ] && \
+           [ "$live_hash_after" != "$live_hash_before" ]; then
+            # Restore the live bytes (still an in-place write) so recovery's
+            # conflict guard accepts the rollback, then prove recovery restores
+            # the backup content.
+            cat "$SB_TMP/rb-live-before" > "$live_file"
+            rec=0
+            sb_spm --root "$root" recover > "$SB_TMP/rb-bak-recover.out" 2>&1 || rec=$?
+            restored_hash="$(sha256sum "$live_file" 2>/dev/null | cut -d' ' -f1 || true)"
+            orc=0
+            oracle_out="$(sb_oracle "$root" --expect-generation 2 --expect-world sane-base --expect-plan active 2>&1)" || orc=$?
+            if [ "$rec" -eq 0 ] && [ "$restored_hash" = "$bak_hash_before" ] && [ "$orc" -eq 0 ] && \
+               [ "$(cat "$root/var/lib/spm/installed/sane-base/version")" = "1-1" ] && \
+               [ -z "$(find "$root/var/lib/spm/staging" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+                backup_ok=1
+            else
+                backup_detail="rec=$rec restored=$restored_hash want=$bak_hash_before orc=$orc $(printf '%s\n' "$oracle_out" | tail -2 | tr '\n' ' ')"
+            fi
+        else
+            backup_detail="bak_inode=$bak_inode live_inode=$live_inode live_after=$live_inode_after bak_hash=$bak_hash_before/$bak_hash_after live_hash=$live_hash_before/$live_hash_after"
+        fi
+    else
+        backup_detail="live file $live_file missing or symlink (backup=$backup_file)"
+    fi
+else
+    backup_detail="crash rc=$rc backup=[$backup_file] out=$(tail -3 "$SB_TMP/rb-bak-crash.out" | tr '\n' ' ')"
+fi
+if [ "$backup_ok" -eq 1 ]; then
+    sb_ok "in-place live modification leaves the backup inode untouched; recovery restores the original backup content"
+else
+    sb_bad "in-place live modification leaves the backup inode untouched; recovery restores the original backup content" "$backup_detail"
+fi
+
+# 8b. Crash in the middle of rollback, wipe host temp (simulated reboot), then
+#     recover from the journal inside the target root.
+root="$SB_TMP/rb-reboot"
+fresh_g1 "$root"
+touch "$root/.spm-test-root"
+rc=0
+env SPM_TEST_CRASH_AT=apply-file-libx-1 SPM_TEST_CRASH_MODE=kill \
+    sh "$SPM_CRASH_BIN" --root "$root" upgrade "${g2_archives[@]}" \
+    > "$SB_TMP/rb-reboot-crash.out" 2>&1 || rc=$?
+journal_found="$(find "$root/var/lib/spm/staging" -maxdepth 3 -name '.journal' -type d 2>/dev/null | head -n1 || true)"
+rb_rc=0
+if [ "$rc" -eq 137 ] && [ -n "$journal_found" ]; then
+    find "$SB_HOST_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+    env SPM_TEST_CRASH_AT=rollback-mid SPM_TEST_CRASH_MODE=kill \
+        sh "$SPM_CRASH_BIN" --root "$root" recover \
+        > "$SB_TMP/rb-reboot-mid.out" 2>&1 || rb_rc=$?
+else
+    rb_rc=999
+fi
+# Simulate a power cut/reboot: all host temp state is gone; only the target
+# root can carry rollback state forward.
+find "$SB_HOST_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+journal_after="$(find "$root/var/lib/spm/staging" -maxdepth 3 -name '.journal' -type d 2>/dev/null | head -n1 || true)"
+rec=0
+sb_spm --root "$root" recover > "$SB_TMP/rb-reboot-recover.out" 2>&1 || rec=$?
+orc=0
+oracle_out="$(sb_oracle "$root" --expect-generation 2 --expect-world sane-base --expect-plan active --check-host-tmp "$SB_HOST_TMP" 2>&1)" || orc=$?
+if [ "$rb_rc" -eq 137 ] && [ -n "$journal_after" ] && [ "$rec" -eq 0 ] && [ "$orc" -eq 0 ] && \
+   [ "$(cat "$root/var/lib/spm/installed/libx/version" 2>/dev/null)" = "1-1" ] && \
+   [ -z "$(find "$root/var/lib/spm/staging" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    sb_ok "rollback killed mid-restore survives losing host temp (reboot) and replays from target-root journal"
+else
+    sb_bad "rollback killed mid-restore survives losing host temp (reboot) and replays from target-root journal" \
+        "crash=$rc mid_rc=$rb_rc journal_found=[$journal_found] journal_after=[$journal_after] rec=$rec orc=$orc mid=$(tail -3 "$SB_TMP/rb-reboot-mid.out" | tr '\n' ' ') out=$(tail -3 "$SB_TMP/rb-reboot-recover.out" | tr '\n' ' ') oracle=$(printf '%s\n' "$oracle_out" | tail -2 | tr '\n' ' ')"
+fi
+
+# 8c. Rollback refuses a symlinked journal and does not write through it.
+sym_target="$SB_TMP/rb-sym-target"
+mkdir -p "$sym_target"
+root="$SB_TMP/rb-sym-journal"
+fresh_g1 "$root"
+evil_tx="$root/var/lib/spm/staging/tx-evil-1"
+mkdir -p "$evil_tx"
+ln -s "$sym_target" "$evil_tx/.journal"
+rec=0
+sb_spm --root "$root" recover > "$SB_TMP/rb-sym.out" 2>&1 || rec=$?
+if [ "$rec" -ne 0 ] && \
+   grep -q 'rollback refused: journal path is not a real directory' "$SB_TMP/rb-sym.out" && \
+   [ -z "$(ls -A "$sym_target" 2>/dev/null)" ] && \
+   [ "$(cat "$root/var/lib/spm/installed/sane-base/version")" = "1-1" ]; then
+    sb_ok "rollback refuses a symlinked journal and writes nothing outside the target root"
+else
+    sb_bad "rollback refuses a symlinked journal and writes nothing outside the target root" \
+        "rec=$rec target=[$(ls -A "$sym_target" 2>/dev/null | tr '\n' ' ')] out=$(tail -5 "$SB_TMP/rb-sym.out" | tr '\n' ' ')"
+fi
+
+# 8d. Rollback under a truly full target tmpfs (host TMPDIR on a different
+#     filesystem) succeeds in-process without any free space in the target.
+if sudo -n true 2>/dev/null || [ "$(id -u)" -eq 0 ]; then
+    if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo -n"; fi
+    ffull="$SB_TMP/rb-full"
+    mkdir -p "$ffull"
+    $SUDO umount "$ffull" 2>/dev/null || true
+    if $SUDO mount -t tmpfs -o size=65536k,mode=0755 tmpfs "$ffull"; then
+        $SUDO chown "$(id -u):$(id -g)" "$ffull" 2>/dev/null || true
+        real_mktemp="$(command -v mktemp)"
+        mkshim="$SB_TMP/mktemp-shim"
+        mkdir -p "$mkshim"
+        cat > "$mkshim/mktemp" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$SB_TMP/mktemp.log"
+exec "$real_mktemp" "\$@"
+EOF
+        chmod +x "$mkshim/mktemp"
+        full_ok=0
+        full_detail=""
+        saw_rollback=0
+        for delta in 0 4 8 16 32 64 128 256 512 1024 2048; do
+            $SUDO mount -o remount,size=65536k "$ffull" 2>/dev/null || continue
+            rm -rf "$ffull/root"
+            cp -a "$base" "$ffull/root"
+            used_kb="$(df -k "$ffull" | awk 'NR==2 { print $3 }')"
+            target_kb=$((used_kb + delta))
+            $SUDO mount -o remount,size=${target_kb}k "$ffull" 2>/dev/null || continue
+            find "$SB_HOST_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+            : > "$SB_TMP/mktemp.log"
+            frc=0
+            env SANE_BASE_SPM_PATH_PREFIX="$mkshim" PATH="$mkshim:$PATH" \
+                sh "$SPM_BIN" --root "$ffull/root" upgrade "${g2_archives[@]}" \
+                > "$SB_TMP/rb-full-$delta.out" 2>&1 || frc=$?
+            if [ "$frc" -eq 0 ]; then
+                continue
+            fi
+            if ! grep -q 'unified state rolled back cleanly' "$SB_TMP/rb-full-$delta.out"; then
+                full_detail="${full_detail}delta=$delta no-clean-rollback rc=$frc $(tail -2 "$SB_TMP/rb-full-$delta.out" | tr '\n' ' '); "
+                continue
+            fi
+            saw_rollback=1
+            host_rollback_lines="$(grep -c 'spm-rollback' "$SB_TMP/mktemp.log" 2>/dev/null || true)"
+            staging_left="$(find "$ffull/root/var/lib/spm/staging" -mindepth 1 -print -quit 2>/dev/null || true)"
+            guard_left="$(find "$ffull/root/var/lib/spm/staging" -name '.rollback-incomplete' -print -quit 2>/dev/null || true)"
+            orc=0
+            oracle_out="$(sb_oracle "$ffull/root" --expect-generation 2 --expect-world sane-base --expect-plan active 2>&1)" || orc=$?
+            core_ver="$("$ffull/root/usr/bin/core-a" 2>&1 || true)"
+            sane_ver="$(cat "$ffull/root/var/lib/spm/installed/sane-base/version" 2>/dev/null || true)"
+            if [ "$host_rollback_lines" -eq 0 ] && [ -z "$staging_left" ] && \
+               [ -z "$guard_left" ] && [ "$orc" -eq 0 ] && [ "$core_ver" = "core-a 1-1" ] && \
+               [ "$sane_ver" = "1-1" ]; then
+                full_ok=1
+                full_detail="delta=$delta rc=$frc"
+                break
+            fi
+            full_detail="${full_detail}delta=$delta rc=$frc host_rb=$host_rollback_lines staging=[$staging_left] guard=[$guard_left] orc=$orc core=[$core_ver] oracle=$(printf '%s\n' "$oracle_out" | tail -2 | tr '\n' ' '); "
+        done
+        $SUDO mount -o remount,size=65536k "$ffull" 2>/dev/null || true
+        $SUDO umount "$ffull" 2>/dev/null || true
+        if [ "$full_ok" -eq 1 ] && [ "$saw_rollback" -eq 1 ]; then
+            sb_ok "disk-full rollback with host TMPDIR on another filesystem completes inside the full target root without host rollback temp"
+        else
+            sb_bad "disk-full rollback with host TMPDIR on another filesystem completes inside the full target root without host rollback temp" \
+                "saw_rollback=$saw_rollback $full_detail"
+        fi
+    else
+        sb_bad "mount tmpfs for full-disk rollback" "mount failed"
+    fi
+fi
 
 sb_summary

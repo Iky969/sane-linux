@@ -207,8 +207,19 @@ test-spm-deps:
 test-repo:
 	sh ./scripts/test-repo.sh
 
-test-sane-base:
+# Explicit setup for the sane-base suites: prebuilt payloads + local
+# distro/packages snapshot. Required on a clean checkout (also run in CI).
+sane-base-test-setup: prebuilt
+	bash ./scripts/test-sane-base-setup.sh
+
+test-sane-base: sane-base-test-setup
 	bash ./scripts/test-sane-base.sh
+
+test-sane-base-harness: sane-base-test-setup
+	bash ./scripts/test-sane-base-harness.sh
+
+test-sane-base-userland: sane-base-test-setup
+	bash ./scripts/test-sane-base-sane-userland.sh
 
 image: packages
 	sudo bash ./scripts/make-image.sh
@@ -235,4 +246,4 @@ test-lifecycle:
 test-installer installer-test: packages
 	sudo bash ./scripts/test-installer.sh
 
-.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm test-spm-deps test-repo test-sane-base image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan static-pie
+.PHONY: all test prebuilt test-panic fuzz rootfs qemu integration clean clean-distro lint lint-shell packages clawrza test-pkg test-spm test-spm-deps test-repo sane-base-test-setup test-sane-base test-sane-base-harness test-sane-base-userland image test-image test-image-bios test-image-uefi test-installer installer-test test-lifecycle test-accounts test-network test-network-fault test-build-rootfs test-reliability ubsan static-pie

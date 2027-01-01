@@ -56,6 +56,12 @@ ${CC:-cc} -O2 -Wall -Wextra -Werror -std=c11 \
     "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$SPM_RESOLVE_BIN"
 export SPM_RESOLVE_HELPER="$SPM_RESOLVE_BIN"
 
+# Crash hooks exist only in a generated test copy, never in production
+# scripts/spm (the hook environment variables must be inert there).
+SPM_CRASH_BIN="$TEST_TMP/spm-instrumented"
+python3 "$REPO_ROOT/scripts/test-sane-base-instrument.py" --src "$SPM_BIN" \
+    --out "$SPM_CRASH_BIN" >/dev/null || exit 1
+
 cleanup() {
     set +e
     # Terminate any background child processes started by this harness
@@ -818,7 +824,7 @@ test_recover_pending_journal() {
 
     # Crash after the new files are renamed in, before the DB switch.
     SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
 
     if ! grep -qx "1.0.0-1" "$ver_file"; then
         test_fail "Scenario 4f" "DB advanced past the file phase (must lag, never lead)"
@@ -850,7 +856,7 @@ test_recover_pending_journal() {
 
     # Second crash point: DB already switched to v2, sentinel not written.
     SPM_TEST_CRASH_AT=post-db SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
     if ! grep -qx "2.0.0-1" "$ver_file"; then
         test_fail "Scenario 4f" "post-db crash did not leave the DB at v2"
         return
@@ -875,7 +881,7 @@ test_recover_pending_journal() {
     # before .committed was published: the live journal still rolls back and
     # the stale uncertain tag is cleared, never turning it into a commit.
     SPM_TEST_CRASH_AT=commit-marker SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
     if ! ls "$root"/var/lib/spm/staging/tx-*/.commit-uncertain >/dev/null 2>&1 ||
        ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1 ||
        ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1; then
@@ -898,7 +904,7 @@ test_recover_pending_journal() {
     # recovery re-checks the barrier with the durable uncertain marker and
     # keeps the complete new state once confirmed.
     SPM_TEST_CRASH_AT=commit-sentinel SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" install "$pkg_v2" --root "$root" >/dev/null 2>&1 || true
     if ! ls "$root"/var/lib/spm/staging/tx-*/.committed >/dev/null 2>&1 ||
        ! ls "$root"/var/lib/spm/staging/tx-*/.commit-uncertain >/dev/null 2>&1; then
         test_fail "Scenario 4f" "commit-sentinel crash did not retain committed + uncertain markers"
@@ -1002,7 +1008,7 @@ test_remove_journaled_recovery() {
 
     # Crash right after the DB was detached.
     SPM_TEST_CRASH_AT=remove-post-detach SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1 || true
     if [ -d "$root/var/lib/spm/installed/rem-pkg" ]; then
         test_fail "Scenario 4h" "DB was not detached before the crash"
         return
@@ -1023,7 +1029,7 @@ test_remove_journaled_recovery() {
 
     # Crash after the files were moved to the trash.
     SPM_TEST_CRASH_AT=remove-post-trash SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" remove rem-pkg --root "$root" >/dev/null 2>&1 || true
     if [ -e "$root/usr/bin/rem-tool" ]; then
         test_fail "Scenario 4h" "file still in the live tree (should be in the trash)"
         return
@@ -1067,7 +1073,7 @@ test_remove_crash_matrix() {
 
     crash_remove() {
         SPM_TEST_CRASH_AT="$1" SPM_TEST_CRASH_MODE=kill \
-            "$SPM_BIN" remove mat-pkg --root "$root" >/dev/null 2>&1 || true
+            "$SPM_CRASH_BIN" remove mat-pkg --root "$root" >/dev/null 2>&1 || true
     }
     intact() {
         [ -d "$root/var/lib/spm/installed/mat-pkg" ] &&
@@ -1098,7 +1104,7 @@ test_remove_crash_matrix() {
     # 2) Kill during the rollback itself, then recover again.
     crash_remove remove-trash-1
     SPM_TEST_CRASH_AT=rollback-mid SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" recover --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" recover --root "$root" >/dev/null 2>&1 || true
     if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
         test_fail "Scenario 4i" "journal was lost before the rollback completed"
         return
@@ -1178,7 +1184,7 @@ test_remove_crash_matrix() {
     # 9) Without the test-root marker the crash hook is inert.
     "$SPM_BIN" install "$pkg" --root "$root" >/dev/null 2>&1
     rm -f "$root/.spm-test-root"
-    SPM_TEST_CRASH_AT=remove-post-detach "$SPM_BIN" remove mat-pkg --root "$root" >/dev/null 2>&1 \
+    SPM_TEST_CRASH_AT=remove-post-detach "$SPM_CRASH_BIN" remove mat-pkg --root "$root" >/dev/null 2>&1 \
         || { test_fail "Scenario 4i" "hook not inert without the marker"; return; }
     [ ! -d "$root/var/lib/spm/installed/mat-pkg" ] || { test_fail "Scenario 4i" "package not removed without the marker"; return; }
 
@@ -1290,7 +1296,7 @@ test_force_remove_crash() {
 
     # --- Phase 1: crash with at least one payload already in the trash ------
     SPM_TEST_CRASH_AT=remove-trash-1 SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" remove --force test-force --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" remove --force test-force --root "$root" >/dev/null 2>&1 || true
     if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1; then
         test_fail "Scenario 4m" "phase 1: no live journal (crash did not reach the trash phase)"
         return
@@ -1330,7 +1336,7 @@ test_force_remove_crash() {
 
     # --- Phase 2: crash after the sentinel, before the purge ----------------
     SPM_TEST_CRASH_AT=remove-post-commit SPM_TEST_CRASH_MODE=kill \
-        "$SPM_BIN" remove --force test-force --root "$root" >/dev/null 2>&1 || true
+        "$SPM_CRASH_BIN" remove --force test-force --root "$root" >/dev/null 2>&1 || true
     if [ -d "$root/var/lib/spm/installed/test-force" ]; then
         test_fail "Scenario 4m" "phase 2: DB not detached"
         return
@@ -7150,7 +7156,7 @@ test_lock_sigkill_recovery() {
     ino_before="$(stat -L -c '%d:%i' "$lockfile")"
     local rc_crash=0
     SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
-        timeout 5 "$SPM_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" \
+        timeout 5 "$SPM_CRASH_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" \
         >/dev/null 2>&1 || rc_crash=$?
     if [ "$rc_crash" -eq 0 ] || [ "$rc_crash" -eq 124 ]; then
         test_fail "L3" "SIGKILL crash hook did not interrupt install (rc=$rc_crash)"
@@ -7793,7 +7799,7 @@ test_lock_reader_pending_journal() {
         || { test_fail "L10" "baseline install failed"; return; }
 
     SPM_TEST_CRASH_AT=post-files SPM_TEST_CRASH_MODE=kill \
-        timeout 5 "$SPM_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" \
+        timeout 5 "$SPM_CRASH_BIN" install "$tdir/v2.spm.tar.xz" --root "$root" \
         >/dev/null 2>&1 || true
     if ! ls "$root"/var/lib/spm/staging/tx-*/.journal >/dev/null 2>&1 ||
        [ "$(cat "$root/usr/bin/lock-pending" 2>/dev/null)" != "v2" ]; then

@@ -18,7 +18,10 @@
 SANE_BASE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SANE_BASE_REPO_ROOT="$(cd "$SANE_BASE_LIB_DIR/.." && pwd -P)"
 SANE_BASE_HARNESS="$SANE_BASE_LIB_DIR/test-sane-base-harness.py"
-SPM_BIN="${SPM_BIN:-$SANE_BASE_REPO_ROOT/scripts/spm}"
+SANE_BASE_INSTRUMENT="$SANE_BASE_LIB_DIR/test-sane-base-instrument.py"
+SANE_BASE_REAL_SPM="$SANE_BASE_REPO_ROOT/scripts/spm"
+SPM_BIN="${SPM_BIN:-$SANE_BASE_REAL_SPM}"
+SPM_CRASH_BIN=""
 SANE_BASE_SUITE_NAME="${SANE_BASE_SUITE_NAME:-sane-base harness}"
 sb_passed=0
 sb_failed=0
@@ -65,9 +68,62 @@ sb_init() {
     export SPM_RESOLVE_HELPER="$SB_TMP/bin/spm-resolve"
     export SPM_FSYNC_HELPER="$SB_TMP/bin/spm-fsync"
 
+    # Crash hooks exist only in a generated test copy, never in production
+    # scripts/spm. Fail closed if the production script gained any.
+    python3 "$SANE_BASE_INSTRUMENT" --check-clean --src "$SANE_BASE_REAL_SPM" >/dev/null || exit 1
+    SPM_CRASH_BIN="$SB_TMP/bin/spm-instrumented"
+    python3 "$SANE_BASE_INSTRUMENT" --src "$SANE_BASE_REAL_SPM" \
+        --out "$SPM_CRASH_BIN" >/dev/null || exit 1
+
+    # Optional: execute spm under Sane's own BusyBox userland (BusyBox ash +
+    # BusyBox applets) instead of the host Debian shell/coreutils.
+    if [ "${SANE_BASE_SPM_USERLAND:-host}" = "busybox" ]; then
+        sb_setup_busybox_userland || exit 1
+    fi
+
     SB_FIXTURE="$SB_TMP/fixture"
     SB_SPEC="$SB_FIXTURE/spec.json"
     python3 "$SANE_BASE_HARNESS" build-fixture --out "$SB_FIXTURE" >/dev/null || exit 1
+
+    if [ "${SANE_BASE_SPM_USERLAND:-host}" = "busybox" ]; then
+        printf 'Userland: Sane BusyBox %s (ash + applets) via %s\n' \
+            "$("$SB_SANE_BUSYBOX" 2>/dev/null | head -n1)" "$SPM_BIN"
+    fi
+}
+
+sb_setup_busybox_userland() {
+    local bb_src="${SANE_BASE_BUSYBOX:-$SANE_BASE_REPO_ROOT/packages/busybox/x/bin/busybox}"
+    if [ ! -x "$bb_src" ]; then
+        printf 'ERROR: Sane BusyBox payload not found at %s; run: make prebuilt\n' "$bb_src" >&2
+        return 1
+    fi
+    local ub="$SB_TMP/sane-userland"
+    mkdir -p "$ub/bin" || return 1
+    cp "$bb_src" "$ub/bin/busybox" || return 1
+    "$ub/bin/busybox" --install -s "$ub/bin" >/dev/null 2>&1 || return 1
+    [ -e "$ub/bin/sh" ] || { printf 'ERROR: BusyBox applet links missing\n' >&2; return 1; }
+    SB_SANE_BUSYBOX="$ub/bin/busybox"
+    sb_write_busybox_wrapper "$SB_TMP/bin/spm-userland-prod" "$SANE_BASE_REAL_SPM"
+    sb_write_busybox_wrapper "$SB_TMP/bin/spm-userland-crash" "$SPM_CRASH_BIN"
+    SPM_BIN="$SB_TMP/bin/spm-userland-prod"
+    SPM_CRASH_BIN="$SB_TMP/bin/spm-userland-crash"
+}
+
+sb_write_busybox_wrapper() {
+    local wrapper="$1" real="$2"
+    cat > "$wrapper" <<EOF
+#!/bin/sh
+# Test-only wrapper: run spm with BusyBox ash and BusyBox applets only.
+bb_dir="$SB_TMP/sane-userland/bin"
+if [ -n "\${SANE_BASE_SPM_PATH_ONLY:-}" ]; then
+    PATH="\$SANE_BASE_SPM_PATH_ONLY"
+else
+    PATH="\${SANE_BASE_SPM_PATH_PREFIX:+\$SANE_BASE_SPM_PATH_PREFIX:}\$bb_dir"
+fi
+export PATH
+exec "\$bb_dir/busybox" sh "$real" "\$@"
+EOF
+    chmod 0755 "$wrapper" || return 1
 }
 
 sb_spm() {

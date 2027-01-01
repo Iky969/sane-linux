@@ -34,6 +34,16 @@ ${CC:-cc} -O2 -Wall -Wextra -Werror -std=c11 \
     "$REPO_ROOT/packages/spm/spm-resolve.c" -o "$SPM_RESOLVE_BIN"
 export SPM_RESOLVE_HELPER="$SPM_RESOLVE_BIN"
 
+# The package recipes and prebuilt fixture checks require the verified prebuilt
+# payload cache. CI sets this up explicitly with `make prebuilt` (and
+# `make test-pkg` depends on it); fail with an actionable message instead of
+# silently skipping checks on a clean checkout.
+if [ ! -f "$REPO_ROOT/distro/cache/prebuilt/sane-packages-prebuilt-v1.2.1.tar.xz" ]; then
+    printf 'ERROR: prebuilt package payload cache missing (required by test-build-package.sh).\n' >&2
+    printf 'Run: make prebuilt  (or: make test-pkg, which depends on prebuilt)\n' >&2
+    exit 1
+fi
+
 PASSED_COUNT=0
 FAILED_COUNT=0
 
