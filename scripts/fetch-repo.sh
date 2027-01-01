@@ -315,6 +315,63 @@ download_package() {
     done
     return 1
 }
+# Extract one string field from a single-line index package entry.
+json_field() {
+    printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"
+}
+# Extract one key=value field from archive .META/package text.
+meta_field() {
+    printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n1 | tr -d '\r'
+}
+# Compare the downloaded archive's own metadata with its signed index entry.
+# The signed index is the trust anchor for what was fetched: an archive whose
+# embedded identity or dependency metadata disagrees with the signed index is
+# corrupt or substituted even when its SHA-256 matches the recorded object.
+verify_archive_matches_index() {
+    archive="$1"; want_name="$2"; want_version="$3"
+    entry="$(awk -v n="$want_name" '
+        index($0, "{\"name\":\"" n "\",") == 1 { print; found=1; exit }
+        END { if (!found) exit 1 }
+    ' "$TMP/index.json")" || {
+        printf 'ERROR: signed index has no entry for %s\n' "$want_name" >&2
+        return 1
+    }
+    meta="$(tar -xOf "$archive" ./.META/package 2>/dev/null)" || {
+        printf 'ERROR: cannot read .META/package from downloaded archive %s\n' "$archive" >&2
+        return 1
+    }
+    a_name="$(meta_field "$meta" name)"
+    a_version="$(meta_field "$meta" version)"
+    a_release="$(meta_field "$meta" release)"; [ -n "$a_release" ] || a_release="1"
+    a_epoch="$(meta_field "$meta" epoch)"; [ -n "$a_epoch" ] || a_epoch="0"
+    a_arch="$(meta_field "$meta" arch)"
+    if [ "$a_epoch" = "0" ]; then
+        a_full="$a_version-$a_release"
+    else
+        a_full="$a_epoch:$a_version-$a_release"
+    fi
+    i_version="$(json_field "$entry" version)"
+    i_release="$(json_field "$entry" release)"; [ -n "$i_release" ] || i_release="1"
+    i_epoch="$(json_field "$entry" epoch)"; [ -n "$i_epoch" ] || i_epoch="0"
+    i_arch="$(json_field "$entry" arch)"
+    if [ "$a_name" != "$want_name" ] || [ "$a_full" != "$want_version" ] || \
+       [ "$a_version" != "$i_version" ] || [ "$a_release" != "$i_release" ] || \
+       [ "$a_epoch" != "$i_epoch" ] || [ "$a_arch" != "$i_arch" ]; then
+        printf 'ERROR: archive metadata does not match signed index for %s: index %s=%s/%s, archive %s=%s/%s\n' \
+            "$want_name" "$want_name" "$want_version" "${i_arch:-unknown}" \
+            "$a_name" "$a_full" "${a_arch:-unknown}" >&2
+        return 1
+    fi
+    i_depends="$(json_field "$entry" depends)"
+    archive_depends="$(tar -xOf "$archive" ./.META/depends 2>/dev/null | awk '
+        NF { out = (out == "" ? $0 : out "," $0) } END { printf "%s", out }')"
+    if [ "$i_depends" != "$archive_depends" ]; then
+        printf 'ERROR: archive dependency metadata does not match signed index for %s: index "%s", archive "%s"\n' \
+            "$want_name" "$i_depends" "$archive_depends" >&2
+        return 1
+    fi
+    return 0
+}
 while IFS="$(printf '\t')" read -r name file sha version; do
     printf '  %-16s %-8s %s\n' "$name" "$version" "$(basename "$file")"
     download_package "$file" "$DL_DIR/$(basename "$file")" || {
@@ -326,6 +383,7 @@ while IFS="$(printf '\t')" read -r name file sha version; do
         printf 'ERROR: SHA-256 mismatch for %s\nExpected: %s\nGot:      %s\n' "$file" "$sha" "$actual" >&2
         exit 1
     fi
+    verify_archive_matches_index "$DL_DIR/$(basename "$file")" "$name" "$version" || exit 1
 done < "$ORDER"
 
 # Verified set: publish it to DEST_DIR only now (or keep it private for install).

@@ -50,7 +50,7 @@ def big_file(name, full, size=256 * 1024):
     while len(out) < size:
         out += f"{line_prefix}{i:06d}\n".encode()
         i += 1
-    return bytes(out)
+    return bytes(out[:size])
 
 
 def macro_pkg(kind, path, value, mode=0o644):

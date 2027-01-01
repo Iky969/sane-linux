@@ -36,6 +36,16 @@ trap cleanup_crash EXIT
 
 section() { printf '\n---- %s ----\n' "$1"; }
 
+# Kill a process and every descendant (the lock fd is inherited by children,
+# so leaving a grandchild alive keeps the target lock held).
+kill_tree() {
+    local parent="$1" child
+    for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+        kill_tree "$child"
+    done
+    kill -KILL "$parent" 2>/dev/null || true
+}
+
 # -----------------------------------------------------------------------------
 # 1. Local upgrade G1 -> G2 crash matrix (SIGINT / SIGTERM / SIGKILL)
 # -----------------------------------------------------------------------------
@@ -473,25 +483,37 @@ for mode in int term kill; do
     marker="$SB_TMP/slow-marker-$mode"
     rm -f "$marker"
     start_repo_server "$WWW_G2" slow "$marker" || sb_bad "start slow repo server" "failed"
-    env SANE_BASE_TARGET_ROOT="$d4" PATH="$REPO_PATH" \
-        SPM_REPO_STATE_DIR="$SB_TMP/state-signal-$mode" \
-        sh "$FETCH" -r "http://127.0.0.1:$REPO_PORT" -k "$SB_TMP/test.pub" --insecure --install sane-base \
-        > "$SB_TMP/dl-signal-$mode.out" 2>&1 &
-    fetch_pid=$!
+    # Start fetch as the leader of its own process group with default signal
+    # dispositions (set -m): a background job of a non-interactive shell would
+    # inherit SIGINT ignored and ignore our kill.
+    (
+        set -m
+        env SANE_BASE_TARGET_ROOT="$d4" PATH="$REPO_PATH" \
+            SPM_REPO_STATE_DIR="$SB_TMP/state-signal-$mode" \
+            sh "$FETCH" -r "http://127.0.0.1:$REPO_PORT" -k "$SB_TMP/test.pub" --insecure --install sane-base \
+            > "$SB_TMP/dl-signal-$mode.out" 2>&1 &
+        printf '%s\n' "$!" > "$SB_TMP/dl-signal-$mode.pid"
+        rc=0
+        wait "$!" || rc=$?
+        printf '%s\n' "$rc" > "$SB_TMP/dl-signal-$mode.rc"
+    ) &
+    launcher=$!
     i=0
     while [ ! -f "$marker" ] && [ "$i" -lt 200 ]; do
         i=$((i + 1)); sleep 0.05
     done
-    children="$(pgrep -P "$fetch_pid" 2>/dev/null | tr '\n' ' ' || true)"
-    if [ "$mode" = "int" ]; then
-        kill -INT "$fetch_pid" $children 2>/dev/null || true
-    elif [ "$mode" = "term" ]; then
-        kill -TERM "$fetch_pid" $children 2>/dev/null || true
-    else
-        kill -KILL "$fetch_pid" $children 2>/dev/null || true
+    fetch_pid="$(cat "$SB_TMP/dl-signal-$mode.pid" 2>/dev/null || true)"
+    if [ -n "$fetch_pid" ]; then
+        if [ "$mode" = "int" ]; then
+            kill -INT -"$fetch_pid" 2>/dev/null || true
+        elif [ "$mode" = "term" ]; then
+            kill -TERM -"$fetch_pid" 2>/dev/null || true
+        else
+            kill -KILL -"$fetch_pid" 2>/dev/null || true
+        fi
     fi
-    rc=0
-    wait "$fetch_pid" || rc=$?
+    wait "$launcher" 2>/dev/null || true
+    rc="$(cat "$SB_TMP/dl-signal-$mode.rc" 2>/dev/null || echo 1)"
     stop_repo_server
     st="$SB_TMP/state-signal-$mode"
     state_file="$(ls "$st"/*.state 2>/dev/null | head -n1 || true)"
@@ -532,36 +554,64 @@ done
 section "3. Mid-extraction SIGKILL and symlink rollback regressions"
 bigpkg="$SB_TMP/bigpkg-1.0-1-x86_64.spm.tar.xz"
 python3 "$SANE_BASE_HARNESS" build-payload-package --out "$bigpkg" \
-    --name bigpkg --version 1.0 --release 1 --files 4000 --file-size 64 \
+    --name bigpkg --version 1.0 --release 1 --files 200 --file-size 64 \
     > "$SB_TMP/bigpkg.build" 2>&1 || sb_bad "build bigpkg fixture" "$(cat "$SB_TMP/bigpkg.build")"
 midext="$SB_TMP/mid-extract"
 rm -rf "$midext"; cp -a "$base" "$midext"
-sh "$SPM_BIN" --root "$midext" install "$bigpkg" > "$SB_TMP/midext.out" 2> "$SB_TMP/midext.err" &
+# A tar wrapper that performs only a partial payload extraction of bigpkg and
+# then blocks, so the test can SIGKILL spm while the staging tree is incomplete.
+real_tar="$(command -v tar)"
+slowbin="$SB_TMP/slowbin"
+mkdir -p "$slowbin"
+cat > "$slowbin/tar" <<EOF
+#!/bin/sh
+if [ "\${SPM_TEST_SLOW_TAR:-0}" = "1" ]; then
+    extracting=0
+    matches=0
+    for a in "\$@"; do
+        [ "\$a" = "-xf" ] && extracting=1
+        case "\$a" in *"\${SPM_TEST_SLOW_TAR_MATCH:-}"*) [ -n "\${SPM_TEST_SLOW_TAR_MATCH:-}" ] && matches=1 ;; esac
+    done
+    if [ "\$extracting" = 1 ] && [ "\$matches" = 1 ]; then
+        "$real_tar" "\$@" ./.META/package ./.META/files ./.META/depends ./.META/sha256 \
+            ./x/usr/share/bigpkg/files/f00000.dat ./x/usr/share/bigpkg/files/f00001.dat \
+            ./x/usr/share/bigpkg/files/f00002.dat >/dev/null 2>&1
+        : > "\$SPM_TEST_SLOW_TAR_MARKER"
+        exec sleep 60
+    fi
+fi
+exec "$real_tar" "\$@"
+EOF
+chmod +x "$slowbin/tar"
+slow_marker="$SB_TMP/slow-tar.marker"
+rm -f "$slow_marker"
+env PATH="$slowbin:$PATH" SPM_TEST_SLOW_TAR=1 \
+    SPM_TEST_SLOW_TAR_MATCH="archive.spm" \
+    SPM_TEST_SLOW_TAR_MARKER="$slow_marker" \
+    sh "$SPM_BIN" --root "$midext" install "$bigpkg" \
+    > "$SB_TMP/midext.out" 2> "$SB_TMP/midext.err" &
 midext_pid=$!
 i=0
-while [ "$i" -lt 2000 ]; do
-    i=$((i + 1))
-    if [ -d "$midext/var/lib/spm/staging" ] && \
-       find "$midext/var/lib/spm/staging" -maxdepth 5 -type d -path '*/x/usr/share/bigpkg' 2>/dev/null | grep -q .; then
-        break
-    fi
-    # If the install already finished (too fast), stop polling.
-    kill -0 "$midext_pid" 2>/dev/null || break
+while [ ! -f "$slow_marker" ] && [ "$i" -lt 600 ]; do
+    i=$((i + 1)); sleep 0.05
 done
-children="$(pgrep -P "$midext_pid" 2>/dev/null | tr '\n' ' ' || true)"
-kill -KILL "$midext_pid" $children 2>/dev/null || true
+kill_tree "$midext_pid"
 wait "$midext_pid" 2>/dev/null || true
 partial_staging="$(find "$midext/var/lib/spm/staging" -mindepth 1 -maxdepth 1 2>/dev/null | head -n1 || true)"
+partial_file=""
+if [ -n "$partial_staging" ]; then
+    partial_file="$(find "$partial_staging/x" -type f 2>/dev/null | head -n1 || true)"
+fi
 rc=0
 sh "$SPM_BIN" --root "$midext" recover > "$SB_TMP/midext.rec" 2>&1 || rc=$?
-if [ -n "$partial_staging" ] && [ "$rc" -eq 0 ] && \
+if [ -f "$slow_marker" ] && [ -n "$partial_staging" ] && [ -n "$partial_file" ] && [ "$rc" -eq 0 ] && \
    [ -z "$(find "$midext/var/lib/spm/staging" -mindepth 1 -print -quit 2>/dev/null)" ] && \
    [ ! -d "$midext/var/lib/spm/installed/bigpkg" ] && \
    [ "$(cat "$midext/var/lib/spm/installed/sane-base/version")" = "1-1" ]; then
     sb_ok "SIGKILL during staging extraction leaves a partial tree that recovery cleans"
 else
     sb_bad "SIGKILL during staging extraction leaves a partial tree that recovery cleans" \
-        "partial=[$partial_staging] recover_rc=$rc staging=[$(find "$midext/var/lib/spm/staging" -mindepth 1 2>/dev/null | head -3 | tr '\n' ' ')] out=$(cat "$SB_TMP/midext.rec" | tr '\n' ' ')"
+        "marker=$([ -f "$slow_marker" ] && echo yes || echo no) partial=[$partial_staging] file=[$partial_file] recover_rc=$rc staging=[$(find "$midext/var/lib/spm/staging" -mindepth 1 2>/dev/null | head -3 | tr '\n' ' ')] out=$(cat "$SB_TMP/midext.rec" | tr '\n' ' ')"
 fi
 sb_oracle_check "oracle passes after mid-extraction SIGKILL and recovery" \
     "$midext" --expect-generation 1 --expect-world sane-base --expect-plan none
@@ -569,14 +619,15 @@ rc=0
 sh "$SPM_BIN" --root "$midext" install "$bigpkg" > "$SB_TMP/midext2.out" 2> "$SB_TMP/midext2.err" || rc=$?
 if [ "$rc" -eq 0 ] && [ -d "$midext/var/lib/spm/installed/bigpkg" ] && \
    [ "$("$midext/usr/bin/bigpkg")" = "bigpkg 1.0-1" ] && \
-   [ "$(ls "$midext/usr/share/bigpkg/files" | wc -l | tr -d ' ')" -eq 4000 ]; then
-    sb_ok "reinstalling the large package after the killed extraction succeeds completely"
+   [ "$(ls "$midext/usr/share/bigpkg/files" | wc -l | tr -d ' ')" -eq 200 ]; then
+    sb_ok "reinstalling the many-file package after the killed extraction succeeds completely"
 else
-    sb_bad "reinstalling the large package after the killed extraction succeeds completely" \
+    sb_bad "reinstalling the many-file package after the killed extraction succeeds completely" \
         "rc=$rc err=$(tail -3 "$SB_TMP/midext2.err")"
 fi
 sb_oracle_check "oracle passes after the large package is installed" \
-    "$midext" --expect-generation 1 --expect-world sane-base --expect-plan none
+    "$midext" --expect-generation 1 --expect-world sane-base,bigpkg \
+    --expect-plan none
 
 # Regression: rollback after a newly created symlink was moved live.
 # SIGKILL at post-files leaves the live symlink; recovery must recognize it and

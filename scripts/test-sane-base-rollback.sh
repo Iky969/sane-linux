@@ -80,8 +80,11 @@ root="$SB_TMP/rb-after-crash"
 fresh_g1 "$root"
 touch "$root/.spm-test-root"
 rc=0
-env SPM_TEST_CRASH_AT=upgrade-after-libx SPM_TEST_CRASH_MODE=kill \
+SPM_TEST_CRASH_AT=upgrade-after-libx SPM_TEST_CRASH_MODE=kill \
     sb_spm --root "$root" upgrade "${g2_archives[@]}" > "$SB_TMP/rb-crash.out" 2>&1 || rc=$?
+# A SIGKILLed process cannot clean its host temp files; discard them so later
+# host-temp assertions only cover the commands they run.
+find "$SB_HOST_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
 if [ "$rc" -eq 137 ] && [ -f "$root/var/lib/spm/plan/state" ] && \
    grep -q '^target_sane_base=2-1$' "$root/var/lib/spm/plan/state" && \
    [ "$(cat "$root/var/lib/spm/installed/libx/version")" = "2-1" ] && \
