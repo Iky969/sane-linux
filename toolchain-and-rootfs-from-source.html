@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Building S.A.N.E Linux from Source: Toolchain, Kernel, BusyBox, ninit &amp; Rootfs Assembly - SANE Linux Documentation</title>
+<style>
+:root { color-scheme: light dark; --accent: #2f6f4f; --border: #d0d7de; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+       line-height: 1.6; color: #1f2328; background: #fff; }
+@media (prefers-color-scheme: dark) { body { color: #e6edf3; background: #0d1117; }
+  a { color: #7ee2a8; } nav { background: #161b22; border-color: #30363d; } }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header { border-bottom: 1px solid var(--border); padding: 0.8rem 1.5rem; }
+header a { font-weight: 600; color: inherit; }
+.layout { display: flex; gap: 2rem; max-width: 1200px; margin: 0 auto; padding: 1.5rem; }
+nav { flex: 0 0 260px; font-size: 0.9rem; position: sticky; top: 1rem; align-self: flex-start;
+      max-height: calc(100vh - 2rem); overflow-y: auto; }
+nav .nav-group { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em;
+                 opacity: 0.6; margin: 1rem 0 0.3rem; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav li a { display: block; padding: 0.15rem 0.4rem; border-radius: 4px; color: inherit; }
+nav li a[aria-current] { background: rgba(47, 111, 79, 0.15); font-weight: 600; }
+main { flex: 1; min-width: 0; max-width: 820px; }
+main h1, main h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; }
+main table { border-collapse: collapse; display: block; overflow-x: auto; }
+main th, main td { border: 1px solid var(--border); padding: 0.4rem 0.7rem; }
+main code { background: rgba(127, 127, 127, 0.15); padding: 0.1rem 0.3rem; border-radius: 4px; }
+main pre { background: rgba(127, 127, 127, 0.12); padding: 0.8rem; overflow-x: auto; border-radius: 6px; }
+main pre code { background: none; padding: 0; }
+main blockquote { margin: 0; padding-left: 1rem; border-left: 3px solid var(--border); opacity: 0.85; }
+footer { border-top: 1px solid var(--border); padding: 1rem 1.5rem; font-size: 0.85rem; opacity: 0.7; }
+@media (max-width: 800px) { .layout { flex-direction: column; } nav { position: static; max-height: none; } }
+</style>
+</head>
+<body>
+<header><a href="index.html">SANE Linux Documentation</a></header>
+<div class="layout">
+<nav>
+<p class="nav-group">English</p><ul>
+<li><a href="index.html">ninit Documentation</a></li>
+<li><a href="account-security.html">Account &amp; Security (Phase A)</a></li>
+<li><a href="architecture.html">ninit Architecture</a></li>
+<li><a href="boot-pipeline.html">S.A.N.E Boot Pipeline &amp; Initramfs Architecture</a></li>
+<li><a href="build-and-test.html">Build and Test Guide</a></li>
+<li><a href="configuration.html">ninit Configuration Reference</a></li>
+<li><a href="distro-builder.html">Distro Builder: Minimal Rootfs + QEMU Boot</a></li>
+<li><a href="distro-image-builder.html">S.A.N.E Distro Image Builder &amp; Limine Boot Architecture</a></li>
+<li><a href="glossary-i18n.html">Sane-Linux English Migration Glossary &amp; Translation Table</a></li>
+<li><a href="networking.html">Networking (Phase B)</a></li>
+<li><a href="package-format.html">S.A.N.E Package Format Specification (.spm.tar.xz)</a></li>
+<li><a href="package-manager.html">S.A.N.E Package Manager (spm) Architecture &amp; CLI Reference</a></li>
+<li><a href="reliability.html">Reliability (Phase C)</a></li>
+<li><a href="toolchain-and-rootfs-from-source.html" aria-current="page">Building S.A.N.E Linux from Source: Toolchain, Kernel, BusyBox, ninit &amp; Rootfs Assembly</a></li>
+<li><a href="try-sane.html">Mencoba SANE Linux</a></li>
+</ul>
+<p class="nav-group">Bahasa Indonesia</p><ul>
+<li><a href="id/index.html">Dokumentasi ninit</a></li>
+<li><a href="id/architecture.html">Arsitektur ninit</a></li>
+<li><a href="id/build-and-test.html">Build dan pengujian</a></li>
+<li><a href="id/configuration.html">Konfigurasi ninit</a></li>
+<li><a href="id/distro-builder.html">Distro builder: rootfs minimal + boot di QEMU</a></li>
+</ul>
+</nav>
+<main>
+<h1 id="building-sane-linux-from-source-toolchain-kernel-busybox-ninit-rootfs-assembly">Building S.A.N.E Linux from Source: Toolchain, Kernel, BusyBox, ninit &amp; Rootfs Assembly</h1>
+<p><em><a href="toolchain-and-rootfs-from-source.html">English</a></em></p>
+<p>This engineering guide provides an exhaustive, step-by-step blueprint for compiling every component of S.A.N.E Linux purely from source code: from bootstrapping a hermetic static cross-toolchain and compiling BusyBox and the Linux kernel, to building <code>ninit</code> (PID 1), assembling the rootfs hierarchy, managing packages with <code>spm</code>, and validating the resulting system inside a headless QEMU virtual machine.</p>
+<hr />
+<h2 id="table-of-contents">Table of Contents</h2>
+<ol>
+<li><a href="#1-architecture-philosophy--toolchain-strategy">Architecture Philosophy &amp; Toolchain Strategy</a></li>
+<li><a href="#2-bootstrapping-a-hermetic-static-toolchain">Bootstrapping a Hermetic Static Toolchain</a></li>
+<li><a href="#3-compiling-busybox-1361-from-upstream-source">Compiling BusyBox 1.36.1 from Upstream Source</a></li>
+<li><a href="#4-compiling-vanilla-linux-kernel-x86_64">Compiling Vanilla Linux Kernel (x86_64)</a></li>
+<li><a href="#5-compiling-ninit-pid-1-static-init-daemon">Compiling <code>ninit</code> (PID 1 Static Init Daemon)</a></li>
+<li><a href="#6-assembling-the-rootfs-hierarchy-from-source">Assembling the Rootfs Hierarchy from Source</a></li>
+<li><a href="#7-packaging-base-distro-components-with-spm">Packaging Base Distro Components with <code>spm</code></a></li>
+<li><a href="#8-initramfs-bundling--headless-qemu-verification">Initramfs Bundling &amp; Headless QEMU Verification</a></li>
+<li><a href="#9-automated-end-to-end-build-pipeline">Automated End-to-End Build Pipeline</a></li>
+</ol>
+<hr />
+<h2 id="1-architecture-philosophy-toolchain-strategy">1. Architecture Philosophy &amp; Toolchain Strategy</h2>
+<p>S.A.N.E Linux is engineered for high-security appliances and ultra-minimal deployments operating strictly within a <strong>&lt; 30 MB total RAM envelope</strong>. To meet these constraints, the distribution eliminates traditional shared library dependencies:</p>
+<ul>
+<li><strong>Zero Dynamic Linker Overhead</strong>: No <code>ld-linux.so</code> or <code>ld-musl.so</code> resides in the execution path. All binaries are 100% statically linked ELF executables.</li>
+<li><strong>Immunity to Version Drift</strong>: Static linking eliminates runtime library mismatch, symbol conflicts, and shared library hijacking.</li>
+<li><strong>Fail-Closed Security</strong>: Every binary has a single execution entry point with no runtime dynamic loading (<code>dlopen</code>).</li>
+<li><strong>Standard C Libraries</strong>: S.A.N.E supports both static glibc (<code>gcc -static</code>) and musl libc (<code>musl-gcc</code> or <code>x86_64-linux-musl-gcc</code>). For maximum binary miniaturization, musl libc is the recommended target.</li>
+</ul>
+<pre><code class="language-mermaid">flowchart TD
+    A[&quot;Upstream Source Archives (BusyBox, Linux Kernel, ninit)&quot;] --&gt; B[&quot;Hermetic Toolchain (musl-cross-make / gcc-static)&quot;]
+    B --&gt; C[&quot;Static BusyBox Binary (/bin/busybox)&quot;]
+    B --&gt; D[&quot;Vanilla Kernel bzImage (arch/x86/boot/bzImage)&quot;]
+    B --&gt; E[&quot;Static ninit PID 1 Binary (/sbin/init)&quot;]
+    C --&gt; F[&quot;Rootfs Skeleton &amp; FHS Split Layout&quot;]
+    E --&gt; F
+    F --&gt; G[&quot;S.A.N.E Package Manager (spm packaging)&quot;]
+    G --&gt; H[&quot;Base Packages (.spm.tar.xz)&quot;]
+    H --&gt; I[&quot;Initramfs (cpio.gz) &amp; GPT Disk Image (Limine)&quot;]
+    I --&gt; J[&quot;Headless QEMU Execution (&lt; 30 MB RAM)&quot;]
+</code></pre>
+<hr />
+<h2 id="2-bootstrapping-a-hermetic-static-toolchain">2. Bootstrapping a Hermetic Static Toolchain</h2>
+<p>A hermetic toolchain ensures that host system libraries do not contaminate the compiled guest binaries.</p>
+<h3 id="option-a-using-musl-cross-make-recommended-for-clean-isolation">Option A: Using <code>musl-cross-make</code> (Recommended for Clean Isolation)</h3>
+<p><code>musl-cross-make</code> compiles a standalone, relocatable GCC toolchain targeting musl libc:</p>
+<pre><code class="language-bash"># 1. Install host prerequisites
+sudo apt-get update &amp;&amp; sudo apt-get install -y \
+    build-essential curl git bison flex texinfo m4 libgmp-dev libmpfr-dev libmpc-dev
+
+# 2. Clone musl-cross-make
+git clone https://github.com/richfelker/musl-cross-make.git /tmp/musl-cross-make
+cd /tmp/musl-cross-make
+
+# 3. Configure the target architecture and versions
+cat &lt;&lt; 'EOF' &gt; config.mak
+TARGET = x86_64-linux-musl
+OUTPUT = /opt/cross-musl
+GCC_VER = 12.2.0
+MUSL_VER = 1.2.4
+BINUTILS_VER = 2.39
+COMMON_CONFIG += CFLAGS=&quot;-g0 -Os&quot; CXXFLAGS=&quot;-g0 -Os&quot; LDFLAGS=&quot;-s&quot;
+GCC_CONFIG += --disable-nls --disable-libquadmath --disable-decimal-float
+EOF
+
+# 4. Build and install toolchain (takes ~5-10 minutes)
+make -j&quot;$(nproc)&quot;
+sudo make install
+
+# 5. Export toolchain to environment
+export PATH=&quot;/opt/cross-musl/bin:$PATH&quot;
+export CC=&quot;x86_64-linux-musl-gcc&quot;
+export CFLAGS=&quot;-static -O2 -fstack-protector-strong&quot;
+</code></pre>
+<h3 id="option-b-using-system-musl-gcc-or-static-glibc">Option B: Using System <code>musl-gcc</code> or Static Glibc</h3>
+<p>If a pre-packaged static compiler is sufficient on Ubuntu/Debian:</p>
+<pre><code class="language-bash">sudo apt-get install -y build-essential musl-tools busybox-static
+export CC=&quot;gcc&quot;
+export CFLAGS=&quot;-static -O2 -Wall -fstack-protector-strong&quot;
+</code></pre>
+<p>Verify that static linking works:</p>
+<pre><code class="language-bash">printf 'int main(void){return 0;}\n' | $CC $CFLAGS -xc - -o /tmp/test-static
+readelf -l /tmp/test-static | grep -q INTERP &amp;&amp; echo &quot;FAIL: Dynamic&quot; || echo &quot;PASS: 100% Static&quot;
+rm -f /tmp/test-static
+</code></pre>
+<hr />
+<h2 id="3-compiling-busybox-1361-from-upstream-source">3. Compiling BusyBox 1.36.1 from Upstream Source</h2>
+<p>BusyBox provides the core UNIX applet suite (<code>/bin/sh</code>, coreutils, networking, and archive utilities) in a single static multi-call binary.</p>
+<h3 id="31-downloading-verifying-upstream-source">3.1 Downloading &amp; Verifying Upstream Source</h3>
+<pre><code class="language-bash">WORKDIR=&quot;/tmp/sane-build&quot;
+mkdir -p &quot;$WORKDIR&quot; &amp;&amp; cd &quot;$WORKDIR&quot;
+
+BB_VERSION=&quot;1.36.1&quot;
+BB_SHA256=&quot;b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314&quot;
+BB_URL=&quot;https://busybox.net/downloads/busybox-${BB_VERSION}.tar.bz2&quot;
+
+curl -fL --retry 3 -o &quot;busybox-${BB_VERSION}.tar.bz2&quot; &quot;$BB_URL&quot;
+echo &quot;${BB_SHA256}  busybox-${BB_VERSION}.tar.bz2&quot; | sha256sum -c -
+
+tar -xjf &quot;busybox-${BB_VERSION}.tar.bz2&quot;
+cd &quot;busybox-${BB_VERSION}&quot;
+</code></pre>
+<h3 id="32-configuring-busybox-for-sane">3.2 Configuring BusyBox for S.A.N.E</h3>
+<p>Generate the baseline configuration and customize key options:</p>
+<pre><code class="language-bash"># Generate full baseline config
+make defconfig
+
+# Helper function to modify .config options
+set_config() {
+    local opt=&quot;$1&quot;
+    local val=&quot;$2&quot;
+    sed -i -e &quot;/^${opt}=y\$/d&quot; -e &quot;/^# ${opt} is not set\$/d&quot; .config
+    if [ &quot;$val&quot; = &quot;y&quot; ]; then
+        echo &quot;${opt}=y&quot; &gt;&gt; .config
+    else
+        echo &quot;# ${opt} is not set&quot; &gt;&gt; .config
+    fi
+}
+
+# 1. Enforce purely static binary build
+set_config &quot;CONFIG_STATIC&quot; &quot;y&quot;
+
+# 2. Disable TC applet (modern Linux headers removed CBQ definitions)
+set_config &quot;CONFIG_TC&quot; &quot;n&quot;
+
+# 3. Enable essential decompressors for package extraction (&lt; 8 MB RAM decompression)
+set_config &quot;CONFIG_UNXZ&quot; &quot;y&quot;
+set_config &quot;CONFIG_XZCAT&quot; &quot;y&quot;
+set_config &quot;CONFIG_UNLZMA&quot; &quot;y&quot;
+set_config &quot;CONFIG_GZIP&quot; &quot;y&quot;
+set_config &quot;CONFIG_FEATURE_SEAMLESS_XZ&quot; &quot;y&quot;
+set_config &quot;CONFIG_FEATURE_SEAMLESS_GZ&quot; &quot;y&quot;
+
+# 4. Enable cttyhack (essential for serial console shells)
+set_config &quot;CONFIG_CTTYHACK&quot; &quot;y&quot;
+
+# 5. Harmonize dependencies
+make oldconfig
+</code></pre>
+<h3 id="33-compiling-installing-applet-symlinks">3.3 Compiling &amp; Installing Applet Symlinks</h3>
+<pre><code class="language-bash"># Compile with static flags
+make LDFLAGS=&quot;-static&quot; -j&quot;$(nproc)&quot;
+
+# Verify static ELF binary
+if readelf -l busybox 2&gt;/dev/null | grep -E -q '(^|[[:space:]])INTERP([[:space:]]|$)|PT_INTERP'; then
+    echo &quot;ERROR: BusyBox is dynamically linked!&quot; &gt;&amp;2
+    exit 1
+fi
+echo &quot;SUCCESS: BusyBox compiled as purely static ELF.&quot;
+
+# Install into staging tree with applet symlinks
+STAGING_BUSYBOX=&quot;$WORKDIR/staging-busybox&quot;
+mkdir -p &quot;$STAGING_BUSYBOX&quot;
+make CONFIG_PREFIX=&quot;$STAGING_BUSYBOX&quot; install
+</code></pre>
+<p>The resulting <code>$STAGING_BUSYBOX</code> contains <code>/bin/busybox</code> along with 400+ symlinks across <code>/bin</code>, <code>/sbin</code>, <code>/usr/bin</code>, and <code>/usr/sbin</code>.</p>
+<hr />
+<h2 id="4-compiling-vanilla-linux-kernel-x86_64">4. Compiling Vanilla Linux Kernel (x86_64)</h2>
+<p>The Linux kernel boots the hardware/hypervisor, mounts the root filesystem, and launches <code>ninit</code> as PID 1.</p>
+<h3 id="41-fetching-kernel-source">4.1 Fetching Kernel Source</h3>
+<pre><code class="language-bash">cd &quot;$WORKDIR&quot;
+KERNEL_VERSION=&quot;6.6.134&quot;
+KERNEL_URL=&quot;https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz&quot;
+
+curl -fL --retry 3 -o &quot;linux-${KERNEL_VERSION}.tar.xz&quot; &quot;$KERNEL_URL&quot;
+tar -xf &quot;linux-${KERNEL_VERSION}.tar.xz&quot;
+cd &quot;linux-${KERNEL_VERSION}&quot;
+</code></pre>
+<h3 id="42-appliance-kernel-configuration">4.2 Appliance Kernel Configuration</h3>
+<p>Build a trimmed appliance configuration that strips unused physical drivers (Wi-Fi, sound, GPUs) while keeping virtio, ext4, devtmpfs, cgroups v2, and serial console active:</p>
+<pre><code class="language-bash"># Baseline x86_64 configuration
+make x86_64_defconfig
+
+# Helper script for kernel config manipulation
+KCONFIG=&quot;./scripts/config&quot;
+
+# 1. Virtualization &amp; Hypervisor Drivers (VirtIO)
+$KCONFIG --enable CONFIG_VIRTIO
+$KCONFIG --enable CONFIG_VIRTIO_PCI
+$KCONFIG --enable CONFIG_VIRTIO_BLK
+$KCONFIG --enable CONFIG_VIRTIO_NET
+$KCONFIG --enable CONFIG_VIRTIO_CONSOLE
+
+# 2. Filesystem Support (ext4 &amp; pseudo filesystems)
+$KCONFIG --enable CONFIG_EXT4_FS
+$KCONFIG --enable CONFIG_EXT4_USE_FOR_EXT2
+$KCONFIG --enable CONFIG_DEVTMPFS
+$KCONFIG --enable CONFIG_DEVTMPFS_MOUNT
+$KCONFIG --enable CONFIG_TMPFS
+$KCONFIG --enable CONFIG_TMPFS_POSIX_ACL
+
+# 3. Initramfs &amp; Compression
+$KCONFIG --enable CONFIG_BLK_DEV_INITRD
+$KCONFIG --enable CONFIG_RD_GZIP
+$KCONFIG --enable CONFIG_RD_XZ
+
+# 4. Cgroups v2 Support (Required by ninit)
+$KCONFIG --enable CONFIG_CGROUPS
+$KCONFIG --enable CONFIG_CGROUP_FREEZER
+$KCONFIG --enable CONFIG_CGROUP_PIDS
+$KCONFIG --enable CONFIG_CGROUP_CPUACCT
+$KCONFIG --enable CONFIG_MEMCG
+
+# 5. Serial Console Output
+$KCONFIG --enable CONFIG_SERIAL_8250
+$KCONFIG --enable CONFIG_SERIAL_8250_CONSOLE
+
+# 6. Disable Unneeded Subsystems for Speed and Size
+$KCONFIG --disable CONFIG_SOUND
+$KCONFIG --disable CONFIG_DRM
+$KCONFIG --disable CONFIG_WIRELESS
+$KCONFIG --disable CONFIG_WLAN
+$KCONFIG --disable CONFIG_BLUETOOTH
+
+# Resolve config dependencies
+make olddefconfig
+</code></pre>
+<h3 id="43-building-the-kernel-bzimage">4.3 Building the Kernel <code>bzImage</code></h3>
+<pre><code class="language-bash">make -j&quot;$(nproc)&quot; bzImage
+
+# Verify output
+BZIMAGE=&quot;arch/x86/boot/bzImage&quot;
+[ -f &quot;$BZIMAGE&quot; ] || { echo &quot;ERROR: bzImage not produced&quot; &gt;&amp;2; exit 1; }
+ls -lh &quot;$BZIMAGE&quot;
+</code></pre>
+<p>The resulting <code>bzImage</code> is typically <code>&lt; 9 MB</code> in size.</p>
+<hr />
+<h2 id="5-compiling-ninit-pid-1-static-init-daemon">5. Compiling <code>ninit</code> (PID 1 Static Init Daemon)</h2>
+<p><code>ninit</code> is implemented as a unity build (<code>ninit.c</code> includes the <code>ninit_*.c</code> modules) with zero external library dependencies beyond standard libc.</p>
+<h3 id="51-static-compilation">5.1 Static Compilation</h3>
+<pre><code class="language-bash">cd /home/ubuntu/workspace/sane-linux
+
+# Compile with hardened static flags
+gcc -static -O2 -Wall -Werror -fstack-protector-strong -o ninit ninit.c
+
+# Verify static ELF properties
+readelf -l ninit | grep -q INTERP &amp;&amp; { echo &quot;ERROR: ninit is dynamic&quot; &gt;&amp;2; exit 1; }
+strip --strip-all ninit
+ls -lh ninit
+</code></pre>
+<h3 id="52-wrapper-utilities-for-ipc">5.2 Wrapper Utilities for IPC</h3>
+<p>In S.A.N.E Linux, user commands like <code>poweroff</code>, <code>reboot</code>, and <code>halt</code> communicate with <code>ninit</code> via <code>/run/initctl</code>:</p>
+<pre><code class="language-bash">mkdir -p &quot;$WORKDIR/sbin-wrappers&quot;
+
+# Wrapper for poweroff
+cat &lt;&lt; 'EOF' &gt; &quot;$WORKDIR/sbin-wrappers/poweroff&quot;
+#!/bin/sh
+if [ -p /run/initctl ]; then
+    printf 'poweroff\n' &gt; /run/initctl
+else
+    busybox poweroff -f
+fi
+EOF
+
+# Wrapper for reboot
+cat &lt;&lt; 'EOF' &gt; &quot;$WORKDIR/sbin-wrappers/reboot&quot;
+#!/bin/sh
+if [ -p /run/initctl ]; then
+    printf 'reboot\n' &gt; /run/initctl
+else
+    busybox reboot -f
+fi
+EOF
+
+# Wrapper for halt
+cat &lt;&lt; 'EOF' &gt; &quot;$WORKDIR/sbin-wrappers/halt&quot;
+#!/bin/sh
+if [ -p /run/initctl ]; then
+    printf 'poweroff\n' &gt; /run/initctl
+else
+    busybox halt -f
+fi
+EOF
+
+chmod 0755 &quot;$WORKDIR/sbin-wrappers&quot;/*
+</code></pre>
+<hr />
+<h2 id="6-assembling-the-rootfs-hierarchy-from-source">6. Assembling the Rootfs Hierarchy from Source</h2>
+<p>With all binaries compiled, assemble the standard FHS split rootfs hierarchy:</p>
+<pre><code class="language-bash">ROOTFS=&quot;$WORKDIR/rootfs&quot;
+rm -rf &quot;$ROOTFS&quot;
+mkdir -p &quot;$ROOTFS&quot;
+
+# 1. Create standard directory layout
+mkdir -p &quot;$ROOTFS/bin&quot; &quot;$ROOTFS/sbin&quot; &quot;$ROOTFS/usr/bin&quot; &quot;$ROOTFS/usr/sbin&quot;
+mkdir -p &quot;$ROOTFS/etc&quot; &quot;$ROOTFS/dev&quot; &quot;$ROOTFS/proc&quot; &quot;$ROOTFS/sys&quot;
+mkdir -p &quot;$ROOTFS/run&quot; &quot;$ROOTFS/tmp&quot; &quot;$ROOTFS/var/log&quot;
+mkdir -p &quot;$ROOTFS/var/lib/spm/installed&quot; &quot;$ROOTFS/var/lib/spm/rdeps&quot; &quot;$ROOTFS/var/lib/spm/staging&quot;
+
+# 2. Populate BusyBox applets
+cp -a &quot;$STAGING_BUSYBOX&quot;/* &quot;$ROOTFS/&quot;
+
+# 3. Install ninit as PID 1
+install -m 0755 /home/ubuntu/workspace/sane-linux/ninit &quot;$ROOTFS/sbin/init&quot;
+
+# 4. Install power management wrappers
+cp -a &quot;$WORKDIR/sbin-wrappers&quot;/* &quot;$ROOTFS/sbin/&quot;
+
+# 5. Populate /etc configurations
+# Primary service table
+cat &lt;&lt; 'EOF' &gt; &quot;$ROOTFS/etc/init.conf&quot;
+console:respawn:cttyhack /bin/sh -i
+EOF
+
+# Hostname
+echo &quot;S.A.N.E&quot; &gt; &quot;$ROOTFS/etc/hostname&quot;
+
+# Minimal credentials
+cat &lt;&lt; 'EOF' &gt; &quot;$ROOTFS/etc/passwd&quot;
+root:x:0:0:root:/root:/bin/sh
+EOF
+
+cat &lt;&lt; 'EOF' &gt; &quot;$ROOTFS/etc/group&quot;
+root:x:0:
+EOF
+
+# Empty fstab placeholder
+cat &lt;&lt; 'EOF' &gt; &quot;$ROOTFS/etc/fstab&quot;
+# /etc/fstab: static filesystem information
+# &lt;file system&gt; &lt;mount point&gt;   &lt;type&gt;  &lt;options&gt;       &lt;dump&gt;  &lt;pass&gt;
+EOF
+
+# 6. Create initial device nodes (requires root/fakeroot)
+if [ &quot;$(id -u)&quot; -eq 0 ]; then
+    mknod -m 600 &quot;$ROOTFS/dev/console&quot; c 5 1
+    mknod -m 666 &quot;$ROOTFS/dev/null&quot; c 1 3
+    mknod -m 666 &quot;$ROOTFS/dev/tty&quot; c 5 0
+else
+    echo &quot;NOTICE: Non-root user; devtmpfs will populate device nodes automatically at boot.&quot;
+fi
+</code></pre>
+<hr />
+<h2 id="7-packaging-base-distro-components-with-spm">7. Packaging Base Distro Components with <code>spm</code></h2>
+<p>To ensure full manageability by the S.A.N.E Package Manager (<code>spm</code>), components are packaged into <code>.spm.tar.xz</code> archives and registered in <code>/var/lib/spm</code>:</p>
+<pre><code class="language-bash">PACKAGES_OUT=&quot;$WORKDIR/distro-packages&quot;
+mkdir -p &quot;$PACKAGES_OUT&quot;
+
+# 1. Build base packages using scripts/build-package.sh
+/home/ubuntu/workspace/sane-linux/scripts/build-package.sh \
+    --source /home/ubuntu/workspace/sane-linux/packages/busybox \
+    --output &quot;$PACKAGES_OUT&quot; --base
+
+/home/ubuntu/workspace/sane-linux/scripts/build-package.sh \
+    --source /home/ubuntu/workspace/sane-linux/packages/ninit \
+    --output &quot;$PACKAGES_OUT&quot; --base
+
+/home/ubuntu/workspace/sane-linux/scripts/build-package.sh \
+    --source /home/ubuntu/workspace/sane-linux/packages/sane-hello \
+    --output &quot;$PACKAGES_OUT&quot;
+
+# 2. Initialize database and register packages into the target rootfs
+/home/ubuntu/workspace/sane-linux/scripts/spm init --root &quot;$ROOTFS&quot;
+
+# 3. Install packages into target rootfs via spm
+/home/ubuntu/workspace/sane-linux/scripts/spm install &quot;$PACKAGES_OUT&quot;/busybox-*.spm.tar.xz --root &quot;$ROOTFS&quot;
+/home/ubuntu/workspace/sane-linux/scripts/spm install &quot;$PACKAGES_OUT&quot;/ninit-*.spm.tar.xz --root &quot;$ROOTFS&quot;
+/home/ubuntu/workspace/sane-linux/scripts/spm install &quot;$PACKAGES_OUT&quot;/sane-hello-*.spm.tar.xz --root &quot;$ROOTFS&quot;
+
+# 4. Verify installation
+/home/ubuntu/workspace/sane-linux/scripts/spm list --root &quot;$ROOTFS&quot;
+</code></pre>
+<hr />
+<h2 id="8-initramfs-bundling-headless-qemu-verification">8. Initramfs Bundling &amp; Headless QEMU Verification</h2>
+<p>Pack the completed rootfs into a compressed CPIO archive and boot it in headless QEMU.</p>
+<h3 id="81-packing-initramfs">8.1 Packing Initramfs</h3>
+<pre><code class="language-bash">INITRAMFS=&quot;$WORKDIR/initramfs.cpio.gz&quot;
+
+(
+    cd &quot;$ROOTFS&quot;
+    find . -mindepth 1 | LC_ALL=C sort | cpio --null -ov --format=newc 2&gt;/dev/null | gzip -9 &gt; &quot;$INITRAMFS&quot;
+)
+ls -lh &quot;$INITRAMFS&quot;
+</code></pre>
+<h3 id="82-headless-qemu-boot-verification">8.2 Headless QEMU Boot &amp; Verification</h3>
+<p>Boot the system in QEMU without an interactive display to verify boot milestones:</p>
+<pre><code class="language-bash">CONSOLE_LOG=&quot;$WORKDIR/qemu-console.log&quot;
+
+timeout 8s qemu-system-x86_64 \
+    -m 256 \
+    -no-reboot \
+    -display none \
+    -serial file:&quot;$CONSOLE_LOG&quot; \
+    -kernel &quot;$WORKDIR/linux-${KERNEL_VERSION}/arch/x86/boot/bzImage&quot; \
+    -initrd &quot;$INITRAMFS&quot; \
+    -append &quot;console=ttyS0 rdinit=/sbin/init panic=-1 quiet loglevel=7&quot; || true
+
+# Audit console milestones
+echo &quot;=== Boot Telemetry Audit ===&quot;
+grep &quot;ninit start (PID 1)&quot; &quot;$CONSOLE_LOG&quot; &amp;&amp; echo &quot;[PASS] PID 1 active&quot;
+grep &quot;main loop ready&quot; &quot;$CONSOLE_LOG&quot; &amp;&amp; echo &quot;[PASS] Event loop initialized&quot;
+grep &quot;started console&quot; &quot;$CONSOLE_LOG&quot; &amp;&amp; echo &quot;[PASS] Service console launched&quot;
+</code></pre>
+<p>A clean boot produces:</p>
+<pre><code class="language-text">[2026-11-14 10:35:01] ninit: === ninit start (PID 1) v1.2.0 ===
+[2026-11-14 10:35:01] ninit: hostname = S.A.N.E
+[2026-11-14 10:35:01] ninit: started console (pid 402)
+[2026-11-14 10:35:01] ninit: cgroup: 'console' (pid 402) -&gt; /sys/fs/cgroup/ninit/console
+[2026-11-14 10:35:01] ninit: main loop ready
+</code></pre>
+<hr />
+<h2 id="9-automated-end-to-end-build-pipeline">9. Automated End-to-End Build Pipeline</h2>
+<p>For rapid reproduction, the entire process is automated via the repository Makefile targets:</p>
+<pre><code class="language-bash"># 1. Compile static ninit binary
+make
+
+# 2. Build base distro packages (.spm.tar.xz)
+make packages
+
+# 3. Build minimal rootfs &amp; initramfs
+make rootfs
+
+# 4. Execute comprehensive tests
+make test
+make test-spm
+make test-pkg
+
+# 5. Boot interactive QEMU appliance
+make qemu
+</code></pre>
+</main>
+</div>
+<footer>Generated from <a href="https://github.com/Iky969/sane-linux">Iky969/sane-linux</a> doc/ - MIT License.</footer>
+</body>
+</html>
