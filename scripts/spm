@@ -868,11 +868,23 @@ rollback_is_removal_journal() {
 rollback_live_symlink_matches_payload() {
     local staging_dir="$1" rel="$2" path="$3"
     local staged="$staging_dir/x/$rel" live_target staged_target
-    [ -L "$path" ] && [ -L "$staged" ] || return 1
+    [ -L "$path" ] || return 1
     live_target="$(readlink "$path" 2>/dev/null)" || return 1
-    staged_target="$(readlink "$staged" 2>/dev/null)" || return 1
-    [ -n "$live_target" ] && [ -n "$staged_target" ] && \
-        [ "$live_target" = "$staged_target" ]
+    [ -n "$live_target" ] || return 1
+    if [ -L "$staged" ]; then
+        staged_target="$(readlink "$staged" 2>/dev/null)" || return 1
+        [ -n "$staged_target" ] && [ "$live_target" = "$staged_target" ]
+        return $?
+    fi
+    # The commit step already moved the staged symlink to its live path.
+    # Compare against the target recorded in the journal before mutation so a
+    # rollback can still prove the live symlink is the one this transaction
+    # installed without trusting an externally replaced link.
+    local recorded="$staging_dir/.journal/symlinks/$rel"
+    [ -f "$recorded" ] && [ ! -L "$recorded" ] || return 1
+    local expected
+    expected="$(cat "$recorded" 2>/dev/null)" || return 1
+    [ -n "$expected" ] && [ "$live_target" = "$expected" ]
 }
 
 rollback_created_path_matches_manifest() {
@@ -1343,6 +1355,12 @@ cleanup_all() {
             fi
         fi
     fi
+    # A signal-triggered rollback above initializes a fresh FSYNC_LIST temp
+    # file after the earlier cleanup; remove it too so no host temp leaks.
+    if [ -n "${FSYNC_LIST:-}" ]; then
+        rm -f "$FSYNC_LIST" 2>/dev/null || true
+        FSYNC_LIST=""
+    fi
     # Remove the host-side pinned helper only after every barrier (including
     # the staging-parent barrier after cleanup) has completed.
     if [ -n "${SPM_FSYNC_PIN_DIR:-}" ]; then
@@ -1576,7 +1594,11 @@ spm_test_crash() {
     [ "${SPM_TEST_CRASH_AT:-}" = "$1" ] || return 0
     # Only a test rootfs may trigger this: a normal installation has no marker.
     [ -f "${TARGET_ROOT}/.spm-test-root" ] || return 0
-    [ "${SPM_TEST_CRASH_MODE:-exit}" = kill ] && kill -KILL $$
+    case "${SPM_TEST_CRASH_MODE:-exit}" in
+        kill) kill -KILL $$ ;;
+        int) kill -INT $$ ;;
+        term) kill -TERM $$ ;;
+    esac
     exit 137
 }
 
@@ -4118,6 +4140,7 @@ plan_apply() {
     if [ "$phase" = "planned" ]; then
         plan_set_or_die phase applying
         phase="applying"
+        spm_test_crash upgrade-phase-applying
     fi
     [ "$phase" = "applying" ] || [ "$phase" = "sane-base-recorded" ] || \
         die "Invalid plan phase '$phase' in $PLAN_STATE"
@@ -4209,6 +4232,7 @@ EOF
     fi
 
     plan_set_or_die phase sane-base-recorded
+    spm_test_crash upgrade-phase-sane-base-recorded
 
     # Finalize only when every target closure member is durable at its exact
     # pin and the target sane-base meta record is installed. Idempotent after
@@ -4232,8 +4256,10 @@ EOF
     # recovery when recording failed). Replaying here would recreate a notice
     # that a successful reboot already cleared before this resume.
     plan_set_or_die phase "done"
+    spm_test_crash upgrade-phase-done
     rm -rf "$PLAN_DIR" 2>/dev/null || die "Cannot remove finalized upgrade plan directory"
     fsync_exec_paths "$SPM_DB_DIR" >/dev/null 2>&1 || warn "finalized plan cleanup durability barrier failed"
+    spm_test_crash upgrade-after-plan-cleanup
     log "Upgrade plan finalized: sane-base $sb_old -> $sb_full (target generation complete)"
     reboot_warn_if_pending
     return 0
@@ -4900,7 +4926,9 @@ EOF
     pin_fsync_helper "$STAGING_DIR" || discard_staging_and_abort "Cannot pin durability helper"
     cp "$tmp_effdeps" "$STAGING_DIR/.effective_deps" || discard_staging_and_abort "Cannot stage effective dependencies"
 
+    spm_test_crash apply-pre-extract
     tar -C "$STAGING_DIR" --no-same-owner -xf "$archive_file"
+    spm_test_crash apply-post-extract
 
     [ ! -L "$STAGING_DIR/x" ] || discard_staging_and_abort "Archive payload root ./x must not be a symlink"
     [ -d "$STAGING_DIR/x" ] || discard_staging_and_abort "Archive missing payload root ./x/"
@@ -5127,6 +5155,21 @@ EOF
             printf '%s\n' "$dst_path" >> "$ROLLBACK_CREATED" || rollback_transaction
         fi
 
+        # Record the target of every staged symlink in the journal before the
+        # commit step moves it live: symlinks have no digest entry, so a
+        # rollback needs this to prove the live link is the one this
+        # transaction installed (and not an external replacement).
+        if [ -L "$src_path" ]; then
+            local sym_dir="$ROLLBACK_JOURNAL/symlinks/$(dirname "$fline")"
+            local sym_target
+            mkdir -p "$sym_dir" || rollback_transaction
+            sym_target="$(readlink "$src_path" 2>/dev/null)" || rollback_transaction
+            [ -n "$sym_target" ] || rollback_transaction
+            printf '%s' "$sym_target" > "$ROLLBACK_JOURNAL/symlinks/$fline" || rollback_transaction
+            fsync_add_file_node "$ROLLBACK_JOURNAL/symlinks/$fline" || durability_abort "payload preparation"
+            fsync_dir_chain_add "$ROLLBACK_JOURNAL/symlinks" "$STAGING_DIR" || \
+                durability_abort "payload preparation"
+        fi
         # File contents must be durable before rename publishes them live.
         fsync_add_file_node "$src_path" || durability_abort "payload preparation"
     done < "$STAGING_DIR/.META/files"
@@ -5168,6 +5211,7 @@ EOF
     # Atomically replace live payload paths, then make every deduplicated
     # destination directory chain durable before the DB switch.
     fsync_list_init || durability_abort "payload commit"
+    local file_commit_idx=0
     while IFS= read -r fline || [ -n "$fline" ]; do
         [ -n "$fline" ] || continue
         case "$fline" in
@@ -5192,6 +5236,8 @@ EOF
         fsync_add_file_node "$dst_path" || durability_abort "payload commit"
         fsync_dir_chain_add "$dst_dir" "$(fsync_target_stop)" || \
             durability_abort "payload commit"
+        file_commit_idx=$((file_commit_idx + 1))
+        spm_test_crash "apply-file-${pkg_name}-${file_commit_idx}"
     done < "$STAGING_DIR/.META/files"
     fsync_list_flush_require "payload commit"
 
@@ -5411,9 +5457,11 @@ EOF
     mv -fT "$db_files_tmp" "$pkg_installed_dir/files.list" || rollback_transaction
     fsync_list_add "$pkg_installed_dir" || durability_abort "database switch"
     fsync_list_add "$INSTALLED_DIR" || durability_abort "database switch"
+    spm_test_crash post-installed-record
 
     mv -fT "${tmp_providers}.sorted" "$PROVIDERS_FILE" || rollback_transaction
     fsync_list_add "$SPM_DB_DIR" || durability_abort "database switch"
+    spm_test_crash post-providers
 
     if [ -s "$dropped_deps_file" ]; then
         while IFS= read -r dropped_dep || [ -n "$dropped_dep" ]; do
