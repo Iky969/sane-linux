@@ -76,7 +76,12 @@ with lzma.open(buf, "wb", preset=6) as xz:
         for p, v in sorted(payload.items()):
             b = v.encode() if isinstance(v, str) else v
             ti = tarfile.TarInfo("./x/" + p); ti.size = len(b)
-            ti.mode = 0o755 if "bin/" in p else 0o644
+            if "bin/" in p:
+                ti.mode = 0o755
+            elif os.environ.get("SERVICE_0755") == "1" and p.startswith("usr/share/ninit/services/"):
+                ti.mode = 0o755
+            else:
+                ti.mode = 0o644
             tf.addfile(ti, io.BytesIO(b))
 with open(out, "wb") as f:
     f.write(buf.getvalue())
@@ -656,6 +661,27 @@ if [ "$rc" -ne 0 ] && printf '%s\n' "$err" | grep -q 'file/directory conflict' &
     ok "planner rejects file-versus-directory conflicts before activating the plan"
 else
     bad "planner rejects file-versus-directory conflicts before activating the plan" "rc=$rc err=$err"
+fi
+
+# Service snippets are normalized to 0644 before base-claim mode comparisons
+# during live preflight, matching the apply path.
+svc_dir="$TEST_TMP/svcpreflight"
+mkdir -p "$svc_dir"
+SERVICE_0755=1 REMOVE_DEFAULT_PAYLOAD=1 EXTRA_PAYLOAD='{"usr/share/ninit/services/demo.service":"demo:once:/bin/true\n"}' \
+    mkpkg "$svc_dir/svcpkg-1.0-1-x86_64.spm.tar.xz" svcpkg 1.0 1 x86_64 true "svcpkg" "" package ""
+mkpkg "$svc_dir/sane-base-1-1-x86_64.spm.tar.xz" sane-base 1 1 x86_64 true "svc preflight" $'svcpkg=1.0-1' meta 1
+root_svc="$TEST_TMP/rootSvc"
+mkdir -p "$root_svc/usr/share/ninit/services"
+printf 'demo:once:/bin/true\n' > "$root_svc/usr/share/ninit/services/demo.service"
+chmod 0644 "$root_svc/usr/share/ninit/services/demo.service"
+rc=0
+err="$(run_spm --root "$root_svc" upgrade "$svc_dir"/svcpkg-1.0-1-x86_64.spm.tar.xz \
+    "$svc_dir"/sane-base-1-1-x86_64.spm.tar.xz 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$root_svc/var/lib/spm/installed/svcpkg/package" ] && \
+   [ "$(stat -c '%a' "$root_svc/usr/share/ninit/services/demo.service")" = "644" ]; then
+    ok "planner preflight normalizes service snippet modes before base-claim comparison"
+else
+    bad "planner preflight normalizes service snippet modes before base-claim comparison" "rc=$rc err=$err"
 fi
 
 # -----------------------------------------------------------------------------

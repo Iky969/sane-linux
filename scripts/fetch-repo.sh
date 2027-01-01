@@ -294,8 +294,9 @@ LEGACY_NEW="$STATE_DIR/$KEY_ID.generation.new.$$"
 mv -f "$STATE_NEW" "$STATE_FILE"
 printf '%s\n' "$generation" > "$LEGACY_NEW" || { printf 'ERROR: cannot write generation state %s\n' "$LEGACY_NEW" >&2; exit 1; }
 mv -f "$LEGACY_NEW" "$LEGACY_STATE_FILE"
-flock -u 9
-exec 9>&-
+# Keep the replay lock held through download and install: an older accepted
+# fetch must not apply its archives after a newer generation was accepted and
+# installed. The lock is released automatically when this process exits.
 
 # 4. Download every package into private staging and verify it against the
 # signed index. Verified files are only exposed after the whole set is good,

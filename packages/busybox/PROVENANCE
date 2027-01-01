@@ -10,7 +10,10 @@ payload; the sidecar is never committed to git. It records the exact variant,
 payload SHA-256, glibc version, distro, source package/version, source URL and
 compiler. A cached or rootfs BusyBox binary is reused only when a strictly
 valid sidecar matches its exact digest; otherwise the recipe rebuilds BusyBox
-from source before recording the current build host's glibc.
+from source before recording the current build host's glibc. An explicit
+`BUSYBOX_BIN` override is accepted only when it is the pinned prebuilt digest
+or has a matching valid sidecar; host provenance is never fabricated for an
+unattributed external binary.
 
 ## Explicit opt-in prebuilt package payload (Ubuntu 1:1.37.0-7ubuntu1)
 

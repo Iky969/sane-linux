@@ -1,0 +1,57 @@
+Warning: Permanently added '15.135.244.209' (ED25519) to the list of known hosts.
+== host: ip-172-31-9-71; kernel: 6.12.74+deb13+1-cloud-amd64; kvm: crw-rw---- 1 root kvm 10, 232 Jan  1 17:03 /dev/kvm; qemu: QEMU emulator version 10.0.13 (Debian 1:10.0.13+ds-0+deb13u1) ==
+== Command: sudo env DISTRO_DIR=/home/admin/sane-qemu-test/distro REPORT_DIR=/home/admin/sane-qemu-test/report bash scripts/test-image-boot.sh --image /home/admin/sane-qemu-test/distro/sane-fresh-kvm.img --all --timeout 30 ==
+==================================================
+Starting Dual Boot Verification: BIOS and UEFI
+==================================================
+
+== Starting Headless Image Boot Test [BIOS] ==
+   Mode      : BIOS
+   Image     : /home/admin/sane-qemu-test/distro/sane-fresh-kvm.img (512M)
+   Timeout   : 30s
+   Memory    : 256M
+   Console   : /home/admin/sane-qemu-test/distro/qemu-image-console-bios.log
+   Accel     : -enable-kvm -cpu host
+
+== Boot Milestone Assertions [BIOS] ==
+  [ OK ]   Kernel & initramfs switch_root execution to /dev/vda2 (1683 ms)
+  [ OK ]   ninit PID 1 startup banner detected (1686 ms)
+  [ OK ]   ninit main loop ready event loop entered (1688 ms)
+  [ OK ]   Execution of service verified: "started firstboot" (1798 ms)
+  [ OK ]   Console service healthy (zero crash-loops detected)
+  [ OK ]   Zero kernel panics detected (clean kernel state)
+
+========================================
+RESULT [BIOS]: PASS (all boot pipeline markers verified)
+========================================
+
+== Starting Headless Image Boot Test [UEFI] ==
+   Mode      : UEFI
+   Firmware  : /usr/share/ovmf/OVMF.fd
+   Image     : /home/admin/sane-qemu-test/distro/sane-fresh-kvm.img (512M)
+   Timeout   : 30s
+   Memory    : 256M
+   Console   : /home/admin/sane-qemu-test/distro/qemu-image-console-uefi.log
+   Accel     : -enable-kvm -cpu host
+
+== Boot Milestone Assertions [UEFI] ==
+  [ OK ]   Kernel & initramfs switch_root execution to /dev/vda2 (2243 ms)
+  [ OK ]   ninit PID 1 startup banner detected (2245 ms)
+  [ OK ]   ninit main loop ready event loop entered (2248 ms)
+  [ OK ]   Execution of service verified: "started firstboot" (2462 ms)
+  [ OK ]   Console service healthy (zero crash-loops detected)
+  [ OK ]   Zero kernel panics detected (clean kernel state)
+
+========================================
+RESULT [UEFI]: PASS (all boot pipeline markers verified)
+========================================
+
+==================================================
+Dual Boot Summary:
+  BIOS Boot : PASS
+  UEFI Boot : PASS
+==================================================
+RESULT: ALL BOOT MODES PASSED
+== Test report archived to /home/admin/sane-qemu-test/report/boot-test-report.md ==
+
+TEST_EXIT_CODE=0

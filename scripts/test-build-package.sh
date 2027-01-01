@@ -774,8 +774,39 @@ EOF
         return
     fi
 
+    # Case C2: an external BUSYBOX_BIN without digest-matching build-time
+    # provenance must be rejected instead of receiving fabricated host metadata.
+    if BUSYBOX_BIN="$tdir/busybox-static" "$bb_script" "$odir" >/dev/null 2>&1; then
+        test_fail "BusyBox ELF verification" "BusyBox builder fabricated host provenance for an unattributed external binary"
+        return
+    fi
+    local fixture_glibc fixture_source
+    fixture_glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+    [ -n "$fixture_glibc" ] || fixture_glibc="2.0-fixture"
+    fixture_source="https://sources.debian.org/src/glibc/${fixture_glibc}/"
+    cat > "$tdir/busybox-static.glibc-provenance" <<EOF
+variant=host-rebuild
+binary_path=packages/busybox/x/bin/busybox
+sha256=$fixture_sha
+glibc_version=$fixture_glibc
+glibc_distro=test-host
+glibc_source_package=glibc
+glibc_source_version=$fixture_glibc
+glibc_source=$fixture_source
+compiler=test fixture compiler
+EOF
+    chmod 0644 "$tdir/busybox-static.glibc-provenance"
+    cp "$tdir/busybox-static.glibc-provenance" "$tdir/busybox-static.valid-provenance"
+    sed 's|^glibc_source=.*|glibc_source=SOURCE-OFFER.md#missing-anchor|' \
+        "$tdir/busybox-static.valid-provenance" > "$tdir/busybox-static.glibc-provenance"
+    if BUSYBOX_BIN="$tdir/busybox-static" "$bb_script" "$odir" >/dev/null 2>&1; then
+        test_fail "BusyBox ELF verification" "BusyBox builder accepted cached provenance with a missing SOURCE-OFFER anchor"
+        return
+    fi
+    cp "$tdir/busybox-static.valid-provenance" "$tdir/busybox-static.glibc-provenance"
+
     # Case D: Valid static binary acceptance, P1-19 applet symlinks, clean
-    # generated metadata and a build-time sidecar recording the exact digest.
+    # generated metadata and reuse of the matching build-time sidecar.
     if ! BUSYBOX_BIN="$tdir/busybox-static" "$bb_script" "$odir" >/dev/null 2>&1; then
         test_fail "BusyBox ELF verification" "BusyBox builder rejected valid static busybox"
         return
@@ -803,7 +834,8 @@ EOF
     fi
     if ! grep -qx 'variant=host-rebuild' "$sidecar" || \
        ! grep -qx "sha256=$fixture_sha" "$sidecar" || \
-       ! grep -qx 'binary_path=packages/busybox/x/bin/busybox' "$sidecar"; then
+       ! grep -qx 'binary_path=packages/busybox/x/bin/busybox' "$sidecar" || \
+       ! cmp -s "$sidecar" "$tdir/busybox-static.glibc-provenance"; then
         test_fail "BusyBox ELF verification" "BusyBox provenance sidecar does not match the selected fixture"
         return
     fi

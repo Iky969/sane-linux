@@ -3427,6 +3427,13 @@ preflight_plan_live_destinations() {
             rm -rf "$vdir"; PLAN_VERIFY_DIR=""
             die "Target archive for '$name' is missing .META/files"
         }
+        # Match the apply path: service snippets are validated and normalized to
+        # 0644 before unowned base-claim mode comparisons.
+        validate_service_snippets "$vdir" || {
+            rm -rf "$vdir"; PLAN_VERIFY_DIR=""
+            die "Service snippet validation failed during live preflight for '$name'"
+        }
+        normalize_service_snippet_modes "$vdir"
         while IFS= read -r fline || [ -n "$fline" ]; do
             [ -n "$fline" ] || continue
             validate_manifest_entry "$fline"

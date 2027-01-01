@@ -142,7 +142,7 @@ write_provenance_for_binary() {
 
 # Validate a build-time provenance sidecar against the exact binary digest.
 sidecar_valid_for() {
-    local sidecar="$1" binary="$2" sha
+    local sidecar="$1" binary="$2" sha source_ref anchor
     [ -f "$sidecar" ] && [ ! -L "$sidecar" ] || return 1
     sha="$(sha256sum "$binary" | cut -d' ' -f1)"
     awk -v want_sha="$sha" -v want_path="$PROVENANCE_BINARY_PATH" \
@@ -184,7 +184,21 @@ sidecar_valid_for() {
                 exit 1
             }
         }
-    ' "$sidecar"
+    ' "$sidecar" || return 1
+    # A host-rebuild sidecar may point at an anchor in SOURCE-OFFER.md. The
+    # license checker validates that the anchor exists, so a cached sidecar
+    # with a stale/missing anchor must not be reused as valid provenance.
+    source_ref="$(sed -n 's/^glibc_source=//p' "$sidecar" | head -n1)"
+    case "$source_ref" in
+        SOURCE-OFFER.md#*)
+            anchor="${source_ref#SOURCE-OFFER.md#}"
+            [ -n "$anchor" ] || return 1
+            [ -f "$REPO_ROOT/SOURCE-OFFER.md" ] && [ ! -L "$REPO_ROOT/SOURCE-OFFER.md" ] || return 1
+            grep -qF -- "id=\"$anchor\"" "$REPO_ROOT/SOURCE-OFFER.md" || \
+            grep -qF -- "name=\"$anchor\"" "$REPO_ROOT/SOURCE-OFFER.md" || return 1
+            ;;
+    esac
+    return 0
 }
 
 find_matching_provenance() {
@@ -330,7 +344,19 @@ build_busybox_from_source() {
 BB_BIN=""
 SIDECAR_SOURCE=""
 if [ -n "${BUSYBOX_BIN:-}" ]; then
+    # Explicit override: accept the pinned prebuilt digest or require a
+    # digest-matching sidecar; never infer host provenance for an external binary.
     BB_BIN="$BUSYBOX_BIN"
+    if [ -x "$BB_BIN" ]; then
+        candidate_sha="$(sha256sum "$BB_BIN" | cut -d' ' -f1)"
+        if [ "$candidate_sha" != "$PREBUILT_BUSYBOX_SHA256" ]; then
+            sidecar="$(find_matching_provenance "$BB_BIN")" || {
+                printf 'ERROR: cannot attribute build provenance for explicit BUSYBOX_BIN %s; provide a matching %s.glibc-provenance sidecar or use the source build\n' "$BB_BIN" "$BB_BIN" >&2
+                exit 1
+            }
+            SIDECAR_SOURCE="$sidecar"
+        fi
+    fi
 else
     if [ "$BUSYBOX_MODE" = "prebuilt" ] && [ ! -x "$PKG_DIR/x/bin/busybox" ]; then
         sh "$REPO_ROOT/scripts/fetch-prebuilt-packages.sh"
@@ -338,22 +364,22 @@ else
     if [ -x "$REPO_ROOT/distro/rootfs/bin/busybox" ]; then
         candidate="$REPO_ROOT/distro/rootfs/bin/busybox"
         candidate_sha="$(sha256sum "$candidate" | cut -d' ' -f1)"
-        if [ "$candidate_sha" = "$PREBUILT_BUSYBOX_SHA256" ]; then
-            BB_BIN="$candidate"
-        elif sidecar="$(find_matching_provenance "$candidate")"; then
-            BB_BIN="$candidate"
-            SIDECAR_SOURCE="$sidecar"
+        if [ "$candidate_sha" != "$PREBUILT_BUSYBOX_SHA256" ]; then
+            if sidecar="$(find_matching_provenance "$candidate")"; then
+                BB_BIN="$candidate"
+                SIDECAR_SOURCE="$sidecar"
+            fi
         fi
     fi
     if [ -z "$BB_BIN" ] && [ "${REBUILD:-0}" != "1" ] && \
        [ -x "$BUILD_DIR/busybox-$BB_VERSION/busybox" ]; then
         candidate="$BUILD_DIR/busybox-$BB_VERSION/busybox"
         candidate_sha="$(sha256sum "$candidate" | cut -d' ' -f1)"
-        if [ "$candidate_sha" = "$PREBUILT_BUSYBOX_SHA256" ]; then
-            BB_BIN="$candidate"
-        elif sidecar="$(find_matching_provenance "$candidate")"; then
-            BB_BIN="$candidate"
-            SIDECAR_SOURCE="$sidecar"
+        if [ "$candidate_sha" != "$PREBUILT_BUSYBOX_SHA256" ]; then
+            if sidecar="$(find_matching_provenance "$candidate")"; then
+                BB_BIN="$candidate"
+                SIDECAR_SOURCE="$sidecar"
+            fi
         fi
     fi
     if [ -z "$BB_BIN" ] && [ "$BUSYBOX_MODE" = "prebuilt" ] && \
@@ -370,11 +396,11 @@ else
     if [ -z "$BB_BIN" ] && [ -x "/bin/busybox" ] && [ "${ALLOW_HOST_BUSYBOX:-0}" = "1" ]; then
         candidate="/bin/busybox"
         candidate_sha="$(sha256sum "$candidate" | cut -d' ' -f1)"
-        if [ "$candidate_sha" = "$PREBUILT_BUSYBOX_SHA256" ]; then
-            BB_BIN="$candidate"
-        elif sidecar="$(find_matching_provenance "$candidate")"; then
-            BB_BIN="$candidate"
-            SIDECAR_SOURCE="$sidecar"
+        if [ "$candidate_sha" != "$PREBUILT_BUSYBOX_SHA256" ]; then
+            if sidecar="$(find_matching_provenance "$candidate")"; then
+                BB_BIN="$candidate"
+                SIDECAR_SOURCE="$sidecar"
+            fi
         fi
     fi
     if [ -z "$BB_BIN" ]; then

@@ -25,10 +25,11 @@ function value(body, key,    re, s) {
 function valid_name(s) { return s ~ /^[A-Za-z0-9._+-]+$/ }
 function valid_pkgname(s) { return s ~ /^[a-z0-9][a-z0-9-]*$/ }
 function canonical_uint(s) {
-    # Bounded to 18 digits so shell/awk integer comparisons in the publisher
-    # and fetch client cannot overflow (2^63-1). No interval regex: the client
-    # awk may be BusyBox.
-    return s ~ /^0$/ || (s ~ /^[1-9][0-9]*$/ && length(s) <= 18)
+    # Package epochs, releases and constraint versions match spm-resolve's
+    # canonical unsigned grammar: up to 20 decimal digits. Header replay
+    # counters are bounded separately to 18 digits before shell comparisons.
+    # No interval regex: the client awk may be BusyBox.
+    return s ~ /^0$/ || (s ~ /^[1-9][0-9]*$/ && length(s) <= 20)
 }
 function valid_upstream(s,    n, i, c) {
     n = length(s)

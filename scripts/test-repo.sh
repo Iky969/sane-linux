@@ -480,11 +480,11 @@ cp "$GEN2/beta-1.0-1-x86_64.spm.tar.xz" "$WWW/packages/"
 expect_fail "missing dependency" "missing dependency" aaa
 
 # Circular dependency.
-{ header; entry aaa 1.0 bbb aaa-1.0-1-x86_64.spm.tar.xz; entry bbb 1.0 aaa bbb-1.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
+{ header; entry aaa 1.0 bbb aaa-1.0-1-x86_64.spm.tar.xz | sed 's/}$/},/'; entry bbb 1.0 aaa bbb-1.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
 expect_fail "circular dependency" "circular dependency" aaa
 
 # Duplicate name / version conflict.
-{ header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz; entry aaa 2.0 "" aaa-2.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
+{ header; entry aaa 1.0 "" aaa-1.0-1-x86_64.spm.tar.xz | sed 's/}$/},/'; entry aaa 2.0 "" aaa-2.0-1-x86_64.spm.tar.xz; footer; } > "$WWW/index.json"; sign "$WWW/index.json"
 expect_fail "duplicate package name" "version conflict" aaa
 
 # Malformed index (signed but incomplete).
@@ -559,10 +559,13 @@ if [ -n "$upgrade_line" ] && \
 else
     bad "--install hands only the sane-base closure to spm upgrade: $upgrade_line"
 fi
-if grep '^install ' "$WORK/spm.log" | grep -q 'extra-1.0-1-x86_64.spm.tar.xz'; then
+upgrade_ln="$(grep -n '^upgrade --index ' "$WORK/spm.log" | head -n1 | cut -d: -f1)"
+extra_ln="$(grep -n '^install .*extra-1.0-1-x86_64.spm.tar.xz' "$WORK/spm.log" | head -n1 | cut -d: -f1)"
+if [ -n "$upgrade_ln" ] && [ -n "$extra_ln" ] && [ "$extra_ln" -gt "$upgrade_ln" ]; then
     ok "--install installs extra requested packages after the generation upgrade"
 else
-    bad "--install installs extra requested packages after the generation upgrade: $(cat "$WORK/spm.log")"
+    bad "--install installs extra requested packages after the generation upgrade" \
+        "upgrade_ln=$upgrade_ln extra_ln=$extra_ln log=$(cat "$WORK/spm.log")"
 fi
 
 # -----------------------------------------------------------------------------
@@ -640,10 +643,10 @@ if FAKE_HEAD_ERROR="An error occurred (AccessDenied) when calling the HeadObject
    --s3 s3://testbucket1/testprefix1 > "$WORK/head-error.out" 2>&1; then
     bad "a non-404 head-object failure stops publication"
 else
-    if grep -q "cannot check existing S3 object" "$WORK/head-error.out"; then
-        ok "a non-404 head-object failure stops publication"
+    if grep -q "cannot check existing S3 object.*(exit 255)" "$WORK/head-error.out"; then
+        ok "a non-404 head-object failure stops publication and reports its exit status"
     else
-        bad "a non-404 head-object failure stops publication: $(cat "$WORK/head-error.out")"
+        bad "a non-404 head-object failure stops publication and reports its exit status: $(cat "$WORK/head-error.out")"
     fi
 fi
 : > "$WORK/aws.log"
@@ -785,6 +788,54 @@ if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'file/directory conflict'; 
     ok "publish rejects file-versus-directory conflicts between closure members"
 else
     bad "publish rejects file-versus-directory conflicts between closure members" "rc=$rc out=$out"
+fi
+
+# Existing local package objects with the same path but different bytes are
+# rejected before any local object is overwritten or the index changes.
+mkdir -p "$WORK/pub-local-conflict/packages"
+printf 'old-local-object-bytes' > "$WORK/pub-local-conflict/packages/beta-1.0-1-x86_64.spm.tar.xz"
+out="$(publish_dir "$GEN1" "$WORK/pub-local-conflict" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'already exists in .* with different content' && \
+   [ "$(cat "$WORK/pub-local-conflict/packages/beta-1.0-1-x86_64.spm.tar.xz")" = "old-local-object-bytes" ] && \
+   [ ! -f "$WORK/pub-local-conflict/index.json" ]; then
+    ok "publish rejects a differing existing local package object before copying any object"
+else
+    bad "publish rejects a differing existing local package object before copying any object" "rc=$rc out=$out"
+fi
+
+# A missing or symlinked sane-base source manifest must stop publication rather
+# than silently skipping the stale-source comparison.
+if publish_dir "$GEN1" "$WORK/pub-nomanifest" --manifest "$WORK/does-not-exist.manifest" \
+   > "$WORK/pub-nomanifest.out" 2>&1; then
+    bad "publish requires a regular sane-base source manifest"
+else
+    if grep -q "sane-base source manifest missing or not a regular file" "$WORK/pub-nomanifest.out"; then
+        ok "publish requires a regular sane-base source manifest"
+    else
+        bad "publish requires a regular sane-base source manifest: $(cat "$WORK/pub-nomanifest.out")"
+    fi
+fi
+
+# Package epochs/releases accept canonical unsigned values up to 20 digits,
+# matching spm-resolve (header replay counters remain limited to 18).
+mkdir -p "$WORK/longrel"
+mkpkg "$WORK/longrel/longrel-1.0-1000000000000000000-x86_64.spm.tar.xz" \
+    longrel 1.0 1000000000000000000 x86_64 false "" package ""
+cat > "$WORK/longrel/sane.manifest" <<'EOF'
+generation=1
+arch=x86_64
+member|longrel|1.0-1000000000000000000|runtime|long release fixture
+EOF
+long_deps="$(printf '%s\n' 'longrel=1.0-1000000000000000000')"
+mkpkg "$WORK/longrel/sane-base-1-1-x86_64.spm.tar.xz" sane-base 1 1 x86_64 true \
+    "$long_deps" meta 1 "$(cat "$WORK/longrel/sane.manifest")"
+if publish_dir "$WORK/longrel" "$WORK/pub-longrel" > "$WORK/pub-longrel.out" 2>&1 && \
+   grep -q '"name":"longrel".*"release":"1000000000000000000"' "$WORK/pub-longrel/index.json"; then
+    ok "publish accepts canonical 19-digit package release values"
+else
+    bad "publish accepts canonical 19-digit package release values" \
+        "out=$(cat "$WORK/pub-longrel.out" 2>/dev/null)"
 fi
 
 # A previous index truncated after its header must be rejected, not treated as

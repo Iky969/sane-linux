@@ -125,10 +125,16 @@ acquire_publish_lock() {
 mkdir -p "$OUT_DIR" || die "cannot create output directory $OUT_DIR"
 acquire_publish_lock "$OUT_DIR/.publish.lock"
 LOCK_DIR="${SANE_PUBLISH_LOCK_DIR:-${TMPDIR:-/tmp}/sane-publish-locks}"
+TARGET_LOCK_FILES=()
 for i in "${!S3_BUCKETS[@]}"; do
     lock_hash="$(printf '%s' "${S3_BUCKETS[$i]}/${S3_PREFIXES[$i]}" | sha256sum | cut -c1-24)"
-    acquire_publish_lock "$LOCK_DIR/$lock_hash.lock"
+    TARGET_LOCK_FILES+=("$LOCK_DIR/$lock_hash.lock")
 done
+if [ "${#TARGET_LOCK_FILES[@]}" -gt 0 ]; then
+    while IFS= read -r target_lock_file; do
+        [ -n "$target_lock_file" ] && acquire_publish_lock "$target_lock_file"
+    done < <(printf '%s\n' "${TARGET_LOCK_FILES[@]}" | LC_ALL=C sort -u)
+fi
 
 numeric_string() {
     case "$1" in ''|*[!0-9]*) return 1 ;; esac
@@ -432,10 +438,10 @@ if [ -n "$sane_sha" ]; then
     embedded_sha="$(awk 'NR==1 {print $1}' "$sane_stage/manifest.sha256")"
     actual_manifest_sha="$(sha256sum "$sane_stage/manifest" | cut -d' ' -f1)"
     [ "$embedded_sha" = "$actual_manifest_sha" ] || die "sane-base embedded manifest checksum mismatch (stale metadata)"
-    if [ -f "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
-        cmp -s "$MANIFEST_FILE" "$sane_stage/manifest" || \
-            die "sane-base archive .META/manifest is stale relative to $MANIFEST_FILE (run scripts/sane-base-gen.sh)"
-    fi
+    [ -f "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ] || \
+        die "sane-base source manifest missing or not a regular file: $MANIFEST_FILE"
+    cmp -s "$MANIFEST_FILE" "$sane_stage/manifest" || \
+        die "sane-base archive .META/manifest is stale relative to $MANIFEST_FILE (run scripts/sane-base-gen.sh)"
     manifest_gen="$(sed -n 's/^generation=//p' "$sane_stage/manifest" | head -n1 | tr -d '\r')"
     [ "$manifest_gen" = "$sane_gen" ] || die "sane-base manifest generation ($manifest_gen) differs from package generation ($sane_gen)"
     # Validate manifest direct member rows and collect exact pins.
@@ -664,17 +670,38 @@ mkdir -p "$OUT_DIR/packages"
     done
 } > "$STAGE/publish-state.content"
 
-# Local output: immutable package objects are safe to copy now, but the
-# signed index is only switched after every requested S3 publication succeeds
-# so a failed S3 run does not advance the local replay floor.
-cp -f "$STAGE"/packages/* "$OUT_DIR/packages/" || die "cannot copy package objects to $OUT_DIR"
+# Local output: package objects are immutable. Check every staged object
+# against existing local objects before copying any of them: overwriting a
+# same-name object with different bytes before a later S3 failure would leave
+# the retained local index referencing the old hash but serving new bytes.
+for pkg in "$STAGE"/packages/*; do
+    key="$(basename "$pkg")"
+    local_obj="$OUT_DIR/packages/$key"
+    if [ -e "$local_obj" ] || [ -L "$local_obj" ]; then
+        if [ ! -f "$local_obj" ] || [ -L "$local_obj" ]; then
+            die "local package object $local_obj is not a regular file"
+        fi
+        if ! cmp -s "$pkg" "$local_obj"; then
+            die "packages/$key already exists in $OUT_DIR with different content; bump version/release"
+        fi
+    fi
+done
+for pkg in "$STAGE"/packages/*; do
+    key="$(basename "$pkg")"
+    local_obj="$OUT_DIR/packages/$key"
+    if [ -e "$local_obj" ]; then
+        continue
+    fi
+    cp -f "$pkg" "$local_obj" || die "cannot copy package object $key to $OUT_DIR/packages"
+done
 
 s3_object_exists() {
     local bucket="$1" key="$2" err="$STAGE/head-object.err" rc
     if aws s3api head-object --bucket "$bucket" --key "$key" >/dev/null 2>"$err"; then
         return 0
+    else
+        rc=$?
     fi
-    rc=$?
     if grep -qiE 'NoSuchKey|Not Found|NotFound|\(404\)' "$err"; then
         return 1
     fi

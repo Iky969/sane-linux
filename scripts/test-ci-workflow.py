@@ -355,7 +355,8 @@ def test_license_compliance_artifacts() -> str | None:
         return "licenses/README.md still lists a removed SPDX placeholder as a bundled file"
 
     bb_meta = (ROOT / "packages/busybox/.META/package").read_text()
-    if "version=1.36.1" not in bb_meta:
+    bb_fields = dict(line.split("=", 1) for line in bb_meta.splitlines() if "=" in line)
+    if bb_fields.get("version") != "1.36.1":
         return "packages/busybox/.META/package does not record the source-built BusyBox 1.36.1"
     if "Ubuntu 1:1.37.0" in bb_meta:
         return "packages/busybox/.META/package still claims the flock-less Ubuntu 1.37.0 prebuilt"
