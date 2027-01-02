@@ -25,8 +25,22 @@ cd "$REPO_ROOT"
 log "Fetching/verifying prebuilt package payloads"
 sh ./scripts/fetch-prebuilt-packages.sh
 
-log "Building local distro/packages snapshot (test-sane-base.sh repository check)"
-bash ./packages/build-all.sh "$REPO_ROOT/distro/packages"
+snapshot_current=0
+if [ -d "$REPO_ROOT/distro/packages" ] && \
+   ls "$REPO_ROOT/distro/packages"/*.spm.tar.xz >/dev/null 2>&1 && \
+   [ -x "$REPO_ROOT/packages/spm/x/usr/bin/spm" ] && \
+   cmp -s "$REPO_ROOT/scripts/spm" "$REPO_ROOT/packages/spm/x/usr/bin/spm" && \
+   [ -x "$REPO_ROOT/packages/busybox/x/bin/busybox" ] && \
+   "$REPO_ROOT/packages/busybox/x/bin/busybox" --list 2>/dev/null | grep -qx flock && \
+   bash ./scripts/sane-base-gen.sh --check >/dev/null 2>&1; then
+    snapshot_current=1
+fi
+if [ "$snapshot_current" = "1" ]; then
+    log "Local distro/packages snapshot already current; skipping rebuild"
+else
+    log "Building local distro/packages snapshot (test-sane-base.sh repository check)"
+    bash ./packages/build-all.sh "$REPO_ROOT/distro/packages"
+fi
 
 # The published prebuilt asset still carries the flock-less Ubuntu BusyBox;
 # packages/build-all.sh source-builds Sane's BusyBox 1.36.1 with flock first.
