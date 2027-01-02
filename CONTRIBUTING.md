@@ -20,6 +20,9 @@ make ninit-test            # isolated test binary
 make lint                  # log/format linters + ShellCheck gate
 python3 scripts/test-ci-workflow.py
 sudo -E make test          # full battery (root required)
+make sane-base-test-setup # explicit setup for SPM/sane-base suites (prebuilt + distro/packages)
+bash scripts/test-sane-base-harness.sh       # sane-base adversarial harness (host userland)
+bash scripts/test-sane-base-sane-userland.sh # sane-base adversarial harness (Sane BusyBox userland)
 ```
 
 Use `make rootfs`, `make image` and `make test-lifecycle` when a change touches

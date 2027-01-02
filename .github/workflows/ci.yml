@@ -34,10 +34,13 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison shellcheck openssl cppcheck curl xz-utils minisign
+          sudo apt-get install -y build-essential busybox-static python3 musl-tools musl-dev byacc bison shellcheck openssl cppcheck curl xz-utils minisign bzip2
 
       - name: Fetch prebuilt package payloads
         run: make prebuilt
+
+      - name: Build local distro package snapshot (required by sane-base snapshot check)
+        run: make packages
 
       - name: Build host spm helpers for source-tree tests
         run: |
@@ -150,7 +153,7 @@ jobs:
           fi
 
       - name: Package builder & validator parity tests
-        run: bash ./scripts/test-build-package.sh
+        run: make test-pkg
 
       - name: SPM package manager adversarial & snippet parity suite
         run: bash ./scripts/test-spm.sh

@@ -14,6 +14,7 @@ if [ -z "$BIN" ]; then
 fi
 BUSYBOX=${BUSYBOX:-/bin/busybox}
 THRESHOLD=${THRESHOLD:-0}
+ZOMBIE_COUNT=${ZOMBIE_COUNT:-500}
 READY_TIMEOUT=${READY_TIMEOUT:-15}
 CC_BIN=${CC:-gcc}
 
@@ -190,12 +191,12 @@ set -eu
 pid1_comm=$(cat /proc/1/comm 2>/dev/null || true)
 spawn_rc=0
 if [ -x /bin/orphan_spawner ]; then
-	/bin/orphan_spawner 500 || spawn_rc=$?
+	/bin/orphan_spawner @@ZOMBIE_COUNT@@ || spawn_rc=$?
 else
 	(
 		: > /var/spawned_pids.txt
 		i=0
-		while [ "$i" -lt 500 ]; do
+		while [ "$i" -lt @@ZOMBIE_COUNT@@ ]; do
 			/bin/sleep 0.2 &
 			printf '%d\n' "$!" >> /var/spawned_pids.txt
 			i=$((i + 1))
@@ -269,6 +270,7 @@ printf 'poweroff\n' > /run/initctl
 exit 0
 EOSVC
 chmod 0755 "$ROOT/bin/reap_driver.sh"
+sed -i "s/@@ZOMBIE_COUNT@@/$ZOMBIE_COUNT/g" "$ROOT/bin/reap_driver.sh"
 printf 'spawner:once:/bin/sh /bin/reap_driver.sh:timeout=30\n' > "$ROOT/etc/init.conf"
 
 printf '== I2: spawning 500 short-lived children under isolated PID 1 (%s, c_helper=%d) ==\n' \
@@ -308,9 +310,9 @@ if [ -r "$ROOT/var/zombie_audit.txt" ]; then
 	echo "time_to_zero_ms=$time_to_zero_ms"
 
 	[ "$pid1_comm" = "ninit" ] && ok "namespace PID 1 is ninit ($pid1_comm)" || bad "namespace PID 1 is '${pid1_comm:-missing}', expected 'ninit'"
-	[ "$spawn_rc" = "0" ] && [ "$spawned" = "500" ] && ok "500 short-lived orphan children spawned (rc=$spawn_rc)" || bad "expected 500 spawned children (rc=${spawn_rc:-?}, spawned=${spawned:-?})"
+	[ "$spawn_rc" = "0" ] && [ "$spawned" = "$ZOMBIE_COUNT" ] && ok "$ZOMBIE_COUNT short-lived orphan children spawned (rc=$spawn_rc)" || bad "expected $ZOMBIE_COUNT spawned children (rc=${spawn_rc:-?}, spawned=${spawned:-?})"
 	[ -n "$zombies_at_1s" ] && [ "$zombies_at_1s" -le "$THRESHOLD" ] && ok "zombies_at_1s=$zombies_at_1s <= threshold=$THRESHOLD" || bad "zombies_at_1s=${zombies_at_1s:-?} > threshold=$THRESHOLD"
-	[ -n "$time_to_zero_ms" ] && [ "$time_to_zero_ms" -ge 0 ] && ok "PID 1 reaped all 500 children to 0 zombies in ${time_to_zero_ms}ms" || bad "zombies/children did not reach 0 within 10s"
+	[ -n "$time_to_zero_ms" ] && [ "$time_to_zero_ms" -ge 0 ] && ok "PID 1 reaped all $ZOMBIE_COUNT children to 0 zombies in ${time_to_zero_ms}ms" || bad "zombies/children did not reach 0 within 10s"
 	[ "$final_zombies" = "0" ] && [ "$final_rem" = "0" ] && ok "final zombie count = 0 and remaining children = 0" || bad "final_zombies=${final_zombies:-?} final_rem=${final_rem:-?}"
 else
 	bad "guest audit file /var/zombie_audit.txt not created (unshare rc=$rc)"
